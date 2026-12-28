@@ -1,6 +1,6 @@
 # Pluggable Default RouteFlow Architecture Contract
 
-Shared target directory: `/home/fungj/projects/pcb-placer/cloister/`
+Shared target directory: `/home/fungj/projects/routeflow/cloister/`
 
 ## Worker A owns: `kicad_io.py`, `overrides.py`, `test_kicad_overrides.py`
 

@@ -84,7 +84,7 @@ class RenderUnitTests(unittest.TestCase):
                 optix_line="GPU ONLY: [('NVIDIA GeForce RTX 4090', 'OPTIX')]",
                 preset_sha256={"launcher": "abc"},
             )
-            pcb = Path("/home/fungj/projects/pcb-placer/private/results/control/order.kicad_pcb")
+            pcb = Path(__file__).resolve().parents[1] / "private/results/control/order.kicad_pcb"
             with mock.patch("cloister.pipeline.render_kicad_catalog", return_value=fake_render) as m_rend:
                 art = plan_board(
                     pcb,

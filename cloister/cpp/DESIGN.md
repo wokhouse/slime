@@ -1,13 +1,13 @@
 # RouteFlow C++20 Next-Gen PCB Floorplanning Engine Design
 
-Root directory: `/home/fungj/projects/pcb-placer/cloister/cpp/`
+Root directory: `/home/fungj/projects/routeflow/cloister/cpp/`
 Shared headers (already created, do not break ABI):
 - `rf_types.hpp` — all data structures and C++ module function signatures
 - `rf_capi.h` — C ABI (`rf_solve_binary`, `rf_free_buffer`, `rf_version_string`)
 - `rf_wire.hpp` — exact little-endian binary wire codec (`RF01` request / `RFR1` response)
 
 ## Hosts & Compilers
-- `hermit` (local host): Intel Core i7-6700T (Skylake, x86-64-v3 / AVX2, 8 threads, GLIBC 2.44), Python 3.14.8 venv at `/home/fungj/projects/pcb-placer/.venv` (numpy 2.5.5, shapely 2.2.0, scipy 1.18.1). No local gcc/clang.
+- `hermit` (local host): Intel Core i7-6700T (Skylake, x86-64-v3 / AVX2, 8 threads, GLIBC 2.44), Python 3.14.8 venv at `/home/fungj/projects/routeflow/.venv` (numpy 2.5.5, shapely 2.2.0, scipy 1.18.1). No local gcc/clang.
 - `bingbong` (`ssh fungj@100.73.247.126`, 0.47 ms LAN RTT): AMD Ryzen 7 7800X3D (16 threads, 96 MB 3D V-Cache, AVX-512, GLIBC 2.43), 60 GiB RAM, RTX 4090, `g++ 15.2.0`, `nvcc 13.1`.
 - Cross-host compile rule: compile on `bingbong` with `g++ -std=c++20 -O3 -march=x86-64-v3 -fopenmp -shared -fPIC` for `librouteflow.so` (runs natively on BOTH `bingbong` and `hermit`, since GLIBC 2.43 <= 2.44 and Skylake supports x86-64-v3!). Compile `routeflow_server` with `-std=c++20 -O3 -march=native -fopenmp` for Bing Bong's 7800X3D.
 
@@ -89,13 +89,13 @@ Implement the Bing Bong C++20 offload server, build/deploy pipeline, and Python 
    - Also keep-alive persistent connections + `TCP_NODELAY` so LAN RTT stays < 1 ms!
 2. `Makefile` + `build_and_deploy.sh`:
    - Compiles BOTH:
-     - `librouteflow.so` (`-std=c++20 -O3 -march=x86-64-v3 -fopenmp -shared -fPIC`) on `bingbong` and copies back to `/home/fungj/projects/pcb-placer/cloister/cpp/librouteflow.so` so `hermit` can load it locally via `ctypes`!
-     - `routeflow_server` (`-std=c++20 -O3 -march=native -fopenmp`) on `bingbong` at `~/projects/pcb-placer/cloister/cpp/routeflow_server`.
-   - Deploy script syncs `cloister/cpp/` to `fungj@100.73.247.126:~/projects/pcb-placer/cloister/cpp/`, builds both targets on `bingbong`, pulls `librouteflow.so` back to `hermit`, restarts `routeflow_server` in background (`nohup ...`) on `100.73.247.126:8741`, and health-checks it from `hermit`!
-3. `/home/fungj/projects/pcb-placer/cloister/routeflow.py`:
+     - `librouteflow.so` (`-std=c++20 -O3 -march=x86-64-v3 -fopenmp -shared -fPIC`) on `bingbong` and copies back to `/home/fungj/projects/routeflow/cloister/cpp/librouteflow.so` so `hermit` can load it locally via `ctypes`!
+     - `routeflow_server` (`-std=c++20 -O3 -march=native -fopenmp`) on `bingbong` at `~/projects/routeflow/cloister/cpp/routeflow_server`.
+   - Deploy script syncs `cloister/cpp/` to `fungj@100.73.247.126:~/projects/routeflow/cloister/cpp/`, builds both targets on `bingbong`, pulls `librouteflow.so` back to `hermit`, restarts `routeflow_server` in background (`nohup ...`) on `100.73.247.126:8741`, and health-checks it from `hermit`!
+3. `/home/fungj/projects/routeflow/cloister/routeflow.py`:
    - Clean Python public API: `RouteFlowConfig`, `RouteFlowResult`, `encode_board_request`, `decode_solve_response`, `solve_routeflow`, `solve_routeflow_incremental`, `solve_routeflow_portfolio`, `RemoteSolverClient`.
    - Exact Shapely -> integer-nm ring extraction matching `rf_wire.hpp` byte-for-byte.
    - Auto-routing backend: if `remote_url` (or env `PCB_SOLVER_REMOTE`, default `"100.73.247.126:8741"` when reachable) is alive, sends `RFT1` over `TCP_NODELAY` socket with automatic instant fallback to local `ctypes` `librouteflow.so`!
    - Optional Shapely `verify_hard_geometry(spec, poses)` cross-check in Python and `architectural_metrics` / `DetourResult` conversion so `RouteFlowResult` drops cleanly into `cloister` workflows & `hillclimb-mode`.
-4. `/home/fungj/projects/pcb-placer/cloister/test_routeflow.py`:
+4. `/home/fungj/projects/routeflow/cloister/test_routeflow.py`:
    - Tests binary codec round-trip, local `librouteflow.so` cold & incremental solves, Shapely `verify_hard_geometry` 0-violation parity, Bing Bong remote offload & failover, and head-to-head speed + quality benchmark vs Python `solve_onion_skin`!

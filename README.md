@@ -5,7 +5,7 @@ Use Fieldplace to compare placements on an unrouted KiCad board. It returns one 
 ## Run it here
 
 ```bash
-cd /home/fungj/projects/pcb-placer
+cd /home/fungj/projects/routeflow
 .venv/bin/python -B -m fieldplace private/results/control/order.kicad_pcb private/results/control/order.json
 ```
 
@@ -58,7 +58,7 @@ The build checks the bundled original source and lockfile, then builds and tests
 The replay uses the local check-48 archive and its existing `~/venvs/kicad-mcp` interpreter. It checks the archive, copies the recipe to a new scratch directory and stops before saved routing. The benchmark only accepts this scratch copy. Use an unused output directory.
 
 ```bash
-cd /home/fungj/projects/pcb-placer
+cd /home/fungj/projects/routeflow
 export OPENBLAS_NUM_THREADS=1
 REPLAY48=$(.venv/bin/python -B -m bench.replay) || exit 1
 export REPLAY48
@@ -74,7 +74,7 @@ export REPLAY48
 Run this locally after the private benchmark. The companion includes the original five Python files, pinned requirements and American Embedded's license. It does not install a KiCad plugin or connect to an editor. `bench.ks_panel` supplies native pad polygons and explicit track, clearance, via and edge values. It replaces only the live geometry loader and rule resolver for the comparison. The results do not enter the placement score.
 
 ```bash
-cd /home/fungj/projects/pcb-placer
+cd /home/fungj/projects/routeflow
 study=$(mktemp -d "$TMPDIR/ks-panel.XXXXXXXX") || exit 1
 tar -xzf vendor/kistack-study.tar.gz -C "$study"
 uv venv --python 3.12 "$study/env"

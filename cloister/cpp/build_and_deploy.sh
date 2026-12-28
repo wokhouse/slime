@@ -5,7 +5,7 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 host=100.73.247.126
 port=8741
 node=fungj@$host
-dest=projects/pcb-placer/cloister/cpp
+dest=projects/routeflow/cloister/cpp
 python=../../.venv/bin/python
 ssh_opts=(-o BatchMode=yes -o ConnectTimeout=5)
 export RSYNC_RSH="ssh ${ssh_opts[*]}"
