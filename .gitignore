@@ -1,0 +1,17 @@
+.venv/
+.pytest_cache/
+.ruff_cache/
+__pycache__/
+*.pyc
+bin/
+private/
+data/
+*.kicad_pcb
+*.kicad_sch
+*.kicad_pro
+*.so
+*.o
+*.new
+cloister/cpp/routeflow_server*
+cloister/cpp/*.pid
+cloister/cpp/*.log

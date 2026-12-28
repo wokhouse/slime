@@ -1,0 +1,105 @@
+"""Unit tests for cloister.render (Bing Bong SexyRendr catalog + quarter plumbing)."""
+from __future__ import annotations
+
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+from cloister.pipeline import plan_board
+from cloister.render import (
+    RenderArtifacts,
+    _copy_sidecars,
+    _replace_dir_atomically,
+    preset_fingerprint,
+    render_kicad_catalog,
+)
+from cloister.test_onion import make_two_onion_board
+
+
+class RenderUnitTests(unittest.TestCase):
+    def test_preset_fingerprint_hashes_installed_catalog(self):
+        fp = preset_fingerprint()
+        self.assertEqual(len(fp["launcher"]), 64)
+        self.assertIn("catalog.py", fp["assets"])
+        self.assertIn("quarter-face.png", fp["assets"])
+
+    def test_copy_sidecars_handles_placed_stem_and_models(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            out = root / "out"
+            proj = root / "proj"
+            src.mkdir()
+            out.mkdir()
+            proj.mkdir()
+            (src / "demo.kicad_pro").write_text("{}\n")
+            (src / "demo.fab.json").write_text('{"kind":"pcb"}\n')
+            (src / "Shapes").mkdir()
+            (src / "Shapes/part.step").write_text("ISO-10303-21;\n")
+            placed = out / "demo.placed.kicad_pcb"
+            placed.write_text("(kicad_pcb)\n")
+
+            _copy_sidecars(placed, proj, src)
+            self.assertTrue((proj / "demo.placed.kicad_pro").is_file())
+            self.assertTrue((proj / "demo.placed.fab.json").is_file())
+            self.assertTrue((proj / "Shapes/part.step").is_file())
+
+    def test_replace_dir_atomically_overwrites_existing_safely(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dest = root / "render"
+            dest.mkdir()
+            (dest / "preview.png").write_bytes(b"old")
+            staged = root / "staged"
+            staged.mkdir()
+            (staged / "preview.png").write_bytes(b"new")
+
+            _replace_dir_atomically(staged, dest)
+            self.assertEqual((dest / "preview.png").read_bytes(), b"new")
+            self.assertFalse(staged.exists())
+
+    def test_render_rejects_bad_samples_and_in_memory_spec(self):
+        with self.assertRaises(ValueError):
+            render_kicad_catalog("/nonexistent.kicad_pcb", "/tmp/out", samples=0)
+        spec = make_two_onion_board()
+        with self.assertRaises(ValueError):
+            plan_board(spec, render=True, remote_url="local")
+
+    def test_plan_board_wires_render_flags_into_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_render = RenderArtifacts(
+                render_dir=root / "out/render",
+                preview_png=root / "out/render/preview.png",
+                catalog_png=root / "out/render/catalog.png",
+                catalog_blend=root / "out/render/catalog.blend",
+                manifest_json=root / "out/render/render_manifest.json",
+                quarter=True,
+                samples=64,
+                shadows=False,
+                board_size_mm=[40.0, 20.0],
+                standins=[],
+                runtime_s=3.2,
+                optix_line="GPU ONLY: [('NVIDIA GeForce RTX 4090', 'OPTIX')]",
+                preset_sha256={"launcher": "abc"},
+            )
+            pcb = Path("/home/fungj/projects/pcb-placer/private/results/control/order.kicad_pcb")
+            with mock.patch("cloister.pipeline.render_kicad_catalog", return_value=fake_render) as m_rend:
+                art = plan_board(
+                    pcb,
+                    out_dir=root / "out",
+                    remote_url="local",
+                    render=True,
+                    render_quarter=True,
+                    render_samples=64,
+                    render_shadows=False,
+                )
+            self.assertIs(art.render, fake_render)
+            self.assertEqual(art.report["render"]["samples"], 64)
+            self.assertTrue(art.report["render"]["quarter"])
+            m_rend.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()
