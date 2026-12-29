@@ -102,7 +102,7 @@ void session(int fd) noexcept {
 } // namespace
 
 int main(int argc, char** argv) {
-    const char* host = argc > 1 ? argv[1] : "100.73.247.126";
+    const char* host = argc > 1 ? argv[1] : "127.0.0.1";
     const std::string_view arg = argc > 2 ? argv[2] : "8741";
     uint16_t port = 0;
     const auto parsed = std::from_chars(arg.data(), arg.data() + arg.size(), port);

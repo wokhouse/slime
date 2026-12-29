@@ -1,8 +1,9 @@
-"""Bing Bong RTX 4090 Blender/Cycles SexyRendr catalog renderer (with quarter scale prop).
+"""Optional Blender/Cycles 3D PCB catalog renderer (local or SSH-networked GPU worker).
 
-Prepares any unrouted or routed KiCad .kicad_pcb in a bwrap sandbox using the pinned
-SexyRendr geometry bundle, then dispatches GPU-only OptiX rendering via ~/bin/pcb-catalog
-on Bing Bong (100.73.247.126). Never falls back to CPU/local rendering.
+Prepares any unrouted or routed KiCad `.kicad_pcb` in a bwrap sandbox using a SexyRendr
+geometry bundle, then dispatches GPU rendering via an external catalog launcher
+(configured via `SLIME_CATALOG_LAUNCHER`, default `~/bin/pcb-catalog`). That launcher can
+invoke local Blender/Cycles directly or forward the prepared scene over SSH to a GPU box.
 """
 from __future__ import annotations
 
@@ -18,11 +19,11 @@ import time
 from typing import Any
 
 HOME = Path.home()
-SEXYRENDR_BUNDLE = HOME / ".local/opt/sexyrendr/d3b939c7a0df6132d9e352b83efc8b8d751e4260"
-CATALOG_LAUNCHER = HOME / "bin/pcb-catalog"
-CATALOG_ASSETS = HOME / ".local/share/pcb-catalog"
-SEXYRENDR_TRANSPORT = HOME / "bin/sexyrendr-pair"
-KICAD_CLI = Path("/usr/bin/kicad-cli")
+SEXYRENDR_BUNDLE = Path(os.environ.get("SLIME_SEXYRENDR_BUNDLE", str(HOME / ".local/opt/sexyrendr/d3b939c7a0df6132d9e352b83efc8b8d751e4260")))
+CATALOG_LAUNCHER = Path(os.environ.get("SLIME_CATALOG_LAUNCHER", str(HOME / "bin/pcb-catalog")))
+CATALOG_ASSETS = Path(os.environ.get("SLIME_CATALOG_ASSETS", str(HOME / ".local/share/pcb-catalog")))
+SEXYRENDR_TRANSPORT = Path(os.environ.get("SLIME_RENDER_TRANSPORT", str(HOME / "bin/sexyrendr-pair")))
+KICAD_CLI = Path(os.environ.get("KICAD_CLI", shutil.which("kicad-cli") or "/usr/bin/kicad-cli"))
 
 # Same gr_circle bounding-box fix as cad-and-pcb-rendering/scripts/prepare_sexyrendr.py;
 # transparent no-op when Edge.Cuts has no gr_circle nodes.
@@ -181,7 +182,7 @@ def render_kicad_catalog(
     fab_options: dict[str, str] | None = None,
     timeout_s: float = 300.0,
 ) -> RenderArtifacts:
-    """Prepare a KiCad board with SexyRendr and render the Bing Bong OptiX catalog (+ quarter)."""
+    """Prepare a KiCad board with SexyRendr and render a 3D catalog via the configured GPU launcher."""
     if not 1 <= samples <= 256:
         raise ValueError(f"samples must be 1..256, got {samples}")
     pcb = Path(pcb_path).resolve(strict=True)
@@ -299,14 +300,14 @@ def render_kicad_catalog(
             )
             combined_log = "\n".join(filter(None, (cat_proc.stdout, cat_proc.stderr)))
             if cat_proc.returncode != 0:
-                raise RuntimeError(f"Bing Bong pcb-catalog failed (exit {cat_proc.returncode}): {combined_log.strip()}")
+                raise RuntimeError(f"catalog renderer failed (exit {cat_proc.returncode}): {combined_log.strip()}")
 
             optix_lines = [
                 line.strip() for line in combined_log.splitlines()
-                if "GPU ONLY:" in line and "NVIDIA GeForce RTX 4090" in line and "OPTIX" in line
+                if "GPU ONLY:" in line and any(tag in line for tag in ("OPTIX", "CUDA", "HIP", "METAL"))
             ]
             if not optix_lines:
-                raise RuntimeError(f"Bing Bong did not report RTX 4090 OPTIX receipt: {combined_log.strip()}")
+                raise RuntimeError(f"catalog renderer did not report a GPU rendering receipt: {combined_log.strip()}")
 
             if _sha256(pcb) != board_sha_before:
                 raise RuntimeError("input .kicad_pcb changed during render")

@@ -66,7 +66,7 @@ We used `main` at `d3b939c7a0df6132d9e352b83efc8b8d751e4260`, MIT, copyright 202
 - `input.rs:77–105,124–199` uses enclosing rectangles for obstacle polygons and footprint extents. It also tracks pad offsets and opposite-side drill obstructions.[8]
 - `native/host/src/kicad/kedit/placement.rs:66–76,136–142` calls that crate and guards editor changes. We ran the crate's CLI, not this editor.[9]
 
-**Our reference.** `~/projects/kicad-mcp` at `69ab32c82877f20c2b7fef1c3104b06fc0a93d88` exposes transactions in `src/kicad_mcp/pcb_edit.py:2451–2488,2775–2783`. It is not the optimization engine. The placement recipe is under `/home/fungj/projects/gameyboy-cart/layout/stage-2c/check-48/private/inputs/`.
+**Our reference.** A headless KiCad MCP server exposes board edit transactions; it is not the optimization engine. The benchmark placement inputs live outside this repository.
 
 - `graph.py:12–36` uses schematic scopes, excludes shared rails and freezes one tree across cells per signal. `read_poses.py:6–10` records actual pad offsets. `cverts.py:5–14` reads native courtyards.
 - `solve.py:10–45,61–108` builds local compaction, rigid group motion, bounded movement, rows and eight separation directions. `solve.py:113–130,149–156` approximates pin distance with projections and runs the three flex policies. `comparison.py:9–19` remeasures actual paths and group areas.

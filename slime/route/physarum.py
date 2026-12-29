@@ -1,7 +1,7 @@
 """Multi-commodity 2-layer Physarum (slime mold) vascular global routing guide.
 
-Supports transparent Bing Bong RTX 4090 CUDA offload (SLT1 op=2, PH01/PHR1 binary protocol)
-with automatic local SciPy sparse LU fallback.
+Supports optional remote CUDA offload (`SLIME_SOLVER_REMOTE=host:port`, SLT1 op=2,
+PH01/PHR1 binary protocol) with automatic local SciPy sparse LU fallback.
 """
 from __future__ import annotations
 
@@ -114,7 +114,7 @@ def infer_board_net_currents(eb: ExtractedBoard) -> Dict[str, List[Tuple[str, fl
 
 
 # ---------------------------------------------------------------------------
-# Binary PH01/PHR1 Codec for Bing Bong RTX 4090 CUDA Physarum Server (op=2)
+# Binary PH01/PHR1 Codec for Optional Remote CUDA Physarum Worker (op=2)
 # ---------------------------------------------------------------------------
 
 def encode_physarum_request(
@@ -291,8 +291,8 @@ def solve_physarum_2layer(
 ) -> PhysarumGuide:
     """Solve 2-layer multi-commodity Physarum global corridors for a KiCad board.
 
-    Uses Bing Bong RTX 4090 CUDA server (SLT1 op=2) when available, falling back
-    transparently to exact local SciPy sparse LU.
+    Uses a remote CUDA `slime_server` worker (`SLIME_SOLVER_REMOTE=host:port`, SLT1 op=2)
+    when configured and reachable, falling back transparently to local SciPy sparse LU.
     """
     t0 = time.perf_counter()
     currents = net_currents if net_currents is not None else infer_board_net_currents(eb)
@@ -351,7 +351,7 @@ def solve_physarum_2layer(
     n_nodes = int(valid.sum())
     url = remote_url if remote_url is not None else os.environ.get("SLIME_SOLVER_REMOTE", os.environ.get("PCB_SOLVER_REMOTE", DEFAULT_REMOTE))
 
-    # Try Bing Bong RTX 4090 CUDA Physarum server first when enabled!
+    # Try remote CUDA Physarum worker when configured via remote_url or SLIME_SOLVER_REMOTE!
     if K > 0 and url and url.strip().lower() not in ("", "local", "off", "0"):
         try:
             req = encode_physarum_request(nx, ny, n_layers, pitch_mm, n_iters, gamma, dt, via_len_mm, valid, resist, sources)

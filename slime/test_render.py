@@ -1,4 +1,4 @@
-"""Unit tests for slime.render (Bing Bong SexyRendr catalog + quarter plumbing)."""
+"""Unit tests for slime.render (optional local/networked GPU 3D catalog plumbing)."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -85,8 +85,6 @@ class RenderUnitTests(unittest.TestCase):
                 preset_sha256={"launcher": "abc"},
             )
             pcb = Path(__file__).resolve().parents[1] / "private/results/control/order.kicad_pcb"
-            if not pcb.exists():
-                pcb = Path("/home/fungj/projects/slime/private/results/control/order.kicad_pcb")
             if not pcb.exists():
                 self.skipTest("private control board not present in this checkout")
             with mock.patch("slime.pipeline.render_kicad_catalog", return_value=fake_render) as m_rend:

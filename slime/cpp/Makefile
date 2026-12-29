@@ -1,5 +1,6 @@
-# Both targets build on Bing Bong. Never link the native server against the
-# portable shared library: the solver translation units need different -march.
+# Build both the portable shared library (libslime.so) and the native server
+# (slime_server). Never link the native server against the portable shared
+# library: the solver translation units use different -march flags.
 CXX ?= g++
 NVCC ?= $(shell command -v nvcc 2>/dev/null || echo /usr/local/cuda/bin/nvcc)
 CUDA_ARCH ?= sm_89

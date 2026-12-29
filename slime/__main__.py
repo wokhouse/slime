@@ -208,7 +208,7 @@ def _cmd_promote(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -B -m slime",
-        description="Slime C++20 & Slime PCB placement engine (Bing Bong offload + pluggable hooks).",
+        description="Slime: Physarum vascular PCB floorplanner, C++20/CUDA router, and pluggable KiCad 10 pipeline.",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -229,7 +229,7 @@ def main(argv: list[str] | None = None) -> int:
     p_plan.add_argument("--alns-ms", type=float, default=None, help="CG-ALNS budget in ms per seed.")
     p_plan.add_argument("--remote", type=str, default=None, help="Remote solver host:port or 'local'.")
     p_plan.add_argument("--no-verify", action="store_true", help="Skip final Python Shapely verify_hard_geometry check.")
-    p_plan.add_argument("--render", action="store_true", help="Also run Bing Bong RTX 4090 SexyRendr catalog render (+ quarter).")
+    p_plan.add_argument("--render", action="store_true", help="Also run optional GPU 3D catalog render (requires configured catalog launcher).")
     p_plan.add_argument("--quarter", action=argparse.BooleanOptionalAction, default=True, help="Include scanned US quarter in --render (default: on).")
     p_plan.add_argument("--samples", type=int, default=112, help="Cycles samples for --render (1-256, default: 112).")
     p_plan.add_argument("--shadows", action=argparse.BooleanOptionalAction, default=False, help="Enable cast/contact shadows in --render (default: off).")
@@ -248,14 +248,14 @@ def main(argv: list[str] | None = None) -> int:
     p_route.add_argument("--physarum", action=argparse.BooleanOptionalAction, default=True, help="Enable 2-layer Physarum corridor guide (default: on).")
     p_route.add_argument("--physarum-pitch", type=float, default=0.85, help="Physarum grid pitch in mm (default: 0.85).")
     p_route.add_argument("--physarum-iters", type=int, default=14, help="Physarum adaptation iterations (default: 14).")
-    p_route.add_argument("--remote", type=str, default=None, help="Bing Bong server host:port or 'local'.")
+    p_route.add_argument("--remote", type=str, default=None, help="Optional remote slime_server host:port (or 'local').")
     p_route.add_argument("--octilinear", action=argparse.BooleanOptionalAction, default=True, help="Enforce pure 0/45/90 pad escape miters (default: on).")
     p_route.add_argument("--straighten", action=argparse.BooleanOptionalAction, default=True, help="Collapse staircases & push mid-line jogs (default: on).")
     p_route.add_argument("--fast", action="store_true", help="Single zone refill DRC (skip double-refill replay).")
     p_route.add_argument("--config", type=Path, default=None, help="Optional JSON file with target_widths_mm / overrides.")
     p_route.add_argument("--json", action="store_true", help="Emit route summary JSON to stdout.")
 
-    p_rend = sub.add_parser("render", help="Render any .kicad_pcb via Bing Bong RTX 4090 SexyRendr catalog (+ quarter).")
+    p_rend = sub.add_parser("render", help="Render a .kicad_pcb via an optional local or networked GPU 3D catalog launcher.")
     p_rend.add_argument("board", type=Path, help="Input .kicad_pcb (never modified in place).")
     p_rend.add_argument("-o", "--out-dir", type=Path, required=True, help="Output directory for preview.png, catalog.png, catalog.blend.")
     p_rend.add_argument("--source-dir", type=Path, default=None, help="Optional sibling dir to pull .kicad_pro/.fab.json/Shapes/ from.")

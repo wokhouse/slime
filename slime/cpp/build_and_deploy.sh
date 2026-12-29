@@ -1,16 +1,31 @@
 #!/usr/bin/env bash
-# Run on hermit, from any directory. Builds libslime.so (x86-64-v3) + CUDA slime_server (sm_89) on Bing Bong.
+# Build libslime.so (x86-64-v3) + CUDA/C++20 slime_server on a remote Linux build/GPU host,
+# pull libslime.so back locally, restart slime_server, and verify health + CUDA Physarum RPC.
+#
+# Usage:
+#   SLIME_REMOTE_HOST=<host-or-ip> [SLIME_REMOTE_USER=$USER] [SLIME_REMOTE_PORT=8741] \
+#     [SLIME_REMOTE_DIR=projects/slime/slime/cpp] ./slime/cpp/build_and_deploy.sh
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
-host=100.73.247.126
-port=8741
-node=fungj@$host
-dest=projects/slime/slime/cpp
-if [[ -x ../../.venv/bin/python ]]; then
-    python=../../.venv/bin/python
-else
-    python=/home/fungj/projects/slime/.venv/bin/python
+
+host="${SLIME_REMOTE_HOST:-${1:-}}"
+if [[ -z $host ]]; then
+    printf 'usage: SLIME_REMOTE_HOST=<host-or-ip> %s\n' "$0" >&2
+    exit 1
 fi
+user="${SLIME_REMOTE_USER:-$USER}"
+port="${SLIME_REMOTE_PORT:-8741}"
+dest="${SLIME_REMOTE_DIR:-projects/slime/slime/cpp}"
+node="${user}@${host}"
+
+if [[ -n ${SLIME_PYTHON:-} ]]; then
+    python="$SLIME_PYTHON"
+elif [[ -x ../../.venv/bin/python ]]; then
+    python="$(cd ../.. && pwd)/.venv/bin/python"
+else
+    python="$(command -v python3)"
+fi
+
 ssh_opts=(-o BatchMode=yes -o ConnectTimeout=5)
 export RSYNC_RSH="ssh ${ssh_opts[*]}"
 
@@ -20,6 +35,7 @@ done
 [[ -x $python ]] || { printf 'missing interpreter: %s\n' "$python" >&2; exit 1; }
 exec 9<.
 flock -n 9 || { printf 'another deployment is active\n' >&2; exit 1; }
+
 ssh "${ssh_opts[@]}" "$node" "mkdir -p '$dest'"
 rsync -az --checksum --exclude='*.o' --exclude='*.so' --exclude='*.new' \
     --exclude='slime_server' --exclude='*.log' --exclude='*.pid' ./ "$node:$dest/"
@@ -65,7 +81,6 @@ sleep .15
 kill -0 "$pid" || { printf 'startup failed: %s/slime_server.log\n' "$PWD" >&2; exit 1; }
 REMOTE
 
-# Exercise BOTH placement health AND live RTX 4090 CUDA Physarum RPC from hermit!
 cd ../..
 "$python" -B - "$host:$port" "$version" <<'PY'
 import sys, time
@@ -87,18 +102,17 @@ with RemoteSolverClient(sys.argv[1], connect_timeout=.5, timeout=15.0) as client
         raise SystemExit(f'unexpected health response: {health!r}')
     print(f'{sys.argv[1]} {health}')
 
-    # Verify live CUDA Physarum solve over LAN!
-    nx, ny, nl, K = 32, 24, 2, 4
-    valid = np.ones((nl, ny, nx), dtype=np.uint8)
-    resist = np.ones((nl, ny, nx), dtype=np.float32)
-    sources = np.zeros((K, nl, ny, nx), dtype=np.float32)
-    for k in range(K):
-        sources[k, 0, 3 + k * 4, 3] = +0.5
-        sources[k, 0, 3 + k * 4, nx - 4] = -0.5
-    req = encode_physarum_request(nx, ny, nl, 1.0, 10, 1.24, 0.45, 2.8, valid, resist, sources)
-    raw = client.physarum_binary(req)
-    tot, flw, gpu_ms = decode_physarum_response(raw, nx, ny, nl, K)
-    assert tot.shape == (nl, ny, nx) and flw.shape == (K, nl, ny, nx)
-    assert float(tot.max()) > 0.5 and float(flw.max()) > 0.5
-    print(f'CUDA Physarum live check OK: {nx}x{ny}x{nl} x {K} comms -> {gpu_ms:.2f} ms on RTX 4090')
+    if ':cuda=1' in health:
+        nx, ny, nl, K = 32, 24, 2, 4
+        valid = np.ones((nl, ny, nx), dtype=np.uint8)
+        resist = np.ones((nl, ny, nx), dtype=np.float32)
+        sources = np.zeros((K, nl, ny, nx), dtype=np.float32)
+        for k in range(K):
+            sources[k, 0, 3 + k * 4, 3] = +0.5
+            sources[k, 0, 3 + k * 4, nx - 4] = -0.5
+        req = encode_physarum_request(nx, ny, nl, 1.0, 10, 1.24, 0.45, 2.8, valid, resist, sources)
+        tot, flw, gpu_ms = decode_physarum_response(client.physarum_binary(req), nx, ny, nl, K)
+        assert tot.shape == (nl, ny, nx) and flw.shape == (K, nl, ny, nx)
+        assert float(tot.max()) > 0.5 and float(flw.max()) > 0.5
+        print(f'CUDA Physarum live check OK: {nx}x{ny}x{nl} x {K} comms -> {gpu_ms:.2f} ms')
 PY

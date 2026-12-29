@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import random
 import shutil
@@ -28,13 +29,32 @@ from slime.route.straighten import (
 
 HERE = Path(__file__).resolve().parent
 LIB_PATH = HERE / "libslime_route.so"
-ZIG_BIN = Path("/home/fungj/opt/zig-x86_64-linux-0.14.1/zig")
+
+
+def _find_c_compiler() -> List[str]:
+    env_cc = os.environ.get("SLIME_CC")
+    if env_cc:
+        return env_cc.split()
+    zig_env = os.environ.get("ZIG_BIN")
+    if zig_env and Path(zig_env).is_file():
+        return [zig_env, "cc"]
+    zig_path = shutil.which("zig")
+    if zig_path:
+        return [zig_path, "cc"]
+    for cand in sorted((Path.home() / "opt").glob("zig-*/zig"), reverse=True):
+        if cand.is_file():
+            return [str(cand), "cc"]
+    for compiler in ("cc", "gcc", "clang"):
+        found = shutil.which(compiler)
+        if found:
+            return [found]
+    return ["cc"]
 
 
 def ensure_kernel_built() -> Path:
     src = HERE / "kernel.c"
     if not LIB_PATH.is_file() or LIB_PATH.stat().st_mtime < src.stat().st_mtime:
-        cc = [str(ZIG_BIN), "cc"] if ZIG_BIN.is_file() else ["cc"]
+        cc = _find_c_compiler()
         subprocess.run([*cc, "-O3", "-shared", "-fPIC", "-o", str(LIB_PATH), str(src), "-lm"], check=True)
     return LIB_PATH
 
@@ -597,7 +617,7 @@ def route_board(
         if preseeded_tracks:
             print(f"[route] preseeded {len(preseeded_tracks)} donor segments across {sorted(preseeded_net_names)}", flush=True)
 
-    # Optional 2-layer multi-commodity Physarum global guide (GPU on Bing Bong or local SciPy fallback!)
+    # Optional 2-layer multi-commodity Physarum global guide (remote CUDA worker or local SciPy fallback!)
     phys_guide: Optional[PhysarumGuide] = None
     phys_cost_by_net: Dict[str, np.ndarray] = {}
     rule_keepout_polys: List[sh.Geometry] = []

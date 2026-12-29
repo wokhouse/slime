@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-// Wire format magic & version (shared between Python client, ctypes C API, and Bing Bong TCP server)
+// Wire format magic & version (shared between Python client, ctypes C API, and remote TCP server)
 // Little-endian binary framing:
 //   Request:  magic[4]="SL01", uint32 mode (0=portfolio, 1=single, 2=incremental), payload...
 //   Response: magic[4]="SLR1", uint32 status (0=ok, nonzero=err), payload...

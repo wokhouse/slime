@@ -2,7 +2,8 @@
 
 Coordinates stay in integer nm; angles are KiCad degrees on both faces. SL01
 part ids follow BoardSpec.parts insertion order, not sorted reference order.
-Use remote_url='local' to bypass Bing Bong, or set PCB_SOLVER_REMOTE=host:port.
+Runs locally via `libslime.so` by default; set `SLIME_SOLVER_REMOTE=host:port`
+(or pass `remote_url='host:port'`) to offload to a networked `slime_server`.
 """
 from __future__ import annotations
 
@@ -360,7 +361,7 @@ def decode_solve_response(data: bytes, spec: BoardSpec, *, verify: bool = False,
                            hard_error, seed, accepted, runtime, timings, metrics)
 
 
-DEFAULT_REMOTE = '100.73.247.126:8741'
+DEFAULT_REMOTE = ''
 _LIBRARY = Path(__file__).with_name('cpp') / 'libslime.so'
 _MAX_FRAME = 64 * 1024 * 1024
 
@@ -497,7 +498,7 @@ def _solve(spec, cfg, mode, branches, remote_url, client, verify):
     options = {'verify': cfg.verify if verify is None else verify, 'compute_metrics': cfg.compute_metrics}
     url = cfg.remote_url if remote_url is None else remote_url
     if url is None:
-        url = os.environ.get('PCB_SOLVER_REMOTE', DEFAULT_REMOTE)
+        url = os.environ.get('SLIME_SOLVER_REMOTE', os.environ.get('PCB_SOLVER_REMOTE', DEFAULT_REMOTE))
     fallback = None
     cached = client is None
     if cached and url.strip().lower() not in ('', 'local', 'off', '0'):

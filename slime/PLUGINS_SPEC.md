@@ -1,6 +1,6 @@
 # Pluggable Default Slime Architecture Contract
 
-Shared target directory: `/home/fungj/projects/slime/slime/`
+Shared target directory: `slime/` (inside your `slime` repository root).
 
 ## Worker A owns: `kicad_io.py`, `overrides.py`, `test_kicad_overrides.py`
 

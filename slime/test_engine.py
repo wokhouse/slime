@@ -208,7 +208,7 @@ class TransportTests(unittest.TestCase):
         spec = make_two_onion_board()
         error = b'SLR1' + pack('I', 1) + text('invalid config')
         with (mock_server(b'OK:test:2', error, response(spec)) as (url, frames),
-              patch.dict(os.environ, PCB_SOLVER_REMOTE=url), patch.object(rf, '_solve_local') as local):
+              patch.dict(os.environ, {'SLIME_SOLVER_REMOTE': url}), patch.object(rf, '_solve_local') as local):
             with self.assertRaisesRegex(RuntimeError, 'invalid config'):
                 rf.solve_slime(spec)
             self.assertEqual(rf.solve_slime(spec).backend, 'remote')
@@ -337,19 +337,22 @@ class LocalSolverTests(unittest.TestCase):
             print(f'{name} median_wall_ms={median(times):.3f} max_wall_ms={max(times):.3f}')
 
 
-class BingBongTests(unittest.TestCase):
+class RemoteWorkerTests(unittest.TestCase):
     def test_remote_health_and_solve(self):
         # A local fallback is not evidence that a remote solve succeeded.
+        remote = os.environ.get('SLIME_SOLVER_REMOTE', os.environ.get('PCB_SOLVER_REMOTE', '')).strip()
+        if not remote or remote.lower() in ('local', 'off', '0'):
+            self.skipTest('SLIME_SOLVER_REMOTE not configured')
         spec = make_two_onion_board()
-        with rf.RemoteSolverClient() as client:
+        with rf.RemoteSolverClient(remote) as client:
             try:
                 health = client.health()
-            except (ConnectionRefusedError, TimeoutError) as e:
-                self.skipTest(f'Bing Bong daemon unavailable: {e}')
+            except (ConnectionRefusedError, TimeoutError, OSError) as e:
+                self.skipTest(f'remote slime_server unavailable: {e}')
             self.assertRegex(health, r'^OK:.+:[1-9][0-9]*(:cuda=[01])?$')
             with patch.object(rf, '_solve_local', side_effect=AssertionError('unexpected fallback')):
                 res = rf.solve_slime(spec, rf.SlimeConfig(enable_cg_alns=False), seed=7,
-                                         client=client, verify=True, branches=BRANCHES)
+                                     client=client, verify=True, branches=BRANCHES)
             self.assertEqual(res.backend, 'remote')
             self.assertEqual(res.seed_used, 7)
             self.assertTrue(res.hard_ok, res.hard_error)
@@ -357,7 +360,7 @@ class BingBongTests(unittest.TestCase):
             self.assertIn('input', res.detour_results)
             self.assertEqual(client.health(), health)
 
-            # Also exercise live RTX 4090 CUDA Physarum op=2 when cuda=1 is advertised!
+            # Also exercise live CUDA Physarum op=2 when cuda=1 is advertised!
             if ':cuda=1' in health:
                 import numpy as np
                 from slime.route.physarum import decode_physarum_response, encode_physarum_request
