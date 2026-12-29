@@ -1,0 +1,571 @@
+"""Slime C++ solver bridge. No library load or network I/O at import time.
+
+Coordinates stay in integer nm; angles are KiCad degrees on both faces. SL01
+part ids follow BoardSpec.parts insertion order, not sorted reference order.
+Use remote_url='local' to bypass Bing Bong, or set PCB_SOLVER_REMOTE=host:port.
+"""
+from __future__ import annotations
+
+import ctypes
+import math
+import os
+import socket
+import struct
+import threading
+import time
+import weakref
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
+from functools import lru_cache
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import numpy as np
+import shapely as sh
+
+from .detour import BranchSpec, DetourResult
+from .model import BoardSpec, NetSpec, Pose, architectural_metrics, verify_hard_geometry
+
+
+@dataclass(frozen=True)
+class SlimeConfig:
+    seeds: Sequence[int] = (42, 7, 13, 29)
+    angle_mode: str | int = 'cardinal'
+    sat_step_nm: int = 250_000
+    detour_grid_mm: float = .20
+    enable_cg_alns: bool = True
+    alns_budget_ms: float = 250.
+    pathfinder_iters: int = 4
+    ot_max_iters: int = 12
+    porosity_strength: float = 1.
+    num_threads: int = 0
+    explicit_nuclei: Sequence[str] = ()
+    explicit_couples: Sequence[Sequence[str]] = ()
+    circle_center_nm: tuple[int, int] | None = None
+    warm_poses: Mapping[str, Pose] | None = None
+    dirty_parts: Sequence[str] = ()
+    remote_url: str | None = None
+    verify: bool = False
+    compute_metrics: bool = True
+
+
+def _polygons(g):
+    """Flatten only where SL01 has a vector of polygons; never drop islands."""
+    if g.is_empty:
+        return
+    if isinstance(g, sh.Polygon):
+        yield g
+    elif isinstance(g, (sh.MultiPolygon, sh.GeometryCollection)):
+        for item in g.geoms:
+            yield from _polygons(item)
+    else:
+        raise TypeError(f'expected polygonal geometry, got {g.geom_type}')
+
+
+class _Writer:
+    def __init__(self):
+        self.buf = bytearray()
+
+    def put(self, fmt, *args):
+        self.buf.extend(struct.pack('<' + fmt, *args))
+
+    def string(self, s):
+        b = s.encode('utf-8')
+        self.put('I', len(b))
+        self.buf.extend(b)
+
+    def vector(self, fmt, values):
+        self.put('I', len(values))
+        if len(values):
+            self.put(f'{len(values)}{fmt}', *values)
+
+    def ring(self, ring):
+        # Shapely closes every ring. RF accepts open rings, avoiding a zero-length edge.
+        xy = sh.get_coordinates(ring)[:-1]
+        if not 3 <= len(xy) <= 1_000_000 or not np.isfinite(xy).all():
+            raise ValueError('invalid SL01 ring')
+        self.put('I', len(xy))
+        self.buf.extend(np.rint(xy).astype('<i8').tobytes())
+
+    def poly(self, g):
+        if g.is_empty:
+            self.put('II', 0, 0)
+            return
+        if not isinstance(g, sh.Polygon):
+            pieces = list(_polygons(g))
+            if len(pieces) != 1:
+                raise ValueError('SL01 requires one polygon per court, fab or pad')
+            g = pieces[0]
+        self.ring(g.exterior)
+        self.put('I', len(g.interiors))
+        for hole in g.interiors:
+            self.ring(hole)
+
+    def polys(self, geoms):
+        pieces = [p for g in geoms for p in _polygons(g)]
+        self.put('I', len(pieces))
+        for p in pieces:
+            self.poly(p)
+
+
+def encode_board_request(spec: BoardSpec, config: SlimeConfig | None = None, *,
+                         mode: int = 0, branches: Sequence[BranchSpec] = ()) -> bytes:
+    """Serialize SL01 (0 portfolio, 1 single, 2 incremental) exactly as slime_wire.hpp."""
+    cfg = config or SlimeConfig()
+    angle = {'cardinal': 0, 'octilinear': 1, 'radial_rim': 2}.get(cfg.angle_mode, cfg.angle_mode)
+    if spec.face not in ('F', 'B') or mode not in (0, 1, 2) or angle not in (0, 1, 2):
+        raise ValueError('invalid face, solve mode or angle mode')
+    if not cfg.seeds or any(not 0 <= s <= 0xffffffff for s in cfg.seeds):
+        raise ValueError('seeds must be nonempty uint32 values')
+    if (cfg.sat_step_nm <= 0 or not math.isfinite(cfg.detour_grid_mm) or cfg.detour_grid_mm < 1e-6
+            or cfg.num_threads < 0 or not 0 <= cfg.alns_budget_ms < math.inf):
+        raise ValueError('invalid grid, thread count or ALNS budget')
+    warm = cfg.warm_poses or {}
+    if warm and warm.keys() != spec.parts.keys():
+        raise ValueError('warm_poses must be empty or contain exactly the board references')
+    if mode != 2 and (warm or cfg.dirty_parts):
+        raise ValueError('warm_poses and dirty_parts require incremental mode')
+    ids = {ref: i for i, ref in enumerate(spec.parts)}
+
+    def part_id(ref):
+        if ref not in ids:
+            raise ValueError(f'unknown part: {ref}')
+        return ids[ref]
+
+    nets = list(spec.nets)
+    net_ids = {n.name: i for i, n in enumerate(nets)}
+    if len(nets) != len(net_ids):
+        raise ValueError('duplicate net name')
+    pins = {}
+    for ref, part in spec.parts.items():
+        for j, pad in enumerate(part.pads):
+            # Match model.py's first-pad lookup for stacked pins. Geometry needs a
+            # shared net id even for unscored copper (notably omitted GND nets).
+            pins.setdefault((ref, pad.num), (ids[ref], j))
+            if pad.net and pad.net not in net_ids:
+                net_ids[pad.net] = len(nets)
+                nets.append(NetSpec(pad.net, 3, 1., []))
+
+    def pin(key):
+        if key not in pins:
+            raise ValueError(f'unknown pad: {key}')
+        return pins[key]
+
+    w = _Writer()
+    w.put('4sI', b'SL01', mode)
+    w.string(spec.name)
+    center = cfg.circle_center_nm
+    w.put('c4qBqq', spec.face.encode('ascii'), spec.gap_nm, spec.copper_gap_nm,
+          spec.ink_pad_gap_nm, spec.ink_fab_gap_nm, center is not None, *(center or (0, 0)))
+    w.vector('q', spec.datum_x_nm)
+    w.vector('q', spec.datum_y_nm)
+    w.polys([spec.edge_poly])
+    w.polys([spec.allowed_poly])
+    w.polys(g for _, g in spec.ink_polys)
+    w.put('I', len(ids))
+    for ref, part in spec.parts.items():
+        w.put('i', ids[ref])
+        w.string(ref)
+        fab = part.fab0 is not None and not part.fab0.is_empty
+        flags = part.fixed | (part.can_rotate << 1) | (part.is_two_pin << 2) | (fab << 3)
+        w.put('Bqqd', flags, part.x0_nm, part.y0_nm, part.ang0_deg)
+        w.string(part.role)
+        w.poly(part.court0)
+        if fab:
+            w.poly(part.fab0)
+        w.vector('d', part.allowed_angles)
+        w.put('I', len(part.pads))
+        for pad in part.pads:
+            w.string(pad.num)
+            w.put('i', net_ids[pad.net] if pad.net else -1)
+            w.string(pad.net)
+            w.put('qqi', pad.x0_nm, pad.y0_nm, pad.index)
+            w.poly(pad.poly0)
+    obstacles = [(ob, p) for ob in spec.obstacles for p in _polygons(ob.poly)]
+    w.put('I', len(obstacles))
+    for ob, p in obstacles:
+        w.string(ob.id)
+        w.string(ob.kind)
+        w.put('q', ob.gap_nm)
+        w.poly(p)
+    rules = [(rule, p) for rule in spec.moving_rules for p in _polygons(rule.poly0)]
+    w.put('I', len(rules))
+    for rule, p in rules:
+        w.string(rule.id)
+        w.put('Bq', rule.keep_angle_fixed, rule.gap_nm)
+        w.vector('i', [part_id(r) for r in rule.owners])
+        w.poly(p)
+    w.put('I', len(nets))
+    for i, net in enumerate(nets):
+        w.put('i', i)
+        w.string(net.name)
+        w.put('iddI', net.tier, net.weight, net.width_mm, len(net.pins))
+        for key in net.pins:
+            w.put('ii', *pin(key))
+    w.put('I', len(branches))
+    for br in branches:
+        w.string(br.id)
+        w.put('i', net_ids.get(br.net, -1))
+        w.string(br.net)
+        w.put('4iddB', *pin(br.a), *pin(br.b), br.width_mm, br.weight, br.front_only)
+    w.vector('I', cfg.seeds)
+    w.put('iqdBdiidi', angle, cfg.sat_step_nm, cfg.detour_grid_mm, cfg.enable_cg_alns,
+          cfg.alns_budget_ms, cfg.pathfinder_iters, cfg.ot_max_iters, cfg.porosity_strength,
+          cfg.num_threads)
+    w.vector('i', [part_id(r) for r in cfg.explicit_nuclei])
+    w.put('I', len(cfg.explicit_couples))
+    for group in cfg.explicit_couples:
+        w.vector('i', [part_id(r) for r in group])
+    w.put('BI', mode == 2, len(warm))
+    if warm:
+        for ref in ids:
+            q = warm[ref]
+            w.put('qqd', q.x_nm, q.y_nm, q.ang_deg)
+    w.vector('i', [part_id(r) for r in cfg.dirty_parts])
+    return bytes(w.buf)
+
+
+@dataclass(frozen=True)
+class BranchRouteResult(DetourResult):
+    via_count: int
+    congestion_cost: float
+
+
+@dataclass(frozen=True)
+class NegotiatedSummary:
+    unroutable_count: int
+    total_vias: int
+    worst_detour_ratio: float
+    mean_detour_ratio: float
+    overlap_cells: int
+    runtime_ms: float
+    results: list[BranchRouteResult]
+
+
+@dataclass
+class SlimeResult:
+    poses: dict[str, Pose]
+    owner1: dict[str, str | None]
+    shell: dict[str, int]
+    is_bridge: dict[str, bool]
+    voronoi_centers_mm: dict[str, tuple[float, float]]
+    voronoi_weights_mm2: dict[str, float]
+    route_summary: NegotiatedSummary
+    total_wl_mm: float
+    tier1_wl_mm: float
+    crossings: int
+    hard_ok: bool
+    hard_error: str
+    seed_used: int
+    alns_accepted: int
+    runtime_ms: float
+    timings: dict[str, float]
+    metrics: dict[str, float]
+    backend: str = 'decoded'
+    fallback_reason: str | None = None
+
+    @property
+    def detour_results(self) -> dict[str, BranchRouteResult]:
+        return {br.branch_id: br for br in self.route_summary.results}
+
+
+class _Reader:
+    def __init__(self, data):
+        self.data = memoryview(data)
+        self.pos = 0
+
+    def take(self, n):
+        start = self.pos
+        self.pos += n
+        if self.pos > len(self.data):
+            raise ValueError('truncated SLR1 response')
+        return self.data[start:self.pos]
+
+    def get(self, fmt):
+        return struct.unpack('<' + fmt, self.take(struct.calcsize('<' + fmt)))
+
+    def count(self):
+        return self.get('I')[0]
+
+    def string(self):
+        return bytes(self.take(self.count())).decode('utf-8')
+
+    def records(self, fmt):
+        item = struct.Struct('<' + fmt)
+        return item.iter_unpack(self.take(self.count() * item.size))
+
+    def finish(self):
+        if self.pos != len(self.data):
+            raise ValueError('trailing bytes in SLR1 response')
+
+
+def decode_solve_response(data: bytes, spec: BoardSpec, *, verify: bool = False,
+                          compute_metrics: bool = True) -> SlimeResult:
+    """Decode SLR1 against the same spec used for SL01. Native errors are not transport errors."""
+    r = _Reader(data)
+    magic, status = r.get('4sI')
+    if magic != b'SLR1':
+        raise ValueError('bad SLR1 magic')
+    if status:
+        error = r.string()
+        r.finish()
+        raise RuntimeError(f'Slime: {error}')
+    hard_ok = bool(r.get('B')[0])
+    hard_error = r.string()
+    seed, accepted, runtime = r.get('Iid')
+    stages = ('prep_ms', 'ot_ms', 'growth_ms', 'alns_ms', 'route_ms')
+    timings = dict(zip(stages, r.get('5d')))
+    wl, tier1, crossings = r.get('ddi')
+    refs = tuple(spec.parts)
+
+    def ref(i):
+        if not 0 <= i < len(refs):
+            raise ValueError(f'invalid SLR1 part id: {i}')
+        return refs[i]
+
+    def per_part(fmt, convert):
+        n = r.count()
+        if not n and fmt != 'qqd':
+            return {}
+        if n != len(refs):
+            raise ValueError('SLR1 part count mismatch')
+        return {key: convert(*r.get(fmt)) for key in refs}
+
+    poses = per_part('qqd', Pose)
+    owners = per_part('i', lambda i: None if i == -1 else ref(i))
+    shell = per_part('i', int)
+    bridges = per_part('B', bool)
+    centers, weights = {}, {}
+    for i, x, y, weight in r.records('iddd'):
+        centers[ref(i)] = (x, y)
+        weights[ref(i)] = weight
+    summary = r.get('iiddid')
+    routes = []
+    for _ in range(r.count()):
+        name = r.string()
+        found, length, straight, clear, ratio, vias, cost = r.get('BddBdid')
+        path = list(r.records('dd'))
+        routes.append(BranchRouteResult(name, bool(found), length, straight, bool(clear),
+                                        ratio, path, vias, cost))
+    r.finish()
+    if verify:
+        issues = verify_hard_geometry(spec, poses)
+        if issues:
+            hard_ok = False
+            hard_error = '; '.join(filter(None, [hard_error, 'Shapely: ' + '; '.join(issues)]))
+    modules = {key: owner for key, owner in owners.items() if owner is not None}
+    metrics = architectural_metrics(spec, poses, modules) if compute_metrics else {}
+    return SlimeResult(poses, owners, shell, bridges, centers, weights,
+                           NegotiatedSummary(*summary, routes), wl, tier1, crossings, hard_ok,
+                           hard_error, seed, accepted, runtime, timings, metrics)
+
+
+DEFAULT_REMOTE = '100.73.247.126:8741'
+_LIBRARY = Path(__file__).with_name('cpp') / 'libslime.so'
+_MAX_FRAME = 64 * 1024 * 1024
+
+
+@lru_cache(maxsize=1)
+def _library():
+    try:
+        lib = ctypes.CDLL(str(_LIBRARY))
+    except OSError as e:
+        raise RuntimeError(f'cannot load {_LIBRARY}; run {_LIBRARY.with_name("build_and_deploy.sh")}: {e}') from e
+    lib.slime_solve_binary.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_void_p),
+                                    ctypes.POINTER(ctypes.c_size_t)]
+    lib.slime_solve_binary.restype = ctypes.c_int
+    lib.slime_free_buffer.argtypes = [ctypes.c_void_p]
+    lib.slime_free_buffer.restype = None
+    lib.slime_version_string.argtypes = []
+    lib.slime_version_string.restype = ctypes.c_char_p
+    return lib
+
+
+def _solve_local(request: bytes) -> bytes:
+    lib = _library()
+    out, n = ctypes.c_void_p(), ctypes.c_size_t()
+    status = lib.slime_solve_binary(request, len(request), ctypes.byref(out), ctypes.byref(n))
+    try:
+        # Even a nonzero return can carry an SLR1 diagnostic that the caller needs.
+        if not out or n.value < 8:
+            raise RuntimeError(f'slime_solve_binary returned {status} without an SLR1 response')
+        return ctypes.string_at(out, n.value)
+    finally:
+        if out:
+            lib.slime_free_buffer(out)
+
+
+def _recv_exact(sock: socket.socket, size: int) -> bytes:
+    buf = bytearray(size)
+    rest = memoryview(buf)
+    while rest:
+        count = sock.recv_into(rest)
+        if not count:
+            raise ConnectionError('EOF during Slime frame')
+        rest = rest[count:]
+    return bytes(buf)
+
+
+class RemoteSolverClient:
+    """Persistent SLT1 connection. Raw methods never disguise a local solve as remote.
+
+    Pass client= to solve_slime* for automatic fallback. A reply to either op
+    is a u32 little-endian size followed by that many payload bytes.
+    """
+    def __init__(self, remote_url: str = DEFAULT_REMOTE, *, connect_timeout: float = .15,
+                 timeout: float = 60.):
+        endpoint = urlsplit(remote_url if '://' in remote_url else 'tcp://' + remote_url)
+        if (endpoint.scheme != 'tcp' or not endpoint.hostname or not endpoint.port
+                or endpoint.username is not None or endpoint.path or endpoint.query or endpoint.fragment):
+            raise ValueError('expected Slime host:port or tcp://host:port')
+        self.remote_url = remote_url
+        self.address = (endpoint.hostname, endpoint.port)
+        self.connect_timeout = connect_timeout
+        self.timeout = timeout
+        self._lock = threading.RLock()
+        self._sock: socket.socket | None = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def close(self):
+        with self._lock:
+            if self._sock is not None:
+                self._release()
+                self._sock = None
+
+    def _call(self, op, data):
+        if len(data) > _MAX_FRAME:
+            raise ValueError('request exceeds SLT1 frame limit')
+        with self._lock:
+            try:
+                if self._sock is None:
+                    self._sock = socket.create_connection(self.address, self.connect_timeout)
+                    self._release = weakref.finalize(self, self._sock.close)
+                    self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                sock = self._sock
+                sock.settimeout(self.timeout if op else self.connect_timeout)
+                sock.sendall(struct.pack('<4sII', b'SLT1', op, len(data)) + data)
+                size, = struct.unpack('<I', _recv_exact(sock, 4))
+                if not 0 < size <= (_MAX_FRAME if op else 4096):
+                    raise ConnectionError(f'invalid SLT1 reply length: {size}')
+                return _recv_exact(sock, size)
+            except BaseException:
+                # Never reuse a failed or interrupted frame.
+                self.close()
+                raise
+
+    def health(self) -> str:
+        payload = self._call(0, b'')
+        if not payload.startswith(b'OK:'):
+            raise ConnectionError('invalid Slime health response')
+        parts = payload.decode('utf-8').split(':')
+        if len(parts) < 3 or not parts[2].isdigit():
+            raise ConnectionError('invalid Slime health response')
+        return ':'.join(parts)
+
+    def solve_binary(self, request: bytes) -> bytes:
+        return self._call(1, request)
+
+    def physarum_binary(self, request: bytes) -> bytes:
+        return self._call(2, request)
+
+
+class _Connections(threading.local):
+    """One reusable connection per calling thread; limit retries on a down host."""
+    client = None
+    retry_at = 0.
+    failure = None
+
+    def get(self, url):
+        if self.client is None or self.client.remote_url != url:
+            if self.client:
+                self.client.close()
+            self.client = RemoteSolverClient(url)
+            self.retry_at = 0.
+        return self.client
+
+
+_connections = _Connections()
+
+
+def _solve(spec, cfg, mode, branches, remote_url, client, verify):
+    request = encode_board_request(spec, cfg, mode=mode, branches=branches)
+    options = {'verify': cfg.verify if verify is None else verify, 'compute_metrics': cfg.compute_metrics}
+    url = cfg.remote_url if remote_url is None else remote_url
+    if url is None:
+        url = os.environ.get('PCB_SOLVER_REMOTE', DEFAULT_REMOTE)
+    fallback = None
+    cached = client is None
+    if cached and url.strip().lower() not in ('', 'local', 'off', '0'):
+        client = _connections.get(url)
+        if time.monotonic() < _connections.retry_at:
+            fallback = _connections.failure
+            client = None
+    if client is not None:
+        try:
+            # Probe once per auto-connection, before disclosing the board or
+            # committing to the longer solve timeout. Keep hot calls to one RTT.
+            if cached and client._sock is None:
+                client.health()
+            result = decode_solve_response(client.solve_binary(request), spec, **options)
+        except (OSError, ValueError) as e:
+            client.close()
+            fallback = f'{client.remote_url}: {e}'
+            if cached:
+                _connections.failure = fallback
+                _connections.retry_at = time.monotonic() + 2.
+        else:
+            result.backend = 'remote'
+            return result
+    try:
+        result = decode_solve_response(_solve_local(request), spec, **options)
+    except RuntimeError as e:
+        if fallback:
+            e.add_note('remote unavailable: ' + fallback)
+        raise
+    result.backend = 'local'
+    result.fallback_reason = fallback
+    return result
+
+
+def solve_slime(spec: BoardSpec, config: SlimeConfig | None = None, *,
+                    seed: int | None = None, branches: Sequence[BranchSpec] = (),
+                    remote_url: str | None = None, client: RemoteSolverClient | None = None,
+                    verify: bool | None = None) -> SlimeResult:
+    """Single-seed solve (uses the first configured seed unless overridden)."""
+    cfg = config or SlimeConfig()
+    if seed is not None:
+        cfg = replace(cfg, seeds=(seed,))
+    return _solve(spec, cfg, 1, branches, remote_url, client, verify)
+
+
+def solve_slime_portfolio(spec: BoardSpec, config: SlimeConfig | None = None, *,
+                              seeds: Sequence[int] | None = None, branches: Sequence[BranchSpec] = (),
+                              remote_url: str | None = None, client: RemoteSolverClient | None = None,
+                              verify: bool | None = None) -> SlimeResult:
+    """Run one native OpenMP portfolio and return its best placement."""
+    cfg = config or SlimeConfig()
+    if seeds is not None:
+        cfg = replace(cfg, seeds=tuple(seeds))
+    return _solve(spec, cfg, 0, branches, remote_url, client, verify)
+
+
+def solve_slime_incremental(spec: BoardSpec, warm_poses: Mapping[str, Pose] | None = None,
+                                dirty_parts: Sequence[str] | None = None, config: SlimeConfig | None = None, *,
+                                branches: Sequence[BranchSpec] = (), remote_url: str | None = None,
+                                client: RemoteSolverClient | None = None,
+                                verify: bool | None = None) -> SlimeResult:
+    """Re-place dirty refs and coupled partners; empty poses use the board's original positions.
+
+    Omitted arguments inherit the config. Fixed parts always use their board poses.
+    """
+    cfg = config or SlimeConfig()
+    if warm_poses is not None:
+        cfg = replace(cfg, warm_poses=warm_poses)
+    if dirty_parts is not None:
+        cfg = replace(cfg, dirty_parts=tuple(dirty_parts))
+    return _solve(spec, cfg, 2, branches, remote_url, client, verify)

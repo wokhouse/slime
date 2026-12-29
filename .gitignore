@@ -12,6 +12,7 @@ data/
 *.so
 *.o
 *.new
-cloister/cpp/routeflow_server*
-cloister/cpp/*.pid
-cloister/cpp/*.log
+slime/cpp/slime_server*
+slime/cpp/physarum_cuda.o
+slime/cpp/*.pid
+slime/cpp/*.log

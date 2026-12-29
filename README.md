@@ -1,11 +1,36 @@
-# Fieldplace
+# slime
+
+Physarum (slime-mold) multi-commodity vascular PCB placement, C/CUDA-accelerated routing, and KiCad 10 verification engine.
+
+## Quick start
+
+```bash
+cd /home/fungj/projects/slime
+# Placement (C++20 / Onion-Skin + Physarum vascular porosity, Bing Bong offload)
+.venv/bin/python -B -m slime plan board.kicad_pcb -o /tmp/slime-plan --angle-mode octilinear
+
+# Routing (2-layer multi-commodity Physarum on RTX 4090 CUDA + 80 um C negotiated router + 0/45/90 straightener + KiCad DRC)
+.venv/bin/python -B -m slime route board.kicad_pcb -o /tmp/slime-route
+
+# Photorealistic 3D catalog render (Bing Bong RTX 4090 OptiX)
+.venv/bin/python -B -m slime render board.kicad_pcb -o /tmp/slime-render
+
+# Rebuild C++20 libslime.so + CUDA sm_89 slime_server on Bing Bong and verify LAN RPC
+bash slime/cpp/build_and_deploy.sh
+
+# Full unit test suites
+.venv/bin/python -B -m slime selftest
+.venv/bin/python -B -m slime.route selftest
+```
+
+## Fieldplace (legacy placement benchmark)
 
 Use Fieldplace to compare placements on an unrouted KiCad board. It returns one JSON proposal to stdout. It does not edit the board. The [comparison](REPORT.md) shows where the global search helps and where the local search wins.
 
-## Run it here
+### Run it here
 
 ```bash
-cd /home/fungj/projects/routeflow
+cd /home/fungj/projects/slime
 .venv/bin/python -B -m fieldplace private/results/control/order.kicad_pcb private/results/control/order.json
 ```
 
@@ -58,7 +83,7 @@ The build checks the bundled original source and lockfile, then builds and tests
 The replay uses the local check-48 archive and its existing `~/venvs/kicad-mcp` interpreter. It checks the archive, copies the recipe to a new scratch directory and stops before saved routing. The benchmark only accepts this scratch copy. Use an unused output directory.
 
 ```bash
-cd /home/fungj/projects/routeflow
+cd /home/fungj/projects/slime
 export OPENBLAS_NUM_THREADS=1
 REPLAY48=$(.venv/bin/python -B -m bench.replay) || exit 1
 export REPLAY48
@@ -74,7 +99,7 @@ export REPLAY48
 Run this locally after the private benchmark. The companion includes the original five Python files, pinned requirements and American Embedded's license. It does not install a KiCad plugin or connect to an editor. `bench.ks_panel` supplies native pad polygons and explicit track, clearance, via and edge values. It replaces only the live geometry loader and rule resolver for the comparison. The results do not enter the placement score.
 
 ```bash
-cd /home/fungj/projects/routeflow
+cd /home/fungj/projects/slime
 study=$(mktemp -d "$TMPDIR/ks-panel.XXXXXXXX") || exit 1
 tar -xzf vendor/kistack-study.tar.gz -C "$study"
 uv venv --python 3.12 "$study/env"

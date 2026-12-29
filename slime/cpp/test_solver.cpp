@@ -1,0 +1,313 @@
+#include "slime_capi.h"
+#include "slime_wire.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <stdexcept>
+#include <tuple>
+
+using namespace slime;
+
+namespace {
+#define CHECK(cond) do { if (!(cond)) throw std::runtime_error(#cond); } while (false)
+
+Poly rect(int64_t x, int64_t y, int64_t w, int64_t h) {
+    Poly p;
+    p.outer = {{x-w/2, y-h/2}, {x+w/2, y-h/2}, {x+w/2, y+h/2}, {x-w/2, y+h/2}};
+    compute_poly_meta(p);
+    return p;
+}
+
+BoardData fixture() {
+    BoardData b;
+    b.name = "two onions";
+    b.edge_polys = {rect(18*NM, 12*NM, 36*NM, 24*NM)};
+    b.allowed_polys = {rect(18*NM, 12*NM, 35*NM, 23*NM)};
+    auto part = [&](const char* ref, int x, int y, bool fixed, bool passive) {
+        PartSpec p;
+        p.id = int(b.parts.size()); p.ref = ref; p.fixed = fixed;
+        p.can_rotate = !fixed; p.is_two_pin = passive;
+        p.x0_nm = x*NM; p.y0_nm = y*NM;
+        p.court0 = rect(x*NM, y*NM, passive ? 2*NM : 4*NM, passive ? NM : 4*NM);
+        p.allowed_angles = {0, 90, 180, 270};
+        b.parts.push_back(p);
+    };
+    part("J1", 3, 12, true, false);
+    part("U1", 12, 12, false, false);
+    part("U2", 26, 12, false, false);
+    part("C1", 11, 5, false, true);
+    part("R1", 16, 19, false, true);
+    part("R2", 19, 19, false, true);
+    part("R3", 22, 19, false, true);
+    part("R4", 30, 6, false, true);
+    b.parts[7].can_rotate = false;
+    auto wire = [&](const char* name, int tier, int a, int c, int dx, int dy, int ex, int ey) {
+        NetSpec n;
+        n.id = int(b.nets.size()); n.name = name; n.tier = tier; n.weight = tier == 1 ? 15 : 6;
+        auto pin = [&](int i, int u, int v) {
+            auto& p = b.parts[i];
+            int k = int(p.pads.size());
+            int64_t x = p.x0_nm + u*NM/10, y = p.y0_nm + v*NM/10;
+            p.pads.push_back({std::to_string(k+1), n.id, name, x, y, rect(x, y, NM/2, NM/2), k});
+            n.pins.emplace_back(i, k);
+        };
+        pin(a, dx, dy); pin(c, ex, ey);
+        b.nets.push_back(n);
+    };
+    wire("IN", 2, 0, 1, 15, 0, -15, 0);
+    wire("LOCAL", 1, 1, 3, 0, -15, -6, 0);
+    wire("OUT", 2, 1, 4, 15, 0, -6, 0);
+    wire("A", 3, 4, 5, 6, 0, -6, 0);
+    wire("B", 3, 5, 6, 6, 0, -6, 0);
+    wire("ADC", 2, 6, 2, 6, 0, -15, 0);
+    wire("LOAD", 3, 2, 7, 15, 0, -6, 0);
+    wire("GND", 3, 3, 7, 6, 0, 6, 0);
+    b.explicit_branches = {{"input", 0, "IN", 0, 0, 1, 0, .18, 6, false}};
+    return b;
+}
+
+bool same(Pose a, Pose b) {
+    return a.x_nm == b.x_nm && a.y_nm == b.y_nm && a.ang_deg == b.ang_deg;
+}
+
+auto rank_result(const SolveResult& r) {
+    const auto& s = r.route_summary;
+    int detour_band = s.worst_detour_ratio <= 1.15
+        ? 0
+        : int(std::ceil((std::min(s.worst_detour_ratio, 100.0) - 1.15) / 0.05));
+    return std::tuple(!r.hard_ok, s.unroutable_count, s.overlap_cells, detour_band,
+                      s.total_vias, r.crossings, r.total_wl_mm, s.worst_detour_ratio);
+}
+
+void check_result(const BoardData& b, const SolveResult& r) {
+    if (!r.hard_ok) throw std::runtime_error(r.hard_error);
+    CHECK(r.poses.size() == b.parts.size());
+    CHECK(verify_hard_geometry_cpp(b, r.poses).empty());
+    CHECK(same(r.poses[0], {3*NM, 12*NM, 0}));
+    CHECK(r.poses[7].ang_deg == 0);
+    CHECK(r.shell[1] == 0 && r.shell[2] == 0);
+    CHECK(r.poses[5].x_nm - r.poses[4].x_nm == 3*NM);
+    CHECK(r.poses[5].y_nm == r.poses[4].y_nm);
+    CHECK(!r.route_summary.results.empty());
+    CHECK(r.tier1_wl_mm > 0 && r.total_wl_mm > r.tier1_wl_mm);
+    auto segs = build_ratsnest_segments(b, r.poses, std::vector<uint8_t>(b.parts.size(), 1));
+    CHECK(r.crossings == count_segment_crossings(segs));
+    double length = 0, local = 0;
+    for (const auto& net : b.nets) {
+        if (net.name == "GND") continue;
+        CHECK(net.pins.size() == 2);
+        auto [i,j] = net.pins.front();
+        auto [k,l] = net.pins.back();
+        Pt a = part_pad_xy_at(b.parts[i],b.parts[i].pads[j],r.poses[i]);
+        Pt z = part_pad_xy_at(b.parts[k],b.parts[k].pads[l],r.poses[k]);
+        double d = std::hypot(z.x-a.x,z.y-a.y)/NM;
+        length += d;
+        if (net.tier == 1) local += d;
+    }
+    CHECK(std::abs(length - r.total_wl_mm) < 1e-6);
+    CHECK(std::abs(local - r.tier1_wl_mm) < 1e-6);
+    CHECK(r.runtime_ms > 0 && r.timings.route_ms > 0);
+}
+
+// Encode the fixture independently of the decoder, including the warm-start tail.
+std::vector<uint8_t> request(const BoardData& b, const SolverConfig& cfg, uint32_t mode) {
+    wire::Writer w;
+    auto ints = [&](const auto& xs) { w.u32(xs.size()); for (auto x : xs) w.i32(x); };
+    auto poly = [&](const Poly& p) {
+        w.u32(p.outer.size());
+        for (Pt pt : p.outer) { w.i64(pt.x); w.i64(pt.y); }
+        w.u32(0);
+    };
+    w.raw("SL01", 4); w.u32(mode); w.str(b.name); w.u8(b.face);
+    w.i64(b.gap_nm); w.i64(b.copper_gap_nm); w.i64(b.ink_pad_gap_nm); w.i64(b.ink_fab_gap_nm);
+    w.u8(0); w.i64(0); w.i64(0); w.u32(0); w.u32(0);
+    w.u32(1); poly(b.edge_polys[0]); w.u32(1); poly(b.allowed_polys[0]); w.u32(0);
+    w.u32(b.parts.size());
+    for (const auto& p : b.parts) {
+        w.i32(p.id); w.str(p.ref); w.u8(p.fixed | (p.can_rotate << 1) | (p.is_two_pin << 2));
+        w.i64(p.x0_nm); w.i64(p.y0_nm); w.f64(p.ang0_deg); w.str(p.role); poly(p.court0);
+        w.u32(p.allowed_angles.size()); for (double a : p.allowed_angles) w.f64(a);
+        w.u32(p.pads.size());
+        for (const auto& d : p.pads) {
+            w.str(d.num); w.i32(d.net_id); w.str(d.net_name); w.i64(d.x0_nm); w.i64(d.y0_nm);
+            w.i32(d.index); poly(d.poly0);
+        }
+    }
+    w.u32(0); w.u32(0); w.u32(b.nets.size());
+    for (const auto& n : b.nets) {
+        w.i32(n.id); w.str(n.name); w.i32(n.tier); w.f64(n.weight); w.f64(n.width_mm);
+        w.u32(n.pins.size()); for (auto [i, j] : n.pins) { w.i32(i); w.i32(j); }
+    }
+    w.u32(b.explicit_branches.size());
+    for (const auto& br : b.explicit_branches) {
+        w.str(br.id); w.i32(br.net_id); w.str(br.net_name); w.i32(br.part_a); w.i32(br.pad_a);
+        w.i32(br.part_b); w.i32(br.pad_b); w.f64(br.width_mm); w.f64(br.weight); w.u8(br.front_only);
+    }
+    ints(cfg.seeds); w.i32(cfg.angle_mode); w.i64(cfg.sat_step_nm); w.f64(cfg.detour_grid_mm);
+    w.u8(cfg.enable_cg_alns); w.f64(cfg.alns_budget_ms); w.i32(cfg.pathfinder_iters);
+    w.i32(cfg.ot_max_iters); w.f64(cfg.porosity_strength); w.i32(cfg.num_threads);
+    ints(cfg.explicit_nuclei);
+    w.u32(cfg.explicit_couples.size()); for (const auto& c : cfg.explicit_couples) ints(c);
+    w.u8(mode == 2); w.u32(cfg.warm_poses.size());
+    for (auto q : cfg.warm_poses) { w.i64(q.x_nm); w.i64(q.y_nm); w.f64(q.ang_deg); }
+    ints(cfg.dirty_parts);
+    return w.buf;
+}
+
+void roundtrip(const std::vector<uint8_t>& req, const SolveResult* expected) {
+    uint8_t* buf = nullptr;
+    size_t len = 0;
+    int rc = slime_solve_binary(req.data(), req.size(), &buf, &len);
+    CHECK(buf && len >= 8 && std::memcmp(buf, "SLR1", 4) == 0);
+    wire::Reader r{buf, len, 4, true};
+    uint32_t status = r.u32();
+    if (!expected) {
+        CHECK(rc != 0 && status != 0 && !r.str().empty());
+    } else {
+        CHECK(rc == 0 && status == 0 && r.u8() == 1 && r.str().empty());
+        CHECK(r.u32() == expected->seed_used);
+        r.i32(); for (int i = 0; i < 6; ++i) r.f64();
+        CHECK(r.f64() == expected->total_wl_mm && r.f64() == expected->tier1_wl_mm);
+        CHECK(r.i32() == expected->crossings && r.u32() == expected->poses.size());
+        for (auto q : expected->poses) CHECK(same(q, {r.i64(), r.i64(), r.f64()}));
+    }
+    CHECK(r.ok);
+    slime_free_buffer(buf);
+}
+
+void report(const char* label, const SolveResult& r) {
+    const auto& t = r.timings;
+    std::printf("%s seed=%u total=%.3f prep=%.3f ot=%.3f growth=%.3f alns=%.3f route=%.3f ms "
+                "accepted=%d failed=%d worst=%.4f crossings=%d vias=%d wl=%.4f mm\n", label,
+                r.seed_used, r.runtime_ms, t.prep_ms, t.ot_ms, t.growth_ms, t.alns_ms, t.route_ms,
+                r.alns_accepted, r.route_summary.unroutable_count, r.route_summary.worst_detour_ratio,
+                r.crossings, r.route_summary.total_vias, r.total_wl_mm);
+}
+// SAT sees empty courtyard sites on the left, but exact ink clearance fails
+// there. The only valid origin is off the center grid in this narrow strip.
+void test_full_scan() {
+    BoardData b;
+    b.edge_polys = {rect(6*NM, 3*NM, 12*NM, 6*NM)};
+    b.allowed_polys = {rect(6*NM, 2625000, 12*NM, 1250000)};
+    b.ink_polys = {rect(4*NM, 3*NM, 8*NM, 4*NM)};
+    PartSpec p;
+    p.ref = "R1"; p.can_rotate = false;
+    p.x0_nm = NM; p.y0_nm = 1600000; // native is outside the strip
+    p.court0 = rect(p.x0_nm, p.y0_nm, 1700000, 1200000);
+    p.has_fab = true; p.fab0 = p.court0;
+    b.parts.push_back(p);
+    SolverConfig cfg;
+    cfg.enable_cg_alns = false;
+    auto r = solve_single_seed(b,cfg,15);
+    CHECK(r.hard_ok && r.poses[0].x_nm > 8*NM);
+    CHECK(r.poses[0].y_nm >= 2600000 && r.poses[0].y_nm <= 2650000);
+}
+
+void test_errors(BoardData b, SolverConfig cfg) {
+    auto malformed = request(b,cfg,1);
+    malformed[0] = 'X'; roundtrip(malformed,nullptr);
+    malformed[0] = 'R'; malformed.push_back(1); roundtrip(malformed,nullptr);
+    // Last count is dirty_parts; malformed lengths must be rejected before resize.
+    auto short_req = request(b,cfg,1);
+    std::fill(short_req.end()-4,short_req.end(),0xff);
+    roundtrip(short_req,nullptr);
+    size_t len = 42;
+    CHECK(slime_solve_binary(nullptr,0,nullptr,&len) != 0 && len == 0);
+    cfg.sat_step_nm = 0; roundtrip(request(b,cfg,0),nullptr);
+    cfg.sat_step_nm = 250000; b.nets[0].pins[0].second = -1;
+    roundtrip(request(b,cfg,0),nullptr);
+}
+} // namespace
+
+int main() try {
+    auto b = fixture();
+    SolverConfig cfg;
+    cfg.seeds = {19, 7, 42, 31}; cfg.num_threads = 2;
+    cfg.explicit_nuclei = {1, 2}; cfg.explicit_couples = {{4, 5}};
+    cfg.enable_cg_alns = false;
+    test_errors(b,cfg);
+    test_full_scan();
+    // A rule with a mechanical owner pins the entire group. An OT plan
+    // must not overwrite the already committed other owner's native pose.
+    auto pinned = b;
+    pinned.moving_rules = {{"hold", {0,1}, rect(12*NM,12*NM,NM,NM), 0, true}};
+    auto fixed_group = solve_single_seed(pinned,cfg,19);
+    CHECK(fixed_group.hard_ok && same(fixed_group.poses[1], {12*NM,12*NM,0}));
+    auto single = solve_single_seed(b, cfg, cfg.seeds.front());
+    check_result(b, single); report("single", single);
+    CHECK(single.voronoi_nuclei.size() == 2 && single.timings.ot_ms > 0);
+    CHECK(single.alns_accepted == 0 && single.timings.alns_ms == 0);
+    auto best = single;
+    for (auto seed : cfg.seeds) {
+        auto r = solve_single_seed(b, cfg, seed);
+        if (rank_result(r) < rank_result(best)) best = r;
+    }
+    // Reverse the input order as well: taking whichever worker finishes
+    // first, or unconditionally choosing seeds[0], must not win by accident.
+    SolverConfig reversed = cfg;
+    std::reverse(reversed.seeds.begin(),reversed.seeds.end());
+    auto reverse_best = solve_portfolio(b,reversed);
+    CHECK(rank_result(reverse_best) == rank_result(best));
+    auto portfolio = solve_portfolio(b, cfg);
+    check_result(b, portfolio); report("portfolio", portfolio);
+    CHECK(portfolio.seed_used == best.seed_used && rank_result(portfolio) == rank_result(best));
+    cfg.warm_poses = single.poses;
+    cfg.warm_poses[4].x_nm = -20*NM;
+    cfg.warm_poses[5].x_nm = -17*NM;
+    cfg.warm_poses[0].y_nm = -NM; // never move a fixed part, even if marked dirty
+    cfg.dirty_parts = {0, 5};
+    auto check_warm = [&](const SolveResult& warm) {
+        check_result(b, warm);
+        CHECK(warm.timings.ot_ms == 0 && warm.poses[4].x_nm > 0);
+        for (const auto& p : b.parts) if (p.id != 4 && p.id != 5)
+            CHECK(same(warm.poses[p.id], single.poses[p.id]));
+    };
+    auto warm = solve_incremental(b, cfg);
+    check_warm(warm); report("incremental", warm);
+    CHECK(slime_version_string() && *slime_version_string());
+    roundtrip(request(b, cfg, 0), &portfolio);
+    roundtrip(request(b, cfg, 1), &single);
+    roundtrip(request(b, cfg, 2), &warm);
+    roundtrip(request(b, cfg, 3), nullptr);
+    auto cut = request(b, cfg, 2); cut.pop_back(); roundtrip(cut, nullptr);
+    roundtrip({}, nullptr);
+    slime_free_buffer(nullptr);
+    cfg.enable_cg_alns = true; cfg.alns_budget_ms = 20;
+    auto refined = solve_single_seed(b, cfg, cfg.seeds.front());
+    check_result(b, refined); report("single+ALNS", refined);
+    CHECK(refined.timings.alns_ms > 0 && rank_result(refined) <= rank_result(single));
+    auto repaired = solve_incremental(b, cfg);
+    check_warm(repaired); report("incremental+ALNS", repaired);
+    // Automatic hot-loop couples and explicit couples must compose
+    // transitively. Dirtying the outermost member must pull U1 and C1 in,
+    // leaving both other movable parts and the fixed connector alone.
+    auto hot = b;
+    hot.nets[1].name = "BOOT";
+    SolverConfig repair = cfg;
+    repair.explicit_couples = {{3,4},{4,5}};
+    repair.dirty_parts = {5};
+    repair.warm_poses.clear();
+    for (const auto& p : b.parts) repair.warm_poses.push_back({p.x0_nm,p.y0_nm,p.ang0_deg});
+    for (int i : {1,3,4,5}) repair.warm_poses[i].x_nm -= 40*NM;
+    auto loop = solve_incremental(hot,repair);
+    CHECK(loop.hard_ok && loop.poses[1].x_nm > 0);
+    for (int i : {1,3,4,5}) {
+        CHECK(loop.poses[i].x_nm - hot.parts[i].x0_nm == loop.poses[1].x_nm - hot.parts[1].x0_nm);
+        CHECK(loop.poses[i].y_nm - hot.parts[i].y0_nm == loop.poses[1].y_nm - hot.parts[1].y0_nm);
+        CHECK(loop.poses[i].ang_deg == hot.parts[i].ang0_deg);
+    }
+    for (int i : {0,2,6,7}) CHECK(same(loop.poses[i],repair.warm_poses[i]));
+    cfg.dirty_parts.clear(); cfg.warm_poses = single.poses;
+    auto unchanged = solve_incremental(b, cfg);
+    CHECK(std::equal(unchanged.poses.begin(), unchanged.poses.end(), single.poses.begin(), same));
+    cfg.warm_poses.pop_back(); roundtrip(request(b, cfg, 2), nullptr);
+    b.allowed_polys = {rect(10*NM, 10*NM, NM, NM)};
+    auto invalid = solve_single_seed(b, cfg, 4);
+    CHECK(!invalid.hard_ok && !invalid.hard_error.empty());
+    std::puts("test_solver: PASS");
+    return 0;
+} catch (const std::exception& e) {
+    std::fprintf(stderr, "test_solver: FAIL: %s\n", e.what());
+    return 1;
+}
