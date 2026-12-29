@@ -23,7 +23,10 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from integrations.kicad import build_pcm_zip as pcm_builder
+try:
+    from integrations.kicad import build_pcm_zip as pcm_builder
+except ImportError:
+    pcm_builder = None  # type: ignore[assignment]
 from slime import __main__ as slime_main
 from slime.compat import (
     dsn_to_extracted_board,
@@ -1069,7 +1072,13 @@ class TestHttpCompatServer(unittest.TestCase):
 
 
 class TestKiCadPcmPackage(unittest.TestCase):
+    def _require_integrations(self) -> None:
+        if pcm_builder is None or not (ROOT / "integrations").is_dir() or not INTEGRATIONS_KICAD.is_dir():
+            self.skipTest("integrations directory not present in installed wheel")
+
     def test_metadata_json_pcm_v2_invariants(self) -> None:
+        self._require_integrations()
+        assert pcm_builder is not None
         meta = json.loads((INTEGRATIONS_KICAD / "metadata.json").read_text(encoding="utf-8"))
         self.assertEqual(pcm_builder.validate_metadata_v2(meta), [])
         self.assertEqual(meta["$schema"], pcm_builder.PCM_SCHEMA_V2)
@@ -1086,6 +1095,8 @@ class TestKiCadPcmPackage(unittest.TestCase):
         self.assertTrue(any("download_url" in e for e in pcm_builder.validate_metadata_v2(bad)))
 
     def test_plugin_json_api_v1_invariants(self) -> None:
+        self._require_integrations()
+        assert pcm_builder is not None
         meta = json.loads((INTEGRATIONS_KICAD / "metadata.json").read_text(encoding="utf-8"))
         plugins_dir = INTEGRATIONS_KICAD / "plugins"
         plugin = json.loads((plugins_dir / "plugin.json").read_text(encoding="utf-8"))
@@ -1098,6 +1109,8 @@ class TestKiCadPcmPackage(unittest.TestCase):
         self.assertEqual(actions["place_board"]["scopes"], ["pcb"])
 
     def test_build_pcm_zip_layout_no_extra_wrapper(self) -> None:
+        self._require_integrations()
+        assert pcm_builder is not None
         meta = json.loads((INTEGRATIONS_KICAD / "metadata.json").read_text(encoding="utf-8"))
         with tempfile.TemporaryDirectory(prefix="slime-pcm-") as td:
             out_zip = Path(td) / "slime.zip"
@@ -1113,6 +1126,8 @@ class TestKiCadPcmPackage(unittest.TestCase):
                 self.assertFalse(any(n.endswith(".pyc") or "__pycache__" in n for n in names))
 
     def test_build_pcm_zip_has_valid_icon_asset(self) -> None:
+        self._require_integrations()
+        assert pcm_builder is not None
         with tempfile.TemporaryDirectory(prefix="slime-pcm-icon-") as td:
             out_zip = Path(td) / "slime.zip"
             pcm_builder.build_pcm_zip(INTEGRATIONS_KICAD, out_zip=out_zip)
@@ -1128,6 +1143,8 @@ class TestKiCadPcmPackage(unittest.TestCase):
                     self.assertIn(b"<svg", raw)
 
     def test_build_pcm_zip_bundles_resources_dir_when_present(self) -> None:
+        self._require_integrations()
+        assert pcm_builder is not None
         with tempfile.TemporaryDirectory(prefix="slime-pcm-synth-") as td:
             tmp = Path(td)
             pkg = tmp / "kicad_pkg"

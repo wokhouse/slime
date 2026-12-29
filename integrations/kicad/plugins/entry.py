@@ -199,11 +199,28 @@ def _live_board_fingerprint(board: Any) -> Tuple[Any, ...]:
     return (tuple(fp_rows), tuple(tr_rows), tuple(via_rows), doc_digest)
 
 
+def _norm_deg(deg: float) -> float:
+    v = round(float(deg) % 360.0, 3)
+    return 0.0 if v == 360.0 or v == 0.0 else v
+
+
+def _sidecar_digests(board_path: Path) -> Dict[str, Optional[str]]:
+    digests: Dict[str, Optional[str]] = {}
+    for ext in (".kicad_pro", ".kicad_dru"):
+        cand = board_path.with_suffix(ext)
+        if cand.is_file() and not cand.is_symlink():
+            digests[ext] = hashlib.sha256(cand.read_bytes()).hexdigest()
+        else:
+            digests[ext] = None
+    return digests
+
+
 def _verify_board_unchanged(
     board: Any,
     board_path: Path,
     pre_sha256: str,
     pre_live_fp: Tuple[Any, ...],
+    pre_sidecars: Optional[Dict[str, Optional[str]]] = None,
 ) -> None:
     if not board_path.is_file():
         raise RuntimeError(f"Board file {board_path} disappeared during solve; aborting commit.")
@@ -211,6 +228,10 @@ def _verify_board_unchanged(
     if post_sha256 != pre_sha256:
         raise RuntimeError(
             f"Board file {board_path.name} changed on disk during solve; aborting commit to preserve edits."
+        )
+    if pre_sidecars is not None and _sidecar_digests(board_path) != pre_sidecars:
+        raise RuntimeError(
+            f"Project/rule sidecar for {board_path.name} changed on disk during solve; aborting commit."
         )
     post_live_fp = _live_board_fingerprint(board)
     if post_live_fp != pre_live_fp:
@@ -386,7 +407,9 @@ def _parse_routed_copper_sexpr(
         if not nf or len(nf) < 2:
             return ""
         raw = str(nf[1])
-        return code_to_net.get(raw, raw)
+        if raw in code_to_net:
+            return code_to_net[raw]
+        return "" if raw == "0" else raw
 
     for head, blk in blocks:
         if head == "segment":
@@ -458,6 +481,193 @@ def _parse_routed_segments_vias_sexpr(text: str) -> Tuple[List[Dict[str, Any]], 
     """Backward-compatible `(segments, vias)` extractor wrapper."""
     segs, _arcs, vias = _parse_routed_copper_sexpr(text)
     return segs, vias
+
+
+def _parse_footprints_sexpr(text: str) -> List[Dict[str, Any]]:
+    """Extract top-level `(footprint ...)` / `(module ...)` references, poses, and layers from `.kicad_pcb`."""
+    fps: List[Dict[str, Any]] = []
+    for _head, blk in _iter_root_blocks(text, frozenset({"footprint", "module"})):
+        node = _parse_block(blk)
+        if not node:
+            continue
+        ref = ""
+        for child in node[1:]:
+            if isinstance(child, list) and len(child) >= 3 and child[0] == "property" and str(child[1]) == "Reference":
+                ref = str(child[2])
+                break
+        if not ref:
+            for child in node[1:]:
+                if (
+                    isinstance(child, list)
+                    and len(child) >= 3
+                    and child[0] == "fp_text"
+                    and str(child[1]).lower() == "reference"
+                ):
+                    ref = str(child[2])
+                    break
+        at = _subform(node, "at")
+        if not at or len(at) < 3:
+            continue
+        px = float(at[1])
+        py = float(at[2])
+        deg = float(at[3]) if len(at) >= 4 else 0.0
+        la = _subform(node, "layer")
+        layer_name = str(la[1]) if (la and len(la) >= 2) else ""
+        fps.append(
+            {
+                "ref": ref,
+                "xy_mm": (px, py),
+                "deg": deg,
+                "layer": layer_name,
+            }
+        )
+    return fps
+
+
+def _board_has_locked_copper(board: Any) -> bool:
+    """Return True if the live KiCad board contains any locked track, arc, or via."""
+    for getter_name in ("get_tracks", "get_vias"):
+        getter = getattr(board, getter_name, None)
+        if not callable(getter):
+            continue
+        for item in getter():
+            if bool(getattr(item, "locked", False)):
+                return True
+    return False
+
+
+def _verify_live_matches_disk(board: Any, disk_text: str) -> None:
+    """Verify live KiCad board copper + footprints match the saved disk `.kicad_pcb` before solving."""
+    get_fps = getattr(board, "get_footprints", None)
+    get_tracks = getattr(board, "get_tracks", None)
+    get_vias = getattr(board, "get_vias", None)
+    if not (callable(get_fps) and callable(get_tracks) and callable(get_vias)):
+        raise RuntimeError(
+            "Board has unsaved changes; save in KiCad before running slime "
+            "(live IPC board does not expose footprints/tracks/vias for sync verification)"
+        )
+
+    live_fps_objs = list(get_fps())
+    disk_fps_raw = _parse_footprints_sexpr(disk_text)
+    include_fp_layer = (
+        bool(live_fps_objs)
+        and all(_is_valid_ipc_layer_id(getattr(fp, "layer", None)) for fp in live_fps_objs)
+        and all(bool(dfp.get("layer")) for dfp in disk_fps_raw)
+    )
+
+    live_fps: Counter[Tuple[Any, ...]] = Counter()
+    for fp in live_fps_objs:
+        ref = getattr(fp.reference_field.text, "value", "") if hasattr(fp, "reference_field") else ""
+        px, py = _vec_xy_nm(getattr(fp, "position", None))
+        ori = getattr(fp, "orientation", None)
+        deg = _norm_deg(float(getattr(ori, "degrees", 0.0))) if ori is not None else 0.0
+        if include_fp_layer:
+            live_fps[(str(ref), px, py, deg, int(getattr(fp, "layer", 0)))] += 1
+        else:
+            live_fps[(str(ref), px, py, deg)] += 1
+
+    disk_fps: Counter[Tuple[Any, ...]] = Counter()
+    for dfp in disk_fps_raw:
+        px = round(dfp["xy_mm"][0] * NM_PER_MM)
+        py = round(dfp["xy_mm"][1] * NM_PER_MM)
+        deg = _norm_deg(dfp["deg"])
+        if include_fp_layer:
+            lid = int(_resolve_ipc_layer(board, str(dfp["layer"])))
+            disk_fps[(str(dfp["ref"]), px, py, deg, lid)] += 1
+        else:
+            disk_fps[(str(dfp["ref"]), px, py, deg)] += 1
+
+    if live_fps != disk_fps:
+        raise RuntimeError(
+            "Board has unsaved changes; save in KiCad before running slime "
+            "(live footprints differ from saved .kicad_pcb)."
+        )
+
+    disk_segs, disk_arcs, disk_vias = _parse_routed_copper_sexpr(disk_text)
+
+    live_tracks: Counter[Tuple[Any, ...]] = Counter()
+    for tr in get_tracks():
+        lid = int(getattr(tr, "layer", 0))
+        w_nm = int(getattr(tr, "width", 0))
+        s_nm = _vec_xy_nm(getattr(tr, "start", None))
+        e_nm = _vec_xy_nm(getattr(tr, "end", None))
+        net_nm = _item_net_name(tr)
+        locked = bool(getattr(tr, "locked", False))
+        mid = getattr(tr, "mid", None)
+        if mid is not None:
+            m_nm = _vec_xy_nm(mid)
+            live_tracks[(_arc_geom_key(lid, w_nm, s_nm, m_nm, e_nm, net_nm), locked)] += 1
+        else:
+            live_tracks[(_seg_geom_key(lid, w_nm, s_nm, e_nm, net_nm), locked)] += 1
+
+    disk_tracks: Counter[Tuple[Any, ...]] = Counter()
+    for s in disk_segs:
+        lid = int(_resolve_ipc_layer(board, str(s["layer"])))
+        w_nm = round(s["width_mm"] * NM_PER_MM)
+        p0_nm = (round(s["start_mm"][0] * NM_PER_MM), round(s["start_mm"][1] * NM_PER_MM))
+        p1_nm = (round(s["end_mm"][0] * NM_PER_MM), round(s["end_mm"][1] * NM_PER_MM))
+        net_nm = str(s.get("net", ""))
+        locked = bool(s.get("locked", False))
+        disk_tracks[(_seg_geom_key(lid, w_nm, p0_nm, p1_nm, net_nm), locked)] += 1
+    for a in disk_arcs:
+        lid = int(_resolve_ipc_layer(board, str(a["layer"])))
+        w_nm = round(a["width_mm"] * NM_PER_MM)
+        s_nm = (round(a["start_mm"][0] * NM_PER_MM), round(a["start_mm"][1] * NM_PER_MM))
+        m_nm = (round(a["mid_mm"][0] * NM_PER_MM), round(a["mid_mm"][1] * NM_PER_MM))
+        e_nm = (round(a["end_mm"][0] * NM_PER_MM), round(a["end_mm"][1] * NM_PER_MM))
+        net_nm = str(a.get("net", ""))
+        locked = bool(a.get("locked", False))
+        disk_tracks[(_arc_geom_key(lid, w_nm, s_nm, m_nm, e_nm, net_nm), locked)] += 1
+
+    if live_tracks != disk_tracks:
+        raise RuntimeError(
+            "Board has unsaved changes; save in KiCad before running slime "
+            "(live tracks/arcs differ from saved .kicad_pcb)."
+        )
+
+    live_via_objs = list(get_vias())
+    live_via_spans: List[Optional[Tuple[int, int]]] = []
+    for v in live_via_objs:
+        ps = getattr(v, "padstack", None)
+        dr = getattr(ps, "drill", None) if ps is not None else None
+        sl = int(getattr(dr, "start_layer", 0)) if dr is not None else 0
+        el = int(getattr(dr, "end_layer", 0)) if dr is not None else 0
+        if _is_valid_ipc_layer_id(sl) and _is_valid_ipc_layer_id(el):
+            live_via_spans.append((min(sl, el), max(sl, el)))
+        else:
+            live_via_spans.append(None)
+    include_via_span = bool(live_via_objs) and all(sp is not None for sp in live_via_spans)
+
+    live_vias: Counter[Tuple[Any, ...]] = Counter()
+    for v, sp in zip(live_via_objs, live_via_spans):
+        pos_nm = _vec_xy_nm(getattr(v, "position", None))
+        d_nm = int(getattr(v, "diameter", 0))
+        dr_nm = int(getattr(v, "drill_diameter", 0))
+        net_nm = _item_net_name(v)
+        locked = bool(getattr(v, "locked", False))
+        live_vias[(_via_geom_key(pos_nm, d_nm, dr_nm, net_nm), sp if include_via_span else None, locked)] += 1
+
+    disk_vias_counter: Counter[Tuple[Any, ...]] = Counter()
+    for v in disk_vias:
+        pos_nm = (round(v["xy_mm"][0] * NM_PER_MM), round(v["xy_mm"][1] * NM_PER_MM))
+        d_nm = round(v["size_mm"] * NM_PER_MM)
+        dr_nm = round(v["drill_mm"] * NM_PER_MM)
+        net_nm = str(v.get("net", ""))
+        locked = bool(v.get("locked", False))
+        sp_disk: Optional[Tuple[int, int]] = None
+        if include_via_span:
+            layers = [str(x) for x in (v.get("layers") or ["F.Cu", "B.Cu"])]
+            if len(layers) == 2:
+                sl = int(_resolve_ipc_layer(board, layers[0]))
+                el = int(_resolve_ipc_layer(board, layers[1]))
+                sp_disk = (min(sl, el), max(sl, el))
+        disk_vias_counter[(_via_geom_key(pos_nm, d_nm, dr_nm, net_nm), sp_disk, locked)] += 1
+
+    if live_vias != disk_vias_counter:
+        raise RuntimeError(
+            "Board has unsaved changes; save in KiCad before running slime "
+            "(live vias differ from saved .kicad_pcb)."
+        )
 
 
 def _is_valid_ipc_layer_id(lid: Any) -> bool:
@@ -607,6 +817,8 @@ def _build_copper_items(
 
     def _is_retained_duplicate(uid: str, gkey: Tuple[Any, ...]) -> bool:
         if uid and uid in retained_uuids:
+            if retained_geoms.get(gkey, 0) > 0:
+                retained_geoms[gkey] -= 1
             return True
         if retained_geoms.get(gkey, 0) > 0:
             retained_geoms[gkey] -= 1
@@ -885,22 +1097,42 @@ def _resolve_artifact_inside(raw_path: Any, base_dir: Path) -> Optional[Path]:
 
 
 def _route_report_ok(summary: Dict[str, Any]) -> Tuple[bool, str]:
-    if not summary:
+    if not isinstance(summary, dict) or not summary:
         return False, "slime route did not emit a structured JSON summary"
     if summary.get("ok") is False:
         return False, "slime route reported ok=False"
     if summary.get("cancelled") is True:
         return False, "slime route was cancelled"
     drc = summary.get("drc")
-    if isinstance(drc, dict) and not drc.get("drc_skipped"):
-        v = int(drc.get("violations", 0))
-        u = int(drc.get("unconnected", 0))
-        p = int(drc.get("schematic_parity", 0))
-        if v != 0 or u != 0 or p != 0:
-            return False, f"slime route DRC not clean (violations={v}, unconnected={u}, parity={p})"
-        return True, ""
-    if summary.get("converged") is False or summary.get("grid_solved_clean") is False:
-        return False, "slime route did not converge cleanly"
+    if not isinstance(drc, dict):
+        return False, "slime route summary missing verified DRC receipt"
+    if drc.get("drc_skipped") is not False:
+        return False, "slime route DRC was skipped or unverified"
+    raw_v = drc.get("violations")
+    raw_u = drc.get("unconnected")
+    raw_p = drc.get("schematic_parity")
+    if (
+        isinstance(raw_v, bool)
+        or not isinstance(raw_v, int)
+        or isinstance(raw_u, bool)
+        or not isinstance(raw_u, int)
+        or isinstance(raw_p, bool)
+        or not isinstance(raw_p, int)
+    ):
+        return False, "slime route DRC receipt missing verified integer counts"
+    if raw_v != 0 or raw_u != 0 or raw_p != 0:
+        return False, f"slime route DRC not clean (violations={raw_v}, unconnected={raw_u}, parity={raw_p})"
+    return True, ""
+
+
+def _verify_drc_artifact_hash(summary: Dict[str, Any], pcb_path: Path) -> Tuple[bool, str]:
+    drc = summary.get("drc")
+    if isinstance(drc, dict):
+        expected = drc.get("pcb_sha256")
+        if isinstance(expected, str) and expected.strip():
+            actual = hashlib.sha256(pcb_path.read_bytes()).hexdigest()
+            if actual != expected.strip():
+                return False, f"verified DRC receipt pcb_sha256 does not match {pcb_path.name}"
     return True, ""
 
 
@@ -974,7 +1206,17 @@ def run_action(
         )
         return 1
 
-    pre_sha256 = hashlib.sha256(board_path.read_bytes()).hexdigest()
+    disk_bytes = board_path.read_bytes()
+    pre_sha256 = hashlib.sha256(disk_bytes).hexdigest()
+    pre_sidecars = _sidecar_digests(board_path)
+    try:
+        _verify_live_matches_disk(board, disk_bytes.decode("utf-8", errors="replace"))
+    except Exception as exc:
+        print(f"slime-kicad-ipc: {exc}", file=sys.stderr)
+        return 1
+
+    has_locked_copper = _board_has_locked_copper(board)
+    effective_keep_existing = bool(keep_existing or has_locked_copper)
     pre_live_fp = _live_board_fingerprint(board)
     cli_cmd = _resolve_slime_cli(cli_override)
 
@@ -983,7 +1225,7 @@ def run_action(
         cmd = [*cli_cmd, "route", str(in_pcb), "-o", str(out_dir), "--no-heal-thermals", "--json"]
         if step_um is not None:
             cmd.extend(["--step-um", str(step_um)])
-        if keep_existing:
+        if effective_keep_existing:
             cmd.append("--keep-existing-tracks")
         if not self_heal:
             cmd.append("--no-self-heal")
@@ -1012,19 +1254,20 @@ def run_action(
                     return 1
                 routed_pcb = _resolve_artifact_inside(summary.get("routed_pcb"), out_dir)
                 if routed_pcb is None:
-                    cands = sorted(out_dir.glob("*.routed.kicad_pcb"))
-                    routed_pcb = cands[0] if len(cands) == 1 else None
-                if routed_pcb is None:
                     print("slime-kicad-ipc: slime produced no verified routed .kicad_pcb artifact.", file=sys.stderr)
                     return 1
+                hash_ok, hash_reason = _verify_drc_artifact_hash(summary, routed_pcb)
+                if not hash_ok:
+                    print(f"slime-kicad-ipc: refusing commit: {hash_reason}.", file=sys.stderr)
+                    return 1
                 segs, arcs, vias = _parse_routed_copper_sexpr(routed_pcb.read_text(encoding="utf-8", errors="replace"))
-                _verify_board_unchanged(board, board_path, pre_sha256, pre_live_fp)
+                _verify_board_unchanged(board, board_path, pre_sha256, pre_live_fp, pre_sidecars)
                 applied = _apply_route_commit(
                     board,
                     segs,
                     vias,
                     arcs=arcs,
-                    replace_existing=not keep_existing,
+                    replace_existing=not effective_keep_existing,
                     refill_zones=refill_zones,
                 )
                 print(_format_route_report(summary, applied))
@@ -1043,12 +1286,12 @@ def run_action(
                         file=sys.stderr,
                     )
                     return 1
-                poses_path = out_dir / "poses.json"
-                if not poses_path.is_file():
+                poses_path = _resolve_artifact_inside(str(out_dir / "poses.json"), out_dir)
+                if poses_path is None:
                     print("slime-kicad-ipc: slime produced no poses.json output.", file=sys.stderr)
                     return 1
                 poses = json.loads(poses_path.read_text(encoding="utf-8"))
-                _verify_board_unchanged(board, board_path, pre_sha256, pre_live_fp)
+                _verify_board_unchanged(board, board_path, pre_sha256, pre_live_fp, pre_sidecars)
                 applied = _apply_place_commit(board, poses)
                 print(f"slime-kicad-ipc: updated {applied} footprint pose(s) in one undo commit.")
                 return 0
@@ -1070,7 +1313,7 @@ def run_action(
                 ]
                 if step_um is not None:
                     build_cmd.extend(["--step-um", str(step_um)])
-                if keep_existing:
+                if effective_keep_existing:
                     build_cmd.append("--keep-existing-tracks")
                 if not self_heal:
                     build_cmd.append("--no-self-heal")
@@ -1086,24 +1329,61 @@ def run_action(
                         file=sys.stderr,
                     )
                     return 1
+                ok, reason = _route_report_ok(summary)
+                if not ok:
+                    print(f"slime-kicad-ipc: refusing commit: {reason}.", file=sys.stderr)
+                    return 1
                 final_pcb = _resolve_artifact_inside(summary.get("final_pcb"), build_dir)
                 if final_pcb is None:
                     print("slime-kicad-ipc: slime build produced no verified final_pcb artifact.", file=sys.stderr)
                     return 1
-                poses_cands = sorted(build_dir.rglob("poses.json"))
-                poses = json.loads(poses_cands[0].read_text(encoding="utf-8")) if poses_cands else {}
+                hash_ok, hash_reason = _verify_drc_artifact_hash(summary, final_pcb)
+                if not hash_ok:
+                    print(f"slime-kicad-ipc: refusing commit: {hash_reason}.", file=sys.stderr)
+                    return 1
+                placement_info = summary.get("placement")
+                placement_action = (
+                    str(placement_info.get("action") or "")
+                    if isinstance(placement_info, dict)
+                    else str(summary.get("placement_action") or "")
+                )
+                if placement_action == "failed":
+                    print("slime-kicad-ipc: build placement failed; refusing commit.", file=sys.stderr)
+                    return 1
+                poses: Dict[str, Any] = {}
+                if placement_action == "ran":
+                    raw_poses_path = (
+                        placement_info.get("poses_json")
+                        if isinstance(placement_info, dict) and placement_info.get("poses_json")
+                        else str(build_dir / "place" / "poses.json")
+                    )
+                    poses_path = _resolve_artifact_inside(raw_poses_path, build_dir)
+                    if poses_path is None:
+                        print(
+                            "slime-kicad-ipc: build ran placement but produced no verified poses.json; refusing commit.",
+                            file=sys.stderr,
+                        )
+                        return 1
+                    parsed_poses = json.loads(poses_path.read_text(encoding="utf-8"))
+                    if not isinstance(parsed_poses, dict) or not parsed_poses:
+                        print(
+                            "slime-kicad-ipc: build placement poses.json is empty or invalid; refusing commit.",
+                            file=sys.stderr,
+                        )
+                        return 1
+                    poses = parsed_poses
                 segs, arcs, vias = _parse_routed_copper_sexpr(final_pcb.read_text(encoding="utf-8", errors="replace"))
-                _verify_board_unchanged(board, board_path, pre_sha256, pre_live_fp)
+                _verify_board_unchanged(board, board_path, pre_sha256, pre_live_fp, pre_sidecars)
                 fp_cnt, cu_cnt = _apply_build_commit(
                     board,
                     poses,
                     segs,
                     arcs,
                     vias,
-                    replace_existing=not keep_existing,
+                    replace_existing=not effective_keep_existing,
                     refill_zones=refill_zones,
                 )
-                raw_route_sum = summary.get("route_summary")
+                raw_route_sum = summary.get("route") or summary.get("route_summary")
                 route_sum: Dict[str, Any] = raw_route_sum if isinstance(raw_route_sum, dict) else summary
                 print(
                     f"slime-kicad-ipc: updated {fp_cnt} footprint(s) and applied {cu_cnt} routed item(s) "

@@ -77,6 +77,8 @@ class _FallbackExtractedBoard:
     rule_keepouts: List[Tuple[Set[int], bool, bool, sh.Geometry]] = field(default_factory=list)
     fp_bodies: List[sh.Geometry] = field(default_factory=list)
     pin_node_fallbacks: List[str] = field(default_factory=list)
+    _locked_obstacles_by_layer: Dict[int, List[Tuple[str, sh.Geometry, float, bool]]] = field(default_factory=dict)
+    _pour_geoms_by_net: Dict[str, List[Tuple[int, sh.Geometry]]] = field(default_factory=dict)
 
 
 def _get_extract_types() -> Tuple[type, type]:
@@ -172,6 +174,7 @@ class NeutralBoardSpec:
     via_exclude_extra: List[sh.Geometry] = field(default_factory=list)
     plane_nets: Dict[str, List[str]] = field(default_factory=dict)
     pour_nets: Set[str] = field(default_factory=set)
+    pour_geoms: Dict[str, List[Tuple[str, sh.Geometry]]] = field(default_factory=dict)
     net_classes: Dict[str, List[str]] = field(default_factory=dict)  # class_name -> [net_names]
     dedicated_plane_layers: Optional[List[str]] = None
     min_track_um: int = 150
@@ -471,7 +474,7 @@ def build_extracted_board(
         tw = float(target_w)
         if not math.isfinite(tw) or tw <= 0:
             raise ValueError(f"Invalid target/min track width: {target_w!r}")
-        w_um = max(min_track_um, round(tw * 1000.0))
+        w_um = max(min_track_um, int(math.ceil(tw * 1000.0 - 1e-9)))
         width_set.add(w_um)
     width_um = sorted(width_set)
     K = len(width_um)
@@ -742,6 +745,7 @@ def build_extracted_board(
 
     # Stamp locked existing obstacles (tracks, vias, pours, foreign copper) in place over local bbox
     locked_for_stubs: Dict[int, List[Tuple[int, sh.Geometry, float]]] = {i: [] for i in range(L)}
+    locked_obs_by_layer: Dict[int, List[Tuple[str, sh.Geometry, float, bool]]] = {i: [] for i in range(L)}
     for obs in spec.locked_obstacles:
         og = _fix_poly(obs.geom)
         if og.is_empty:
@@ -752,8 +756,11 @@ def build_extracted_board(
             obs_nid = -1
         oclr = max(clr_mm, float(obs.clearance_mm)) if obs.clearance_mm is not None else clr_mm
         target_lis = [lname_to_idx[ln] for ln in obs.layer_names if ln in lname_to_idx]
+        drc_owner_net = obs.net if obs_nid > 0 else ""
+        obs_blocks_vias = bool(obs.blocks_vias or obs_nid < 0)
         for li in target_lis:
             locked_for_stubs[li].append((obs_nid, og, oclr))
+            locked_obs_by_layer[li].append((drc_owner_net, og, oclr, obs_blocks_vias))
         for wi, w_um in enumerate(width_um):
             hw = (w_um / 1000.0) / 2.0
             bbox_hit = _geom_bbox_hit(
@@ -995,7 +1002,7 @@ def build_extracted_board(
             best = (li_fb * N + iy_fb * W + ix_fb, [(px, py), (x0_mm + ix_fb * step_mm, y0_mm + iy_fb * step_mm)])
         pin_nodes[key] = best
 
-    return ExtractedBoardCls(
+    eb = ExtractedBoardCls(
         pcb_path=spec.source_path,
         copper_count=copper_count,
         route_layers=route_layers,
@@ -1030,6 +1037,20 @@ def build_extracted_board(
         rule_keepouts=rule_keepouts,
         pin_node_fallbacks=pin_node_fallbacks,
     )
+    pour_geoms_by_net: Dict[str, List[Tuple[int, sh.Geometry]]] = {}
+    for net_name, lp_list in (spec.pour_geoms or {}).items():
+        entries: List[Tuple[int, sh.Geometry]] = []
+        for ln, pg in lp_list:
+            li = lname_to_idx.get(ln)
+            fixed_pg = _fix_poly(pg)
+            if li is None or fixed_pg.is_empty:
+                continue
+            entries.append((li, fixed_pg))
+        if entries:
+            pour_geoms_by_net[net_name] = entries
+    eb._locked_obstacles_by_layer = locked_obs_by_layer
+    eb._pour_geoms_by_net = pour_geoms_by_net
+    return eb
 
 
 def make_internal_drc_report(
@@ -1043,6 +1064,7 @@ def make_internal_drc_report(
     edge_clr_mm = eb.edge_clr_um / 1000.0
     hole_clr_mm = max(eb.hole_clr_um, eb.clearance_um) / 1000.0
     h2h_mm = eb.hole_to_hole_um / 1000.0
+    min_track_mm = (eb.width_um[0] / 1000.0) if getattr(eb, "width_um", None) else 0.0
     via_r = result.via_od_mm / 2.0
     drill_r = result.via_drill_mm / 2.0
     violations: List[Dict[str, Any]] = []
@@ -1062,6 +1084,43 @@ def make_internal_drc_report(
             if pg is not None and not pg.is_empty:
                 pads_by_layer[li].append((p.net, p.key, pg, p_clr))
 
+    # Collect per-layer track keepouts and board-wide via keepouts from keep_tracks/keep_vias/rule_keepouts.
+    keepouts_by_layer: Dict[int, List[sh.Geometry]] = defaultdict(list)
+    keepout_wkb_by_layer: Dict[int, Set[bytes]] = defaultdict(set)
+    for li, kgs in (getattr(eb, "keep_tracks", {}) or {}).items():
+        for kg in kgs:
+            if kg is not None and not kg.is_empty:
+                wb = kg.wkb
+                if wb not in keepout_wkb_by_layer[li]:
+                    keepout_wkb_by_layer[li].add(wb)
+                    keepouts_by_layer[li].append(kg)
+
+    via_keepouts: List[sh.Geometry] = []
+    via_keepout_wkbs: Set[bytes] = set()
+    for kg in getattr(eb, "keep_vias", ()) or ():
+        if kg is not None and not kg.is_empty:
+            wb = kg.wkb
+            if wb not in via_keepout_wkbs:
+                via_keepout_wkbs.add(wb)
+                via_keepouts.append(kg)
+
+    for r_layers, block_tr, block_vi, rpoly in getattr(eb, "rule_keepouts", ()) or ():
+        if rpoly is None or rpoly.is_empty:
+            continue
+        wb = rpoly.wkb
+        if block_tr:
+            for li in r_layers:
+                if wb not in keepout_wkb_by_layer[li]:
+                    keepout_wkb_by_layer[li].add(wb)
+                    keepouts_by_layer[li].append(rpoly)
+        if block_vi and wb not in via_keepout_wkbs:
+            via_keepout_wkbs.add(wb)
+            via_keepouts.append(rpoly)
+
+    locked_obs_by_layer: Dict[int, List[Tuple[str, sh.Geometry, float, bool]]] = (
+        getattr(eb, "_locked_obstacles_by_layer", None) or {}
+    )
+
     hole_geoms = [hg for hg in getattr(eb, "holes", ()) if hg is not None and not hg.is_empty]
     hole_tree = sh.STRtree(hole_geoms) if hole_geoms else None
 
@@ -1078,9 +1137,25 @@ def make_internal_drc_report(
         lpads = pads_by_layer.get(li, [])
         ptree = sh.STRtree([it[2] for it in lpads]) if lpads else None
         max_pclr = max((it[3] for it in lpads), default=clr_mm)
+        lkeep = keepouts_by_layer.get(li, [])
+        ktree = sh.STRtree(lkeep) if lkeep else None
+        lobs = locked_obs_by_layer.get(li, [])
+        otree = sh.STRtree([it[1] for it in lobs]) if lobs else None
+        max_oclr = max((it[2] for it in lobs), default=clr_mm)
 
         for idx, (net, w_mm, seg, mid) in enumerate(items):
             hw = w_mm / 2.0
+            if min_track_mm > 0.0 and (not math.isfinite(w_mm) or w_mm < min_track_mm - 1e-6):
+                violations.append(
+                    {
+                        "type": "track_width",
+                        "severity": "error",
+                        "description": (
+                            f"Track on {net} ({lname}) width {w_mm:.4f} mm < minimum {min_track_mm:.4f} mm"
+                        ),
+                        "items": [{"description": f"Track [{net}] on {lname}", "pos": {"x": mid[0], "y": mid[1]}}],
+                    }
+                )
             if allowed_edge is not None and not allowed_edge.is_empty and not allowed_edge.covers(seg.buffer(hw)):
                 violations.append(
                     {
@@ -1090,6 +1165,35 @@ def make_internal_drc_report(
                         "items": [{"description": f"Track [{net}] on {lname}", "pos": {"x": mid[0], "y": mid[1]}}],
                     }
                 )
+            if ktree is not None:
+                for ki in ktree.query(seg, predicate="dwithin", distance=hw + 0.02):
+                    kg = lkeep[ki]
+                    if seg.distance(kg) < hw - 1e-6:
+                        violations.append(
+                            {
+                                "type": "copper_keepout",
+                                "severity": "error",
+                                "description": f"Track on {net} ({lname}) enters keepout area",
+                                "items": [{"description": f"Track [{net}] on {lname}", "pos": {"x": mid[0], "y": mid[1]}}],
+                            }
+                        )
+            if otree is not None:
+                for oi in otree.query(seg, predicate="dwithin", distance=max_oclr + hw + 0.05):
+                    onet, ogeom, oclr, _ = lobs[oi]
+                    if onet and onet == net:
+                        continue
+                    gap = seg.distance(ogeom) - hw
+                    if gap < oclr - 1e-3:
+                        violations.append(
+                            {
+                                "type": "clearance" if gap >= 0 else "shorting_items",
+                                "severity": "error",
+                                "description": (
+                                    f"Clearance {gap:.4f} mm < {oclr:.4f} mm between {net} and obstacle on {lname}"
+                                ),
+                                "items": [{"description": f"Track [{net}] on {lname}", "pos": {"x": mid[0], "y": mid[1]}}],
+                            }
+                        )
             for j in tree.query(seg, predicate="dwithin", distance=clr_mm + hw + max_w / 2.0 + 0.05):
                 if j <= idx:
                     continue
@@ -1264,6 +1368,35 @@ def make_internal_drc_report(
                                 "items": [{"description": f"Via [{net}]", "pos": {"x": vx, "y": vy}}],
                             }
                         )
+            for kg in via_keepouts:
+                if vpt.distance(kg) < via_r - 1e-6:
+                    violations.append(
+                        {
+                            "type": "via_keepout",
+                            "severity": "error",
+                            "description": f"Via [{net}] enters via keepout area",
+                            "items": [{"description": f"Via [{net}]", "pos": {"x": vx, "y": vy}}],
+                        }
+                    )
+            for li, lobs in locked_obs_by_layer.items():
+                lname = eb.route_layers[li] if li < len(eb.route_layers) else f"L{li}"
+                for onet, ogeom, oclr, blocks_vias in lobs:
+                    if not blocks_vias:
+                        continue
+                    if onet and onet == net:
+                        continue
+                    gap = vpt.distance(ogeom) - via_r
+                    if gap < oclr - 1e-3:
+                        violations.append(
+                            {
+                                "type": "clearance" if gap >= 0 else "shorting_items",
+                                "severity": "error",
+                                "description": (
+                                    f"Via [{net}] clearance {gap:.4f} mm < {oclr:.4f} mm to obstacle on {lname}"
+                                ),
+                                "items": [{"description": f"Via [{net}]", "pos": {"x": vx, "y": vy}}],
+                            }
+                        )
 
     reported_unrouted_nets: Set[str] = set()
     for fail in result.unrouted_net_failures:
@@ -1287,18 +1420,20 @@ def make_internal_drc_report(
         vias_by_net[net].append((float(vx), float(vy), sh.Point(vx, vy)))
 
     pour_nets = set(getattr(eb, "pour_nets", ()) or ())
+    pour_geoms_by_net: Dict[str, List[Tuple[int, sh.Geometry]]] = getattr(eb, "_pour_geoms_by_net", None) or {}
     route_layer_set = set(getattr(eb, "route_layers", ()) or ())
     dedicated_plane_nets = {
         nn
         for nn, ls in (getattr(eb, "plane_nets", {}) or {}).items()
         if ls and not any(ln in route_layer_set for ln in ls)
     }
-    conn_eps = 0.015
+    conn_eps = 0.001
 
     for net_name, pad_keys in sorted((getattr(eb, "net_pads", {}) or {}).items()):
         if len(pad_keys) < 2 or net_name in reported_unrouted_nets:
             continue
-        if net_name in pour_nets or net_name in dedicated_plane_nets:
+        net_pours = list(pour_geoms_by_net.get(net_name, ()))
+        if net_name in dedicated_plane_nets or (net_name in pour_nets and not net_pours):
             continue
         net_pads_list = [eb.pads[pk] for pk in pad_keys if pk in eb.pads]
         if len(net_pads_list) < 2:
@@ -1309,7 +1444,8 @@ def make_internal_drc_report(
         net_vias = vias_by_net.get(net_name, [])
         n_tracks = len(net_tracks)
         n_vias = len(net_vias)
-        total_nodes = n_pads + n_tracks + n_vias
+        n_pours = len(net_pours)
+        total_nodes = n_pads + n_tracks + n_vias + n_pours
 
         parent = list(range(total_nodes))
 
@@ -1383,6 +1519,28 @@ def make_internal_drc_report(
                     ox, oy, _ = net_vias[vj_idx]
                     if math.hypot(vx - ox, vy - oy) <= 2.0 * via_r + conn_eps:
                         _uf_union(node_v, n_pads + n_tracks + vj_idx)
+
+        # Layer-scoped copper pour nodes: join ONLY on same layer or through real vertical copper (vias/PTH pads).
+        if net_pours:
+            pour_base = n_pads + n_tracks + n_vias
+            for pi_idx, (pli, pgeom) in enumerate(net_pours):
+                node_p = pour_base + pi_idx
+                for i, p in enumerate(net_pads_list):
+                    pad_g = p.cu_polys.get(pli)
+                    if pad_g is not None and not pad_g.is_empty and pad_g.distance(pgeom) <= conn_eps:
+                        _uf_union(i, node_p)
+                for node_t, wt, gt in net_tracks_by_layer.get(pli, ()):
+                    if gt.distance(pgeom) <= wt / 2.0 + conn_eps:
+                        _uf_union(node_t, node_p)
+                for vi_idx, (_vx, _vy, vpt) in enumerate(net_vias):
+                    if vpt.distance(pgeom) <= via_r + conn_eps:
+                        _uf_union(n_pads + n_tracks + vi_idx, node_p)
+            for p1 in range(n_pours):
+                li1, g1 = net_pours[p1]
+                for p2 in range(p1 + 1, n_pours):
+                    li2, g2 = net_pours[p2]
+                    if li1 == li2 and g1.distance(g2) <= conn_eps:
+                        _uf_union(pour_base + p1, pour_base + p2)
 
         comp_to_pad: Dict[int, Any] = {}
         for i, p in enumerate(net_pads_list):

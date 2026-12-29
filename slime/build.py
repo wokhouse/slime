@@ -26,18 +26,21 @@ from slime._kicad import (
 from slime.audit import audit_board
 from slime.config import NM
 from slime.io_utils import (
+    assert_owned_or_empty_dir,
     assert_safe_output_dir,
     atomic_write_json,
     atomic_write_text,
     copy_kicad_sidecars,
     copy_project_dir_safely,
+    mark_dir_owned,
+    replace_dir_atomically,
 )
 from slime.model import Pose, part_court_at
 from slime.nets import is_power_net, signal_basename
 from slime.overrides import BoardOverrides
 from slime.pipeline import plan_board
 from slime.render import RenderArtifacts, render_kicad_catalog
-from slime.route.config import RouteConfig
+from slime.route.config import RouteConfig, route_succeeded
 from slime.route.solver import route_board
 from slime.silk import author_silkscreen
 
@@ -67,26 +70,8 @@ class BuildArtifacts:
 
 
 def route_summary_ok(res: Mapping[str, Any]) -> bool:
-    """Authoritative success predicate for `route_board()` summaries across CLIs and `build_board`.
-
-    When DRC was skipped (`drc` is None or `drc.get("drc_skipped")`), never treats placeholder
-    zero counts as success: requires a completed, non-cancelled clean grid with zero
-    `unrouted_net_failures`.
-    """
-    if res.get("cancelled"):
-        return False
-    drc = res.get("drc")
-    if drc is None or drc.get("drc_skipped"):
-        return bool(
-            res.get("grid_solved_clean")
-            and not res.get("cancelled")
-            and not res.get("unrouted_net_failures")
-        )
-    return bool(
-        drc.get("violations") == 0
-        and drc.get("unconnected") == 0
-        and drc.get("schematic_parity") == 0
-    )
+    """Authoritative success predicate for `route_board()` summaries across CLIs and `build_board`."""
+    return route_succeeded(res)
 
 
 def _resolve_input(board: str | Path) -> tuple[Path, Path | None]:
@@ -303,6 +288,7 @@ def build_board(
     _, dest = assert_safe_output_dir(src_root, out_dir)
     if donor_pcb is not None:
         assert_safe_output_dir(donor_pcb, out_dir)
+    assert_owned_or_empty_dir(dest / "project")
 
     # Resolve RouteConfig cleanly before touching output directory or heavy work
     if route_cfg is None:
@@ -323,8 +309,6 @@ def build_board(
         rcfg_run = replace(rcfg, fast_mode=(not verify_double_refill) or rcfg.fast_mode)
     else:
         rcfg_run = rcfg
-
-    dest.mkdir(parents=True, exist_ok=True)
 
     plan_report: dict[str, Any] | None = None
     placement_action = "skipped_off"
@@ -359,6 +343,12 @@ def build_board(
 
         # 2. Placement step
         run_place = place == "on" or (place == "auto" and preflight["needs_placement"])
+        if run_place and rcfg.lock_existing_copper and preflight["has_existing_tracks"]:
+            raise ValueError(
+                "Cannot run placement with lock_existing_copper=True on a board with existing copper; "
+                "pass --place off or omit --keep-existing-tracks"
+            )
+        dest.mkdir(parents=True, exist_ok=True)
         if place == "auto" and not preflight["needs_placement"]:
             placement_action = "skipped_preserved"
             placement_reason = preflight["reason"]
@@ -508,23 +498,6 @@ def build_board(
     audit_report = audit_board(final_pcb, drc_json=final_drc_raw, run_drc=False)
     timings["audit"] = round(time.perf_counter() - t_au, 2)
 
-    # 7. Optional 3D render
-    render_art: RenderArtifacts | None = None
-    if render:
-        t_rn = time.perf_counter()
-        render_art = render_kicad_catalog(
-            final_pcb,
-            dest / "render",
-            source_dir=src_pcb.parent,
-            quarter=render_quarter,
-            samples=render_samples,
-            shadows=render_shadows,
-            fab_options=render_fab,
-        )
-        timings["render"] = round(time.perf_counter() - t_rn, 2)
-
-    timings["total"] = round(time.perf_counter() - t_total, 2)
-
     if rcfg.run_drc:
         drc_ok = (
             not route_summary.get("cancelled")
@@ -557,6 +530,36 @@ def build_board(
         )
     )
     ok = bool(drc_ok and refill_ok and oct_ok and silk_ok)
+
+    # If routing had only pre-silk DRC violations (causing route_board to stage in `failed-project`),
+    # promote the now-verified board atomically into `dest/project` once the full build passes `ok`.
+    proj_dir = dest / "project"
+    failed_proj_dir = dest / "failed-project"
+    if ok and final_pcb.parent.resolve() == failed_proj_dir.resolve():
+        assert_owned_or_empty_dir(proj_dir)
+        mark_dir_owned(failed_proj_dir)
+        replace_dir_atomically(failed_proj_dir, proj_dir, require_owned=True)
+        final_pcb = proj_dir / final_pcb.name
+        if silk_report is not None:
+            silk_report["pcb_path"] = str(final_pcb)
+            atomic_write_json(dest / "silk" / "silk-report.json", silk_report, indent=2)
+
+    # 7. Optional 3D render
+    render_art: RenderArtifacts | None = None
+    if render:
+        t_rn = time.perf_counter()
+        render_art = render_kicad_catalog(
+            final_pcb,
+            dest / "render",
+            source_dir=src_pcb.parent,
+            quarter=render_quarter,
+            samples=render_samples,
+            shadows=render_shadows,
+            fab_options=render_fab,
+        )
+        timings["render"] = round(time.perf_counter() - t_rn, 2)
+
+    timings["total"] = round(time.perf_counter() - t_total, 2)
 
     report: dict[str, Any] = {
         "ok": ok,

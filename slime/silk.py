@@ -20,10 +20,12 @@ from slime.config import NM
 from slime.io_utils import (
     _assert_no_symlink_components,
     _is_within,
+    assert_owned_or_empty_dir,
     assert_safe_output_dir,
     atomic_write_bytes,
     atomic_write_json,
     copy_kicad_sidecars,
+    mark_dir_owned,
     replace_dir_atomically,
 )
 from slime.nets import classify_part_role
@@ -772,6 +774,17 @@ def author_silkscreen(
             out_root = Path(out_dir).resolve()
             if _is_within(src_pcb, out_root):
                 raise ValueError(f"out_dir ({out_root}) must not contain input board ({src_pcb})")
+            if out_root.exists() and not out_root.is_dir():
+                raise FileExistsError(f"Output directory path exists and is not a directory: {out_root}")
+            report_path = out_root / "silk-report.json"
+            _assert_no_symlink_components(report_path, root=out_root)
+            if report_path.is_dir():
+                raise IsADirectoryError(f"Cannot write file over directory: {report_path}")
+            if run_drc:
+                pub_drc_check = out_root / "silk-drc"
+                _assert_no_symlink_components(pub_drc_check, root=out_root)
+                if pub_drc_check.exists() and not pub_drc_check.is_dir():
+                    raise FileExistsError(f"Silk DRC directory path exists and is not a directory: {pub_drc_check}")
         final_pcb = src_pcb
         stage_parent = src_pcb.parent
         stage_prefix = ".silk-inplace-"
@@ -780,8 +793,20 @@ def author_silkscreen(
         if out_dir is None:
             raise ValueError("out_dir is required unless in_place=True")
         _, out_root = assert_safe_output_dir(raw_input, out_dir)
+        if out_root.exists() and not out_root.is_dir():
+            raise FileExistsError(f"Output directory path exists and is not a directory: {out_root}")
         proj_dir = out_root / "project"
         _assert_no_symlink_components(proj_dir, root=out_root)
+        assert_owned_or_empty_dir(proj_dir)
+        report_path = out_root / "silk-report.json"
+        _assert_no_symlink_components(report_path, root=out_root)
+        if report_path.is_dir():
+            raise IsADirectoryError(f"Cannot write file over directory: {report_path}")
+        if run_drc:
+            pub_drc_check = out_root / "silk-drc"
+            _assert_no_symlink_components(pub_drc_check, root=out_root)
+            if pub_drc_check.exists() and not pub_drc_check.is_dir():
+                raise FileExistsError(f"Silk DRC directory path exists and is not a directory: {pub_drc_check}")
         final_pcb = proj_dir / src_pcb.name
         out_root.mkdir(parents=True, exist_ok=True)
         stage_parent = out_root
@@ -1174,7 +1199,51 @@ def author_silkscreen(
         finally:
             del board
 
-        # Atomically publish staged result ONLY after authoring and requested DRC checks complete.
+        front_count = sum(1 for p in placements.values() if p["layer"] == "F.Silkscreen")
+        back_count = sum(1 for p in placements.values() if p["layer"] == "B.Silkscreen")
+        silk_drc_viols = drc_summary["silk_drc_violations"] if drc_summary is not None else None
+        silk_ok = (
+            (silk_drc_viols == 0 if run_drc else (silk_drc_viols in (0, None)))
+            and len(unplaced_refs) == 0
+            and nonzero_angles == 0
+        )
+        report: dict[str, Any] = {
+            "ok": bool(silk_ok),
+            "pcb_path": str(final_pcb),
+            "total_fitted": len(fitted_refs),
+            "front_labels": front_count,
+            "back_labels": back_count,
+            "back_overflow": len(back_overflow_refs),
+            "back_overflow_refs": sorted(back_overflow_refs, key=_natural_ref_key),
+            "unplaced_refs": sorted(unplaced_refs, key=_natural_ref_key),
+            "pin1_dots": len(placed_dots),
+            "effective_min_height_mm": round(eff_min_h, 3),
+            "effective_stroke_mm": round(eff_stroke, 3),
+            "nonzero_angle_count": nonzero_angles,
+            "silk_drc_violations": silk_drc_viols,
+            "silk_drc_types": drc_summary["silk_drc_types"] if drc_summary is not None else {},
+            "drc": drc_summary,
+            "placements": [placements[r] for r in sorted(placements, key=_natural_ref_key)],
+            "dots": [placed_dots[r] for r in sorted(placed_dots, key=_natural_ref_key)],
+        }
+
+        # Validate and write ALL report/DRC artifacts BEFORE mutating/replacing the PCB
+        # so a late publication error (e.g. FileExistsError) never alters the source PCB.
+        if out_root is not None:
+            if out_root.exists() and not out_root.is_dir():
+                raise FileExistsError(f"Output directory path exists and is not a directory: {out_root}")
+            out_root.mkdir(parents=True, exist_ok=True)
+            if drc_files:
+                pub_drc_dir = out_root / "silk-drc"
+                _assert_no_symlink_components(pub_drc_dir, root=out_root)
+                if pub_drc_dir.exists() and not pub_drc_dir.is_dir():
+                    raise FileExistsError(f"Silk DRC directory path exists and is not a directory: {pub_drc_dir}")
+                pub_drc_dir.mkdir(parents=True, exist_ok=True)
+                for df in drc_files:
+                    atomic_write_bytes(pub_drc_dir / df.name, df.read_bytes())
+            atomic_write_json(out_root / "silk-report.json", report, indent=2)
+
+        # Atomically publish staged PCB ONLY after authoring, DRC, and all report writes succeed.
         if in_place:
             try:
                 mode = src_pcb.stat().st_mode & 0o777
@@ -1184,44 +1253,9 @@ def author_silkscreen(
             os.replace(work_pcb, src_pcb)
         else:
             assert proj_dir is not None
-            replace_dir_atomically(staged_proj, proj_dir)
-
-        if out_root is not None and drc_files:
-            pub_drc_dir = out_root / "silk-drc"
-            pub_drc_dir.mkdir(parents=True, exist_ok=True)
-            for df in drc_files:
-                atomic_write_bytes(pub_drc_dir / df.name, df.read_bytes())
-
-    front_count = sum(1 for p in placements.values() if p["layer"] == "F.Silkscreen")
-    back_count = sum(1 for p in placements.values() if p["layer"] == "B.Silkscreen")
-    silk_drc_viols = drc_summary["silk_drc_violations"] if drc_summary is not None else None
-    silk_ok = (
-        (silk_drc_viols == 0 if run_drc else (silk_drc_viols in (0, None)))
-        and len(unplaced_refs) == 0
-        and nonzero_angles == 0
-    )
-    report: dict[str, Any] = {
-        "ok": bool(silk_ok),
-        "pcb_path": str(final_pcb),
-        "total_fitted": len(fitted_refs),
-        "front_labels": front_count,
-        "back_labels": back_count,
-        "back_overflow": len(back_overflow_refs),
-        "back_overflow_refs": sorted(back_overflow_refs, key=_natural_ref_key),
-        "unplaced_refs": sorted(unplaced_refs, key=_natural_ref_key),
-        "pin1_dots": len(placed_dots),
-        "effective_min_height_mm": round(eff_min_h, 3),
-        "effective_stroke_mm": round(eff_stroke, 3),
-        "nonzero_angle_count": nonzero_angles,
-        "silk_drc_violations": silk_drc_viols,
-        "silk_drc_types": drc_summary["silk_drc_types"] if drc_summary is not None else {},
-        "drc": drc_summary,
-        "placements": [placements[r] for r in sorted(placements, key=_natural_ref_key)],
-        "dots": [placed_dots[r] for r in sorted(placed_dots, key=_natural_ref_key)],
-    }
-
-    if out_root is not None:
-        atomic_write_json(out_root / "silk-report.json", report, indent=2)
+            assert_owned_or_empty_dir(proj_dir)
+            mark_dir_owned(staged_proj)
+            replace_dir_atomically(staged_proj, proj_dir, require_owned=True)
 
     print(
         f"[silk] {final_pcb.name}: front={front_count} back_overflow={len(back_overflow_refs)} "

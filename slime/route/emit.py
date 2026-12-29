@@ -7,7 +7,7 @@ import hashlib
 import math
 from pathlib import Path
 import re
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 import numpy as np
 import shapely as sh
@@ -17,7 +17,7 @@ from slime.config import NM
 from slime.nets import classify_part_role
 from slime.route.extract import ExtractedBoard
 from slime.route.kernel import KernelHandle
-from slime.route.widen import TrackSeg, ViaPt
+from slime.route.widen import TrackSeg, ViaPt, lookup_target_width
 
 
 @dataclass
@@ -255,6 +255,7 @@ def place_local_gnd_return_vias(
     *,
     max_dist_mm: float = 2.0,
     skip_if_within_mm: float = 1.85,
+    layer_locked_nets: Optional[Mapping[str, str]] = None,
 ) -> List[ViaPt]:
     """Place low-inductance local return vias (<= 2.0 mm) near IC and bypass-cap SMD pads of `gnd_net_id`."""
     if gnd_net_id <= 0:
@@ -262,6 +263,12 @@ def place_local_gnd_return_vias(
     gnd_name = eb.id_to_net.get(gnd_net_id, "")
     if not gnd_name or (gnd_name not in eb.pour_nets and gnd_name not in eb.plane_nets):
         return []
+    if layer_locked_nets and lookup_target_width(gnd_name, dict(layer_locked_nets)) is not None:
+        return []
+    if gnd_name not in eb.plane_nets:
+        pour_lays = eb.pour_layers.get(gnd_name)
+        if pour_lays is not None and len(pour_lays) < 2:
+            return []
     pour_poly = eb.pour_polys.get(gnd_name) if gnd_name not in eb.plane_nets else None
     if pour_poly is not None and pour_poly.is_empty:
         pour_poly = None
@@ -354,6 +361,8 @@ def place_gnd_stitching_vias(
     existing_vias: List[ViaPt],
     existing_tracks: Optional[List[TrackSeg]] = None,
     pitch_mm: float = 3.5,
+    *,
+    layer_locked_nets: Optional[Mapping[str, str]] = None,
 ) -> List[ViaPt]:
     """Place clean pour stitching vias strictly for `gnd_net_id` inside its actual pour region."""
     if gnd_net_id <= 0:
@@ -361,6 +370,12 @@ def place_gnd_stitching_vias(
     gnd_name = eb.id_to_net.get(gnd_net_id, "")
     if not gnd_name or gnd_name not in eb.pour_nets:
         return []
+    if layer_locked_nets and lookup_target_width(gnd_name, dict(layer_locked_nets)) is not None:
+        return []
+    if gnd_name not in eb.plane_nets:
+        pour_lays = eb.pour_layers.get(gnd_name)
+        if pour_lays is not None and len(pour_lays) < 2:
+            return []
     pour_poly = eb.pour_polys.get(gnd_name)
     if pour_poly is not None and pour_poly.is_empty:
         pour_poly = None

@@ -14,6 +14,7 @@ _SCHEMATIC_SIDECAR_EXTS = (".kicad_sch",)
 _FAB_SIDECAR_EXTS = (".fab.json",)
 _LIB_TABLE_FILES = ("fp-lib-table", "sym-lib-table")
 _LIB_URI_RE = re.compile(r'\(\s*uri\s+(?:"((?:\\.|[^"\\])*)"|([^\s()]+))\s*\)')
+OWNED_MARKER = ".slime-owned"
 
 
 def _fsync_dir_best_effort(directory: Path) -> None:
@@ -205,9 +206,37 @@ def assert_safe_output_dir(
     return src, out
 
 
+def assert_owned_or_empty_dir(path: str | Path) -> Path:
+    """Refuse to overwrite an existing non-empty directory that lacks `.slime-owned`."""
+    dst = Path(path)
+    _assert_no_symlink_components(dst)
+    if not dst.exists():
+        return dst
+    if not dst.is_dir():
+        raise FileExistsError(f"Output path exists and is not a directory: {dst}")
+    marker = dst / OWNED_MARKER
+    if marker.is_file() and not marker.is_symlink():
+        return dst
+    try:
+        next(dst.iterdir())
+    except StopIteration:
+        return dst
+    raise FileExistsError(f"Refusing to overwrite unowned non-empty directory: {dst}")
+
+
+def mark_dir_owned(path: str | Path) -> Path:
+    """Stamp `.slime-owned` into a slime-managed staging/output directory."""
+    dst = Path(path)
+    _assert_no_symlink_components(dst)
+    dst.mkdir(parents=True, exist_ok=True)
+    return atomic_write_text(dst / OWNED_MARKER, "slime-managed-output\n")
+
+
 def copy_project_dir_safely(src_dir: str | Path, dst_dir: str | Path) -> Path:
     """Copy a KiCad project directory into `dst_dir` without recursion or symlink dereferencing."""
-    src_res, dst_res = assert_safe_output_dir(src_dir, dst_dir)
+    src_raw = Path(src_dir)
+    _assert_no_symlink_components(src_raw)
+    src_res, dst_res = assert_safe_output_dir(src_raw, dst_dir)
     if not src_res.is_dir():
         raise ValueError(f"Expected a directory to copy, got {src_res}")
     dst_path = Path(dst_dir)
@@ -290,10 +319,8 @@ def _copy_lib_table_and_local_libs(
         return
 
     rewritten = tbl_text
-    copied_any_uri = False
 
     def _replace_uri(match: re.Match[str]) -> str:
-        nonlocal copied_any_uri
         quoted = match.group(1) is not None
         raw_uri = match.group(1) if quoted else (match.group(2) or "")
         unescaped = raw_uri.replace('\\"', '"').replace("\\\\", "\\") if quoted else raw_uri
@@ -339,7 +366,6 @@ def _copy_lib_table_and_local_libs(
                     if refresh_sidecars or not dst_target.exists():
                         dst_target.parent.mkdir(parents=True, exist_ok=True)
                         _atomic_copy_file(cand, dst_target, dst_root=dst_root)
-                copied_any_uri = True
             return match.group(0)
 
         # Relative URI points outside base_dir (e.g. `${KIPRJMOD}/../shared/Foo.pretty`):
@@ -354,35 +380,6 @@ def _copy_lib_table_and_local_libs(
         atomic_write_text(dst_tbl, rewritten)
     else:
         _atomic_copy_file(src_tbl, dst_tbl, dst_root=dst_root)
-
-    # Fallback: also copy direct top-level *.pretty / *.kicad_sym named in the table (legacy behavior).
-    if not copied_any_uri:
-        if src_tbl.name == "fp-lib-table":
-            for pretty_dir in base_dir.glob("*.pretty"):
-                if pretty_dir.is_symlink():
-                    continue
-                if pretty_dir.is_dir() and (pretty_dir.name in tbl_text or "${KIPRJMOD}" in tbl_text):
-                    dst_pretty = dst_root / pretty_dir.name
-                    p_res = pretty_dir.resolve()
-                    if (
-                        _is_within(p_res, base_resolved)
-                        and p_res != dst_pretty.resolve()
-                        and not _is_within(dst_resolved, p_res)
-                        and not _is_within(p_res, dst_resolved)
-                    ):
-                        _copy_dir_no_symlinks_atomically(
-                            pretty_dir, dst_pretty, dst_root=dst_root, refresh=refresh_sidecars
-                        )
-        elif src_tbl.name == "sym-lib-table":
-            for sym_file in base_dir.glob("*.kicad_sym"):
-                if sym_file.is_symlink():
-                    continue
-                if sym_file.is_file() and (sym_file.name in tbl_text or "${KIPRJMOD}" in tbl_text):
-                    dst_sym = dst_root / sym_file.name
-                    s_res = sym_file.resolve()
-                    if _is_within(s_res, base_resolved) and s_res != dst_sym.resolve():
-                        if refresh_sidecars or not dst_sym.exists():
-                            _atomic_copy_file(sym_file, dst_sym, dst_root=dst_root)
 
 
 def copy_kicad_sidecars(
@@ -487,10 +484,11 @@ def copy_kicad_sidecars(
                 raise ValueError(
                     f"Refusing symlinked library table pointing outside source directory: {src_tbl}"
                 )
-            if src_tbl.is_file() and src_tbl.resolve() != dst_tbl.resolve():
-                _copy_lib_table_and_local_libs(
-                    src_tbl, dst_tbl, base_dir, dst_root, refresh_sidecars=refresh_sidecars
-                )
+            if src_tbl.is_file():
+                if src_tbl.resolve() != dst_tbl.resolve():
+                    _copy_lib_table_and_local_libs(
+                        src_tbl, dst_tbl, base_dir, dst_root, refresh_sidecars=refresh_sidecars
+                    )
                 copied_tbl = True
                 break
         if not copied_tbl and refresh_sidecars and dst_tbl.is_file():
@@ -523,7 +521,7 @@ def copy_kicad_sidecars(
     return dst_pcb
 
 
-def replace_dir_atomically(staged: Path, dest: Path) -> None:
+def replace_dir_atomically(staged: Path, dest: Path, *, require_owned: bool = False) -> None:
     """Replace `dest` with `staged`, refusing symlinks and rolling back on failure."""
     staged_path = Path(staged)
     _assert_no_symlink_components(staged_path)
@@ -531,6 +529,8 @@ def replace_dir_atomically(staged: Path, dest: Path) -> None:
         raise ValueError(f"Staged source must be a real directory (not a symlink): {staged_path}")
     dest_path = Path(dest)
     _assert_no_symlink_components(dest_path)
+    if require_owned:
+        assert_owned_or_empty_dir(dest_path)
     staged_res = staged_path.resolve()
     dest_res = dest_path.resolve()
     if staged_res == dest_res or _is_within(staged_res, dest_res) or _is_within(dest_res, staged_res):

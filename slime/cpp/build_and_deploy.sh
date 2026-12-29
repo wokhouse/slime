@@ -106,19 +106,25 @@ if [[ -f "$cpp_dir/libslime.so" ]]; then
     had_local_bak=1
 fi
 
-had_remote_bak=$(ssh "${ssh_opts[@]}" "$node" "bash -s -- $q_dest" <<'REMOTE'
+remote_bak_flags=$(ssh "${ssh_opts[@]}" "$node" "bash -s -- $q_dest" <<'REMOTE'
 set -euo pipefail
 cd -- "$1"
-had_bak=0
+had_srv_bak=0
+had_lib_bak=0
 if [[ -x slime_server ]]; then
     cp -fp -- slime_server slime_server.bak
-    had_bak=1
+    had_srv_bak=1
+fi
+if [[ -f libslime.so ]]; then
+    cp -fp -- libslime.so libslime.so.bak
+    had_lib_bak=1
 fi
 mv -f -- slime_server.new slime_server
 mv -f -- libslime.so.new libslime.so
-printf '%s\n' "$had_bak"
+printf '%s %s\n' "$had_srv_bak" "$had_lib_bak"
 REMOTE
 )
+read -r had_remote_srv_bak had_remote_lib_bak <<< "$remote_bak_flags"
 
 mv -f -- "$staged" "$cpp_dir/libslime.so"
 
@@ -169,7 +175,7 @@ REMOTE
 }
 
 rollback_remote() {
-    printf 'deploy verification failed; rolling back local libslime.so and remote slime_server\n' >&2
+    printf 'deploy verification failed; rolling back local libslime.so and remote slime_server/libslime.so\n' >&2
     if [[ $had_local_bak -eq 1 && -f "$cpp_dir/libslime.so.bak" ]]; then
         local rb_tmp
         rb_tmp=$(mktemp "$cpp_dir/libslime.so.XXXXXXXX.rb")
@@ -182,7 +188,23 @@ rollback_remote() {
         rm -f -- "$cpp_dir/libslime.so"
     fi
 
-    if [[ $had_remote_bak == "1" ]]; then
+    if [[ $had_remote_lib_bak == "1" ]]; then
+        ssh "${ssh_opts[@]}" "$node" "bash -s -- $q_dest" <<'REMOTE'
+set -euo pipefail
+cd -- "$1"
+[[ -f libslime.so.bak ]] || { printf 'no backup libslime.so.bak available for rollback\n' >&2; exit 1; }
+cp -fp -- libslime.so.bak libslime.so.rb
+mv -f -- libslime.so.rb libslime.so
+REMOTE
+    else
+        ssh "${ssh_opts[@]}" "$node" "bash -s -- $q_dest" <<'REMOTE' || true
+set -euo pipefail
+cd -- "$1"
+rm -f -- libslime.so
+REMOTE
+    fi
+
+    if [[ $had_remote_srv_bak == "1" ]]; then
         ssh "${ssh_opts[@]}" "$node" "bash -s -- $q_dest" <<'REMOTE'
 set -euo pipefail
 cd -- "$1"

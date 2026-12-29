@@ -876,6 +876,8 @@ def local_fine_bridge(
     step: float = 0.06,
     width_mm: Optional[float] = None,
     own_via_nodes: Optional[List[int]] = None,
+    layer_mask: Optional[int] = None,
+    allow_vias: Optional[bool] = None,
 ) -> bool:
     """Fast local 8x8mm 60um multi-layer 8-neighbor octilinear BFS using `exact_via_checker`'s STRtree.
 
@@ -888,13 +890,24 @@ def local_fine_bridge(
     if sub_geom.is_empty or not sub_layers or not main_by_layer:
         return False
     n_layers = len(eb.route_layers)
+    all_mask = (1 << n_layers) - 1
+    eff_mask = all_mask if layer_mask is None else (int(layer_mask) & all_mask)
+    if eff_mask == 0:
+        return False
+    allowed_layers = {rli for rli in range(n_layers) if (eff_mask >> rli) & 1}
+    vias_allowed = (len(allowed_layers) > 1) if allow_vias is None else (bool(allow_vias) and len(allowed_layers) > 1)
     w_mm = (eb.width_um[0] / 1000.0) if width_mm is None else width_mm
     hw = 0.5 * w_mm
 
     cen = sub_geom.representative_point()
     sx, sy = cen.x, cen.y
-    main_union_all = sh.unary_union([mg for mg in main_by_layer.values() if mg is not None and not mg.is_empty])
-    d_to_main = sub_geom.distance(main_union_all) if not main_union_all.is_empty else half_w
+    main_union_all = sh.unary_union([
+        mg for rli, mg in main_by_layer.items()
+        if rli in allowed_layers and mg is not None and not mg.is_empty
+    ])
+    if main_union_all.is_empty:
+        return False
+    d_to_main = sub_geom.distance(main_union_all)
     if d_to_main > half_w:
         return False
     half_w_eff = min(half_w, max(2.8, d_to_main + 2.4))
@@ -905,10 +918,10 @@ def local_fine_bridge(
     y_hi = min(by1 + step, sy + half_w_eff)
     win = sh.box(x_lo, y_lo, x_hi, y_hi)
 
-    # Quick reject: no MAIN copper inside the local window
+    # Quick reject: no MAIN copper inside the local window on allowed layers
     active_main = {
         rli: mg for rli, mg in main_by_layer.items()
-        if 0 <= rli < n_layers and mg is not None and not mg.is_empty and mg.intersects(win)
+        if 0 <= rli < n_layers and rli in allowed_layers and mg is not None and not mg.is_empty and mg.intersects(win)
     }
     if not active_main:
         return False
@@ -960,6 +973,9 @@ def local_fine_bridge(
                 _mark_geom(blks[rli_o], tbuf)
 
     for rli in range(n_layers):
+        if rli not in allowed_layers:
+            blks[rli, :, :] = True
+            continue
         for kg in eb.keep_tracks.get(rli, ()):
             if not kg.is_empty and kg.intersects(win.buffer(hw + 0.02)):
                 _mark_geom(blks[rli], kg.buffer(hw + 0.010 + buf_pad, quad_segs=6))
@@ -1091,10 +1107,10 @@ def local_fine_bridge(
             if parent[nf] == -2:
                 parent[nf] = cur
                 q.append(nf)
-        if not bv[cy, cx]:
+        if (not vias_allowed) or (not bv[cy, cx]):
             continue
         for nl in range(n_layers):
-            if nl == cl or blks[nl, cy, cx]:
+            if nl == cl or nl not in allowed_layers or blks[nl, cy, cx]:
                 continue
             nf = nl * HW + cy * W + cx
             if parent[nf] == -2:
@@ -1136,6 +1152,8 @@ def local_fine_bridge(
         segs: List[Tuple[int, Tuple[float, float], Tuple[float, float]]] = []
         vs: List[Tuple[float, float]] = []
         if stub_legs:
+            if stub_layer not in allowed_layers:
+                return None
             for a_pt, b_pt in stub_legs:
                 ra = (round(a_pt[0], 6), round(a_pt[1], 6))
                 rb = (round(b_pt[0], 6), round(b_pt[1], 6))
@@ -1147,10 +1165,14 @@ def local_fine_bridge(
         for a, c in zip(pts, pts[1:]):
             ax, ay = round(float(xs[a[1]]), 6), round(float(ys[a[2]]), 6)
             if a[0] != c[0]:
+                if not vias_allowed:
+                    return None
                 if not exact_via_checker.ok(net_nm, sh.Point(ax, ay)):
                     return None
                 vs.append((ax, ay))
             else:
+                if a[0] not in allowed_layers:
+                    return None
                 cx_, cy_ = round(float(xs[c[1]]), 6), round(float(ys[c[2]]), 6)
                 if math.hypot(cx_ - ax, cy_ - ay) < 1e-6:
                     continue
@@ -1198,6 +1220,7 @@ def find_blocking_candidates_for_island(
     max_blocking_nets: int = 3,
     max_candidates: int = 1200,
     max_results: int = 5,
+    min_width_mm: Optional[float] = None,
 ) -> List[Tuple[float, float, List[str]]]:
     """Return up to `max_results` ranked `(vx, vy, blocking_nets)` sites with diverse blocker sets."""
     del board  # live `tracks` and `vias` are always authoritative
@@ -1226,7 +1249,7 @@ def find_blocking_candidates_for_island(
     via_drill_mm = eb.via_drill_um / 1000.0
     h2h_mm = eb.hole_to_hole_um / 1000.0
     via_to_cu_mm = max(via_od_mm / 2.0 + clr_mm, via_drill_mm / 2.0 + hole_clr_mm)
-    base_w_mm = eb.width_um[0] / 1000.0
+    base_w_mm = max(eb.width_um[0] / 1000.0, float(min_width_mm) if min_width_mm is not None else 0.0)
     base_hw = 0.5 * base_w_mm
 
     vedge = eb.board_poly.buffer(-(eb.edge_clr_um / 1000.0 + via_od_mm / 2.0 + 0.010))
@@ -1478,6 +1501,8 @@ def find_same_layer_seam_candidates(
     max_seam_dist_mm: float = 3.5,
     max_blocking_nets: int = 3,
     max_results: int = 6,
+    min_width_mm: Optional[float] = None,
+    layer_mask: Optional[int] = None,
 ) -> List[Tuple[int, List[Tuple[Tuple[float, float], Tuple[float, float]]], List[str]]]:
     """Find short same-layer octilinear seam bridges `(layer_ridx, legs, blocking_nets)` across split pours.
 
@@ -1487,9 +1512,14 @@ def find_same_layer_seam_candidates(
     if not sub_by_layer or not main_by_layer:
         return []
     n_layers = len(eb.route_layers)
+    all_mask = (1 << n_layers) - 1
+    eff_mask = all_mask if layer_mask is None else (int(layer_mask) & all_mask)
+    if eff_mask == 0:
+        return []
     common_layers = [
         rli for rli in sorted(sub_by_layer.keys())
         if 0 <= rli < n_layers
+        and ((eff_mask >> rli) & 1)
         and rli in main_by_layer
         and sub_by_layer[rli] is not None
         and not sub_by_layer[rli].is_empty
@@ -1504,7 +1534,7 @@ def find_same_layer_seam_candidates(
     via_od_mm = eb.via_od_um / 1000.0
     via_drill_mm = eb.via_drill_um / 1000.0
     via_to_cu_mm = max(via_od_mm / 2.0 + clr_mm, via_drill_mm / 2.0 + hole_clr_mm)
-    base_w_mm = eb.width_um[0] / 1000.0
+    base_w_mm = max(eb.width_um[0] / 1000.0, float(min_width_mm) if min_width_mm is not None else 0.0)
     base_hw = 0.5 * base_w_mm
     sedge = eb.board_poly.buffer(-(eb.edge_clr_um / 1000.0 + base_hw + 0.010))
     if sedge.is_empty:
@@ -1730,6 +1760,9 @@ def bridge_net_components(
     on_components: Optional[Callable[[int], None]] = None,
     use_local_bfs: bool = True,
     stats: Optional[Dict[str, int]] = None,
+    layer_mask: Optional[int] = None,
+    min_width_mm: Optional[float] = None,
+    allow_vias: Optional[bool] = None,
 ) -> bool:
     """Bridge disconnected copper components of `net_nm` to the largest component.
 
@@ -1737,7 +1770,8 @@ def bridge_net_components(
     `probe_step_mm` (default 0.05 mm, up to 2500 candidates) via probe via `exact_via_checker`,
     (2a) a strict conflict-free C A* bridge via `kh.route_branch`, and (2b) a fast local 8x8mm
     60um 2-layer octilinear BFS (`local_fine_bridge`). Only vias painted into `kh` (steps 1a
-    and 2a) are recorded in `dynamic_via_nodes`.
+    and 2a) are recorded in `dynamic_via_nodes`. Honors `layer_mask`, `min_width_mm`, and
+    `allow_vias` across all stages.
     """
     nid = eb.net_ids.get(net_nm)
     if nid is None:
@@ -1752,11 +1786,26 @@ def bridge_net_components(
     N = eb.W * eb.H
     step_mm = eb.step_um / 1000.0
     all_mask = (1 << L) - 1
+    eff_mask = all_mask if layer_mask is None else (int(layer_mask) & all_mask)
+    if eff_mask == 0:
+        return False
+    allowed_layers = {rli for rli in range(L) if (eff_mask >> rli) & 1}
+    vias_allowed = (len(allowed_layers) > 1) if allow_vias is None else (bool(allow_vias) and len(allowed_layers) > 1)
     lid_to_ridx = {klid: idx for idx, klid in enumerate(eb.route_layer_ids)}
-    base_w_mm = eb.width_um[0] / 1000.0
+    if min_width_mm is not None:
+        mn_um = math.ceil(float(min_width_mm) * 1000.0 - 1e-6)
+        base_w_idx = next((i for i, w in enumerate(eb.width_um) if w >= mn_um), -1)
+        if base_w_idx < 0:
+            return False
+    else:
+        base_w_idx = 0
+    base_w_mm = max(
+        eb.width_um[base_w_idx] / 1000.0,
+        float(min_width_mm) if min_width_mm is not None else 0.0,
+    )
 
     avail_v = kh.available(nid, kh.K).reshape(eb.H, eb.W)
-    avail_t = kh.available(nid, 0)
+    avail_t = kh.available(nid, base_w_idx)
     if own_via_nodes is not None:
         own_v_ids = own_via_nodes
     elif vias is not None:
@@ -1782,7 +1831,7 @@ def bridge_net_components(
     main_pairs = _sample_component_nodes(
         eb, net_nm, cu_items, main_comp, avail_t, lid_to_ridx, limit=max_main_pts,
     )
-    main_nodes = [nd for nd, _ in main_pairs]
+    main_nodes = [nd for nd, _ in main_pairs if (nd // N) in allowed_layers]
     changed = False
 
     def _grid_u(vx: float, vy: float) -> int:
@@ -1810,7 +1859,7 @@ def bridge_net_components(
             eb, net_nm, cu_items, sub_comp_, avail_t, lid_to_ridx, limit=32,
         )
         if merged_pairs:
-            main_nodes.extend(nd for nd, _ in merged_pairs)
+            main_nodes.extend(nd for nd, _ in merged_pairs if (nd // N) in allowed_layers)
 
     for sub_comp in comp_list[1:]:
         sub_geom = sh.unary_union([cu_items[i][1] for i in sub_comp])
@@ -1819,8 +1868,8 @@ def bridge_net_components(
         ov = sub_geom.intersection(main_geom)
         done_sub = False
 
-        # 1a. Grid-legal stitching via inside overlap
-        if not ov.is_empty:
+        # 1a. Grid-legal stitching via inside overlap (only when vias are permitted)
+        if vias_allowed and not ov.is_empty:
             bx0, by0, bx1, by1 = ov.bounds
             ix0 = max(1, int(math.floor((bx0 - eb.x0_mm) / step_mm)))
             iy0 = max(1, int(math.floor((by0 - eb.y0_mm) / step_mm)))
@@ -1851,7 +1900,7 @@ def bridge_net_components(
                         done_sub = True
 
         # 1b. Full exact continuous 0.05 mm probe inside overlap (up to 2500 candidates, no 120 cap)
-        if (not done_sub) and (not ov.is_empty) and exact_via_checker is not None:
+        if vias_allowed and (not done_sub) and (not ov.is_empty) and exact_via_checker is not None:
             bx0, by0, bx1, by1 = ov.bounds
             bb_area = max(1e-6, (bx1 - bx0) * (by1 - by0))
             step_eff = max(probe_step_mm, math.sqrt(bb_area / 80_000.0))
@@ -1891,15 +1940,21 @@ def bridge_net_components(
             continue
 
         # 2a. Strict conflict-free C A* bridge from main_nodes (global + local around sub_comp) to sub_comp
-        sub_pairs = _sample_component_nodes(
-            eb, net_nm, cu_items, sub_comp, avail_t, lid_to_ridx,
-            limit=max_sub_pts, prioritize_pads=True,
-        )
+        sub_pairs = [
+            (nd, st)
+            for nd, st in _sample_component_nodes(
+                eb, net_nm, cu_items, sub_comp, avail_t, lid_to_ridx,
+                limit=max_sub_pts, prioritize_pads=True,
+            )
+            if (nd // N) in allowed_layers
+        ]
         if not sub_pairs:
             cen = sub_geom.representative_point()
             gx = max(1, min(eb.W - 2, int(round((cen.x - eb.x0_mm) / step_mm))))
             gy = max(1, min(eb.H - 2, int(round((cen.y - eb.y0_mm) / step_mm))))
             for rli in sub_layers:
+                if rli not in allowed_layers:
+                    continue
                 for rad in range(0, 4):
                     for dy in range(-rad, rad + 1):
                         for dx in range(-rad, rad + 1):
@@ -1933,7 +1988,9 @@ def bridge_net_components(
                 limit=64,
                 clip_bbox=(sbx0 - 5.0, sby0 - 5.0, sbx1 + 5.0, sby1 + 5.0),
             )
-            cand_main_nodes = list(dict.fromkeys([nd for nd, _ in local_main_pairs] + main_nodes))
+            cand_main_nodes = list(dict.fromkeys(
+                [nd for nd, _ in local_main_pairs if (nd // N) in allowed_layers] + main_nodes
+            ))
             sub_pairs.sort(key=lambda sp: main_geom.distance(sh.Point(node_to_layer_xy(eb, sp[0])[1:])))
 
             # Pre-validate sub_comp seed nodes and stubs, then run REVERSE A* from sub_comp -> MAIN!
@@ -1942,7 +1999,7 @@ def bridge_net_components(
             valid_sub_nodes: List[int] = []
             sub_stub_map: Dict[int, List[Tuple[Tuple[float, float], Tuple[float, float]]]] = {}
             for s_nd, s_stub in sub_pairs[:max_targets]:
-                if s_nd in sub_stub_map:
+                if s_nd in sub_stub_map or (s_nd // N) not in allowed_layers:
                     continue
                 if s_stub:
                     if exact_via_checker is not None:
@@ -1969,6 +2026,8 @@ def bridge_net_components(
                 seen_lay_cnt: Dict[int, int] = defaultdict(int)
                 for mnd in main_ranked:
                     ml = mnd // N
+                    if ml not in allowed_layers:
+                        continue
                     if seen_lay_cnt[ml] < 3:
                         probe_targets.append(mnd)
                         seen_lay_cnt[ml] += 1
@@ -1980,8 +2039,8 @@ def bridge_net_components(
                         nid,
                         sub_starts_arr,
                         main_tgt,
-                        0, 0,
-                        all_mask,
+                        base_w_idx, base_w_idx,
+                        eff_mask,
                         1e5,
                         list(lcosts),
                         hf,
@@ -1992,8 +2051,14 @@ def bridge_net_components(
                         continue
                     pl, wl = p.tolist(), w.tolist()
                     chosen_sub_nd = pl[-1]
+                    if (chosen_sub_nd // N) not in allowed_layers:
+                        continue
                     stub_legs_ok = sub_stub_map.get(chosen_sub_nd, [])
                     vs = [a % N for a, b_ in zip(pl, pl[1:]) if (a // N) != (b_ // N)]
+                    if vs and not vias_allowed:
+                        continue
+                    if any((nd // N) not in allowed_layers for nd in pl):
+                        continue
                     # Verify every emitted bridge segment AND via clears actual widened foreign copper
                     if exact_via_checker is not None:
                         seg_clean = True
@@ -2007,7 +2072,7 @@ def bridge_net_components(
                                 la, ax, ay = node_to_layer_xy(eb, a)
                                 lb, bx, by = node_to_layer_xy(eb, b_)
                                 if la == lb:
-                                    w_mm = eb.width_um[min(wa, wb)] / 1000.0
+                                    w_mm = max(eb.width_um[min(wa, wb)] / 1000.0, base_w_mm)
                                     if not exact_via_checker.segment_ok(net_nm, la, (ax, ay), (bx, by), w_mm):
                                         seg_clean = False
                                         break
@@ -2016,7 +2081,7 @@ def bridge_net_components(
                     kh.paint(np.asarray(pl + vs, np.int32), np.asarray(wl + [kh.K] * len(vs), np.int32), +1)
                     own_v_ids.extend(vs)
                     avail_v = kh.available(nid, kh.K).reshape(eb.H, eb.W)
-                    avail_t = kh.available(nid, 0)
+                    avail_t = kh.available(nid, base_w_idx)
                     if stub_legs_ok:
                         for a_pt, b_pt in stub_legs_ok:
                             emit_seg(chosen_sub_nd // N, a_pt, b_pt, base_w_mm)
@@ -2026,7 +2091,7 @@ def bridge_net_components(
                         la, ax, ay = node_to_layer_xy(eb, a)
                         lb, bx, by = node_to_layer_xy(eb, b_)
                         if la == lb:
-                            w_mm = eb.width_um[min(wa, wb)] / 1000.0
+                            w_mm = max(eb.width_um[min(wa, wb)] / 1000.0, base_w_mm)
                             emit_seg(la, (ax, ay), (bx, by), w_mm)
                             if exact_via_checker is not None:
                                 exact_via_checker.add_segment(net_nm, (ax, ay), (bx, by), w_mm, layer_ridx=la)
@@ -2037,7 +2102,7 @@ def bridge_net_components(
                             exact_via_checker.add_via(net_nm, vx, vy)
                         if dynamic_via_nodes is not None:
                             dynamic_via_nodes[(net_nm, round(vx, 3), round(vy, 3))] = vu
-                    main_nodes.extend(pl)
+                    main_nodes.extend(nd for nd in pl if (nd // N) in allowed_layers)
                     _merge_sub_into_main(sub_geom, sub_by_layer, sub_comp)
                     _bump("stage2_astar")
                     changed = True
@@ -2063,6 +2128,8 @@ def bridge_net_components(
                 step=0.06,
                 width_mm=base_w_mm,
                 own_via_nodes=own_v_ids,
+                layer_mask=eff_mask,
+                allow_vias=vias_allowed,
             ):
                 _merge_sub_into_main(sub_geom, sub_by_layer, sub_comp)
                 _bump("stage2_local_bfs")

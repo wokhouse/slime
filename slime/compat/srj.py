@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import copy
 import math
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
@@ -190,16 +191,58 @@ def resolve_srj_route_config(
     return rc
 
 
+def _unpack_polygons(geom: sh.Geometry) -> List[sh.Geometry]:
+    """Unpack a Polygon/MultiPolygon/GeometryCollection into individual non-empty Polygon parts."""
+    if geom is None or geom.is_empty:
+        return []
+    gtype = geom.geom_type
+    if gtype == "Polygon":
+        return [geom]
+    if gtype in ("MultiPolygon", "GeometryCollection"):
+        out: List[sh.Geometry] = []
+        for sub in geom.geoms:
+            out.extend(_unpack_polygons(sub))
+        return out
+    return [geom]
+
+
+def _ceil_um(val_mm: float) -> int:
+    if val_mm <= 0.0:
+        return 0
+    return int(math.ceil(val_mm * 1000.0 - 1e-9))
+
+
 def _verify_pour_connectivity(
     pads: Sequence[NeutralPadSpec],
     pours: Sequence[Tuple[sh.Geometry, List[str]]],
+    *,
+    existing_vias: Sequence[Tuple[float, float]] = (),
+    via_od_mm: float = 0.5,
 ) -> bool:
-    """Return True iff EVERY pad physically contacts a pour on a shared layer and all pads form ONE connected component."""
+    """Return True iff EVERY pad contacts a pour on a shared layer and all pads form ONE connected component.
+
+    Creates one distinct graph node per `(layer_name, polygon_piece)` — NEVER one cross-layer node
+    for a multi-layer pour. Layers join ONLY through real vertical copper (multi-layer/PTH pads or
+    retained through-vias physically contacting both layers).
+    """
     if not pads or not pours:
         return False
+
+    layer_pours: List[Tuple[str, sh.Geometry]] = []
+    for pg, players in pours:
+        pieces = _unpack_polygons(pg)
+        if not pieces:
+            continue
+        for ln in dict.fromkeys(players):
+            for piece in pieces:
+                layer_pours.append((ln, piece))
+    if not layer_pours:
+        return False
+
     n_pads = len(pads)
-    n_pours = len(pours)
-    parent = list(range(n_pads + n_pours))
+    n_lpours = len(layer_pours)
+    n_vias = len(existing_vias)
+    parent = list(range(n_pads + n_lpours + n_vias))
 
     def _find(x: int) -> int:
         while parent[x] != x:
@@ -215,24 +258,37 @@ def _verify_pour_connectivity(
     eps = 1e-4
     pad_touches_pour = [False] * n_pads
     for i, pad in enumerate(pads):
-        for q, (pg, players) in enumerate(pours):
-            pset = set(players)
-            for ln, pad_g in pad.cu_polys_by_layer.items():
-                if ln in pset and pad_g is not None and not pad_g.is_empty and pad_g.distance(pg) <= eps:
-                    _union(i, n_pads + q)
-                    pad_touches_pour[i] = True
-                    break
+        for q, (ln, piece) in enumerate(layer_pours):
+            pad_g = pad.cu_polys_by_layer.get(ln)
+            if pad_g is not None and not pad_g.is_empty and pad_g.distance(piece) <= eps:
+                _union(i, n_pads + q)
+                pad_touches_pour[i] = True
 
     if not all(pad_touches_pour):
         return False
 
-    for q1 in range(n_pours):
-        g1, l1 = pours[q1]
-        s1 = set(l1)
-        for q2 in range(q1 + 1, n_pours):
-            g2, l2 = pours[q2]
-            if (s1 & set(l2)) and g1.distance(g2) <= eps:
+    # Join overlapping pours ONLY on the SAME layer.
+    for q1 in range(n_lpours):
+        ln1, g1 = layer_pours[q1]
+        for q2 in range(q1 + 1, n_lpours):
+            ln2, g2 = layer_pours[q2]
+            if ln1 == ln2 and g1.distance(g2) <= eps:
                 _union(n_pads + q1, n_pads + q2)
+
+    # Retained through-vias join every layer-pour and pad they physically touch.
+    via_r = max(0.0, float(via_od_mm) / 2.0)
+    via_base = n_pads + n_lpours
+    for vi, (vx, vy) in enumerate(existing_vias):
+        vpt = sh.Point(vx, vy)
+        node_v = via_base + vi
+        for q, (_ln, piece) in enumerate(layer_pours):
+            if vpt.distance(piece) <= via_r + eps:
+                _union(node_v, n_pads + q)
+        for i, pad in enumerate(pads):
+            for pad_g in pad.cu_polys_by_layer.values():
+                if pad_g is not None and not pad_g.is_empty and vpt.distance(pad_g) <= via_r + eps:
+                    _union(node_v, i)
+                    break
 
     roots = {_find(i) for i in range(n_pads)}
     return len(roots) == 1
@@ -467,6 +523,7 @@ def srj_to_extracted_board(
             )
 
     # Lock pre-existing SRJ traces when lock_existing_copper is requested
+    ex_vias_by_net: Dict[str, List[Tuple[float, float]]] = defaultdict(list)
     if rc.lock_existing_copper and srj.get("traces"):
         ex_tracks, ex_vias = _extract_srj_trace_segments(srj, layer_names, default_width_mm=min_trace_mm)
         for net, kl, w_mm, p0, p1 in ex_tracks:
@@ -481,6 +538,7 @@ def srj_to_extracted_board(
                     )
                 )
         for net, vx, vy in ex_vias:
+            ex_vias_by_net[net].append((vx, vy))
             locked_obs.append(
                 NeutralObstacleSpec(
                     geom=sh.Point(vx, vy).buffer(via_od_mm / 2.0, quad_segs=12),
@@ -494,19 +552,32 @@ def srj_to_extracted_board(
     # Only mark a net in pour_nets when its copper pours ACTUALLY establish layer-aware
     # polygon connectivity across ALL of that net's pads! Never suppress disconnected GND routing.
     pour_nets: Set[str] = set()
+    pour_geoms: Dict[str, List[Tuple[str, sh.Geometry]]] = {}
     pads_by_net: Dict[str, List[NeutralPadSpec]] = defaultdict(list)
     for p in pads:
         if p.net:
             pads_by_net[p.net].append(p)
     for net_name, net_pours in pours_by_net.items():
-        if _verify_pour_connectivity(pads_by_net.get(net_name, ()), net_pours):
+        lp_entries: List[Tuple[str, sh.Geometry]] = []
+        for pg, players in net_pours:
+            for piece in _unpack_polygons(pg):
+                for ln in dict.fromkeys(players):
+                    lp_entries.append((ln, piece))
+        if lp_entries:
+            pour_geoms[net_name] = lp_entries
+        if _verify_pour_connectivity(
+            pads_by_net.get(net_name, ()),
+            net_pours,
+            existing_vias=ex_vias_by_net.get(net_name, ()),
+            via_od_mm=via_od_mm,
+        ):
             pour_nets.add(net_name)
 
-    min_w_um = max(50, round(min_trace_mm * 1000.0))
-    nom_w_um = max(min_w_um, round(nominal_trace_mm * 1000.0))
+    min_w_um = max(50, _ceil_um(min_trace_mm))
+    nom_w_um = max(min_w_um, _ceil_um(nominal_trace_mm))
     width_set = {min_w_um, nom_w_um, max(nom_w_um, 200), max(nom_w_um, 300), max(nom_w_um, 450)}
     for tw in rc.target_widths_mm.values():
-        width_set.add(max(min_w_um, round(float(tw) * 1000.0)))
+        width_set.add(max(min_w_um, _ceil_um(float(tw))))
     width_um = sorted(width_set)
 
     spec = NeutralBoardSpec(
@@ -519,12 +590,13 @@ def srj_to_extracted_board(
         locked_obstacles=locked_obs,
         via_exclude_extra=via_exclude_extra,
         pour_nets=pour_nets,
+        pour_geoms=pour_geoms,
         min_track_um=min_w_um,
-        clearance_um=max(50, round(clr_mm * 1000.0)),
-        via_od_um=max(150, round(via_od_mm * 1000.0)),
-        via_drill_um=max(75, round(via_drill_mm * 1000.0)),
-        hole_clr_um=max(100, round(hole_clr_mm * 1000.0)),
-        edge_clr_um=max(100, round(edge_clr_mm * 1000.0)),
+        clearance_um=max(50, _ceil_um(clr_mm)),
+        via_od_um=max(150, _ceil_um(via_od_mm)),
+        via_drill_um=max(75, _ceil_um(via_drill_mm)),
+        hole_clr_um=max(100, _ceil_um(hole_clr_mm)),
+        edge_clr_um=max(100, _ceil_um(edge_clr_mm)),
         width_um=width_um,
     )
     return build_extracted_board(spec, rc)
@@ -778,6 +850,44 @@ def result_to_srj_traces(
     return traces
 
 
+def merge_retained_srj_traces(
+    srj: Mapping[str, Any],
+    new_traces: Sequence[Dict[str, Any]],
+    *,
+    lock_existing_copper: bool,
+) -> List[Dict[str, Any]]:
+    """Retain existing input `srj['traces']` alongside newly routed traces when `lock_existing_copper=True`."""
+    if not lock_existing_copper:
+        return list(new_traces)
+    raw_existing = srj.get("traces")
+    if not isinstance(raw_existing, Sequence) or isinstance(raw_existing, (str, bytes)) or not raw_existing:
+        return list(new_traces)
+
+    merged: List[Dict[str, Any]] = []
+    used_ids: Set[str] = set()
+    for item in raw_existing:
+        if not isinstance(item, Mapping):
+            continue
+        cloned = copy.deepcopy(dict(item))
+        tid = str(cloned.get("pcb_trace_id") or "")
+        if tid:
+            used_ids.add(tid)
+        merged.append(cloned)
+
+    for idx, tr in enumerate(new_traces):
+        cloned = copy.deepcopy(dict(tr))
+        tid = str(cloned.get("pcb_trace_id") or f"pcb_trace_new_{idx}")
+        if tid in used_ids:
+            suffix = 1
+            while f"{tid}_new_{suffix}" in used_ids:
+                suffix += 1
+            tid = f"{tid}_new_{suffix}"
+            cloned["pcb_trace_id"] = tid
+        used_ids.add(tid)
+        merged.append(cloned)
+    return merged
+
+
 def route_srj(
     srj: Mapping[str, Any],
     cfg: Optional[RouteConfig] = None,
@@ -790,7 +900,11 @@ def route_srj(
     eff_cfg = resolve_srj_route_config(srj, cfg)
     eb = srj_to_extracted_board(srj, eff_cfg)
     result = call_route_inmem(eb, eff_cfg, on_progress=on_progress, cancel_event=cancel_event)
-    traces = result_to_srj_traces(result)
+    traces = merge_retained_srj_traces(
+        srj,
+        result_to_srj_traces(result),
+        lock_existing_copper=bool(eff_cfg.lock_existing_copper),
+    )
     out_srj = dict(srj)
     out_srj["traces"] = traces
     return {

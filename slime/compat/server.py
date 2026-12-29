@@ -38,6 +38,7 @@ from slime.compat.specctra import (
     write_ses,
 )
 from slime.compat.srj import (
+    merge_retained_srj_traces,
     resolve_srj_route_config,
     result_to_srj_traces,
     srj_to_extracted_board,
@@ -64,6 +65,10 @@ _CLOSE_ERROR_CODES = frozenset({400, 401, 403, 405, 413, 501})
 
 class StoreCapacityError(RuntimeError):
     """Raised when JobStore admission limits (jobs, bytes, or workers) are exhausted."""
+
+    def __init__(self, message: str, *, status_code: int = 429) -> None:
+        super().__init__(message)
+        self.status_code = int(status_code)
 
 
 def _now_iso() -> str:
@@ -719,9 +724,26 @@ class JobStore:
         drc_bytes = _json_byte_size(drc) if drc is not None else 0
         new_bytes = len(output_bytes) + drc_bytes
         with self._lock:
+            if new_bytes > self._max_store_bytes:
+                raise StoreCapacityError(
+                    f"Sync job output size ({new_bytes} bytes) exceeds max_store_bytes ({self._max_store_bytes} bytes)",
+                    status_code=507,
+                )
             self._evict_locked(protect_sid=session_id, reserve_jobs=1, reserve_bytes=new_bytes)
+            if len(self._jobs) >= self._max_jobs:
+                raise StoreCapacityError(
+                    f"Job store at capacity ({len(self._jobs)}/{self._max_jobs} active jobs); retry later",
+                    status_code=429,
+                )
+            if self._total_bytes_locked() + new_bytes > self._max_store_bytes:
+                raise StoreCapacityError(
+                    f"Job store byte budget exhausted ({self._total_bytes_locked() + new_bytes} > {self._max_store_bytes} bytes)",
+                    status_code=507,
+                )
             if session_id not in self._sessions:
                 self._sessions[session_id] = _Session(id=session_id)
+            else:
+                self._sessions.move_to_end(session_id)
             jid = str(uuid.uuid4())
             now = _now_iso()
             job = _Job(
@@ -741,8 +763,7 @@ class JobStore:
                 logs=[f"[{now}] synchronous autoroute {norm_status.lower()}"],
                 rev=1,
             )
-            if len(self._jobs) < self._max_jobs and (self._total_bytes_locked() + new_bytes <= self._max_store_bytes):
-                self._jobs[jid] = job
+            self._jobs[jid] = job
             return jid
 
     def snapshot_job(self, jid: str) -> Optional[Dict[str, Any]]:
@@ -932,16 +953,50 @@ class JobStore:
                     eff_cfg = resolve_srj_route_config(srj_copy, cfg)
                     eb = srj_to_extracted_board(srj_copy, eff_cfg)
                     result = self._route_fn(eb, eff_cfg, on_progress=_on_progress, cancel_event=cancel_event)
-                    traces = result_to_srj_traces(result)
-                    out_payload = {"output_simple_route_json": {**srj_copy, "traces": traces}, "output_traces": traces}
+                    traces = merge_retained_srj_traces(
+                        srj_copy,
+                        result_to_srj_traces(result),
+                        lock_existing_copper=bool(eff_cfg.lock_existing_copper),
+                    )
+                    out_srj = {**srj_copy, "traces": traces}
+                    out_payload = {"output_simple_route_json": out_srj, "output_traces": traces}
                     out_bytes = json.dumps(out_payload, allow_nan=False).encode("utf-8")
                     traces_bytes = _json_byte_size(traces)
-                    drc = make_internal_drc_report(eb, result, source_name=job_name)
+                    drc_res = srj_traces_to_inmem_result(out_srj, eb)
+                    drc_res.unrouted_net_failures = list(result.unrouted_net_failures)
+                    drc = make_internal_drc_report(eb, drc_res, source_name=job_name)
                     drc_bytes = _json_byte_size(drc)
-                    final_state = _classify_route_state(result, cancel_requested=cancel_event.is_set())
                     with self._lock:
                         cur_job = self._jobs.get(jid)
                         if cur_job is None:
+                            return
+                        cancel_now = bool(result.cancelled or cur_job.cancel_event.is_set())
+                        final_state = _classify_route_state(result, cancel_requested=cancel_now)
+                        prev_out = len(cur_job.output_bytes or b"") + cur_job.output_traces_bytes + cur_job.drc_bytes
+                        new_out = len(out_bytes) + traces_bytes + drc_bytes
+                        delta = max(0, new_out - prev_out)
+                        self._evict_locked(protect_jid=jid, protect_sid=cur_job.session_id, reserve_bytes=delta)
+                        if self._total_bytes_locked() + delta > self._max_store_bytes:
+                            cur_job.output_srj_traces = None
+                            cur_job.output_traces_bytes = 0
+                            cur_job.output_bytes = None
+                            cur_job.drc = None
+                            cur_job.drc_bytes = 0
+                            if cancel_now:
+                                cur_job.state = "CANCELLED"
+                                cur_job.stage = "DONE"
+                                cur_job.error = None
+                            else:
+                                cur_job.state = "FAILED"
+                                cur_job.stage = "ERROR"
+                                cur_job.error = (
+                                    f"Job output exceeds max_store_bytes "
+                                    f"({self._total_bytes_locked() + delta} > {self._max_store_bytes} bytes)"
+                                )
+                            cur_job.finished_at = _now_iso()
+                            cur_job.logs.append(f"[{cur_job.finished_at}] {cur_job.error or 'job cancelled'}")
+                            cur_job.rev += 1
+                            self._cond.notify_all()
                             return
                         cur_job.output_srj_traces = traces
                         cur_job.output_traces_bytes = traces_bytes
@@ -959,14 +1014,13 @@ class JobStore:
                             "unrouted_connections": len(result.unrouted_net_failures),
                             "unrouted_net_failures": [f.to_dict() for f in result.unrouted_net_failures],
                             "converged": result.converged,
-                            "cancelled": result.cancelled or cancel_event.is_set(),
+                            "cancelled": cancel_now,
                         }
                         cur_job.state = final_state
                         cur_job.stage = "DONE"
                         cur_job.finished_at = _now_iso()
                         cur_job.logs.append(f"[{cur_job.finished_at}] job {cur_job.state.lower()}")
                         cur_job.rev += 1
-                        self._evict_locked(protect_jid=jid, protect_sid=cur_job.session_id)
                         self._cond.notify_all()
                     return
 
@@ -1005,15 +1059,41 @@ class JobStore:
                     if stitched:
                         result.vias.extend(stitched)
                 ses_text = write_ses(dsn, result)
+                ses_bytes = ses_text.encode("utf-8")
                 drc = make_internal_drc_report(eb, result, source_name=input_filename)
                 drc_bytes = _json_byte_size(drc)
-                final_state = _classify_route_state(result, cancel_requested=cancel_event.is_set())
 
                 with self._lock:
                     cur_job = self._jobs.get(jid)
                     if cur_job is None:
                         return
-                    cur_job.output_bytes = ses_text.encode("utf-8")
+                    cancel_now = bool(result.cancelled or cur_job.cancel_event.is_set())
+                    final_state = _classify_route_state(result, cancel_requested=cancel_now)
+                    prev_out = len(cur_job.output_bytes or b"") + cur_job.drc_bytes
+                    new_out = len(ses_bytes) + drc_bytes
+                    delta = max(0, new_out - prev_out)
+                    self._evict_locked(protect_jid=jid, protect_sid=cur_job.session_id, reserve_bytes=delta)
+                    if self._total_bytes_locked() + delta > self._max_store_bytes:
+                        cur_job.output_bytes = None
+                        cur_job.drc = None
+                        cur_job.drc_bytes = 0
+                        if cancel_now:
+                            cur_job.state = "CANCELLED"
+                            cur_job.stage = "DONE"
+                            cur_job.error = None
+                        else:
+                            cur_job.state = "FAILED"
+                            cur_job.stage = "ERROR"
+                            cur_job.error = (
+                                f"Job output exceeds max_store_bytes "
+                                f"({self._total_bytes_locked() + delta} > {self._max_store_bytes} bytes)"
+                            )
+                        cur_job.finished_at = _now_iso()
+                        cur_job.logs.append(f"[{cur_job.finished_at}] {cur_job.error or 'job cancelled'}")
+                        cur_job.rev += 1
+                        self._cond.notify_all()
+                        return
+                    cur_job.output_bytes = ses_bytes
                     cur_job.output_filename = Path(input_filename).with_suffix(".ses").name
                     cur_job.output_format = "SES"
                     cur_job.drc = drc
@@ -1027,14 +1107,13 @@ class JobStore:
                         "unrouted_connections": len(result.unrouted_net_failures),
                         "unrouted_net_failures": [f.to_dict() for f in result.unrouted_net_failures],
                         "converged": result.converged,
-                        "cancelled": result.cancelled or cancel_event.is_set(),
+                        "cancelled": cancel_now,
                     }
                     cur_job.state = final_state
                     cur_job.stage = "DONE"
                     cur_job.finished_at = _now_iso()
                     cur_job.logs.append(f"[{cur_job.finished_at}] job {cur_job.state.lower()}")
                     cur_job.rev += 1
-                    self._evict_locked(protect_jid=jid, protect_sid=cur_job.session_id)
                     self._cond.notify_all()
 
             except Exception as exc:
@@ -1166,6 +1245,11 @@ def make_http_server(
 
     resolved_workspace: Optional[Path] = None
     if allow_local_paths:
+        if not auth_enabled:
+            raise ValueError(
+                "allow_local_paths=True requires authentication (api_key / SLIME_API_KEY); "
+                "cannot combine allow_local_paths=True with no_auth=True"
+            )
         if workspace_root is None:
             raise ValueError("allow_local_paths=True requires an explicit workspace_root directory")
         ws = Path(workspace_root).resolve()
@@ -1264,7 +1348,7 @@ def make_http_server(
                     self._send_json(400, {"error": "Multiple Content-Length headers rejected"}, close=True)
                     return None
                 cl_str = raw_cl[0].strip()
-                if not _STRICT_CL_RE.match(cl_str):
+                if len(cl_str) > 16 or not _STRICT_CL_RE.match(cl_str):
                     self._send_json(400, {"error": "Invalid Content-Length header"}, close=True)
                     return None
                 length = int(cl_str)
@@ -1282,6 +1366,9 @@ def make_http_server(
                     self._send_json(400, {"error": "Malformed chunked encoding header"}, close=True)
                     return None
                 chunk_hdr = size_line[:-2].split(b";", 1)[0]
+                if len(chunk_hdr) > 16:
+                    self._send_json(400, {"error": "Chunked size header too long"}, close=True)
+                    return None
                 chunk_len = int(chunk_hdr, 16)
                 if chunk_len == 0:
                     terminated = False
@@ -1366,14 +1453,29 @@ def make_http_server(
             self._send_json(401, {"error": "Unauthorized"}, close=True)
             return False
 
+        def _check_origin_for_mutation(self) -> bool:
+            """In no_auth=True mode, reject state-changing requests carrying a non-loopback Origin."""
+            if auth_enabled:
+                return True
+            raw_origin = (self.headers.get("Origin") or "").strip()
+            if not raw_origin:
+                return True
+            if _is_loopback_origin(raw_origin):
+                return True
+            self._send_json(403, {"error": "Cross-origin state-changing request forbidden in no_auth mode"}, close=True)
+            return False
+
         def _require_local_path(self, raw_path: Any, *, label: str, must_exist: bool = False) -> Path:
-            if not allow_local_paths or resolved_workspace is None:
+            if not auth_enabled or not allow_local_paths or resolved_workspace is None:
                 raise PermissionError(
-                    f"Local filesystem access ({label}) is disabled; start server with allow_local_paths=True and workspace_root"
+                    f"Local filesystem access ({label}) is disabled; start server with authentication, "
+                    "allow_local_paths=True, and workspace_root"
                 )
             return _resolve_within(raw_path, resolved_workspace, must_exist=must_exist)
 
         def do_DELETE(self) -> None:
+            if not self._check_origin_for_mutation():
+                return
             self._send_json(405, {"error": "Method Not Allowed"}, close=True)
 
         def do_PATCH(self) -> None:
@@ -1631,6 +1733,8 @@ def make_http_server(
             framing = self._validate_request_framing()
             if framing is None:
                 return
+            if not self._check_origin_for_mutation():
+                return
             parsed = urlparse(self.path)
             path = parsed.path
             if not self._check_auth(path):
@@ -1716,7 +1820,11 @@ def make_http_server(
                         with store.worker_slot():
                             eb = srj_to_extracted_board(srj, eff_cfg)
                             result = store._route_fn(eb, eff_cfg)
-                        traces = result_to_srj_traces(result)
+                        traces = merge_retained_srj_traces(
+                            srj,
+                            result_to_srj_traces(result),
+                            lock_existing_copper=bool(eff_cfg.lock_existing_copper),
+                        )
                         out_srj = dict(srj)
                         out_srj["traces"] = traces
                         status = _classify_route_state(result)
@@ -1820,6 +1928,8 @@ def make_http_server(
             framing = self._validate_request_framing()
             if framing is None:
                 return
+            if not self._check_origin_for_mutation():
+                return
             parsed = urlparse(self.path)
             path = parsed.path
             if not self._check_auth(path):
@@ -1877,9 +1987,9 @@ def make_http_server(
                     drc_sum = summarize_drc_report(drc)
                 duration_s = round(time.monotonic() - t0, 4)
                 status = _classify_route_state(result)
-                sess = store.create_session(host="autoroute")
+                sid = str(uuid.uuid4())
                 jid = store.record_sync_job(
-                    sess.id,
+                    sid,
                     dsn.name,
                     status=status,
                     output_bytes=ses_text.encode("utf-8"),
@@ -1908,7 +2018,7 @@ def make_http_server(
                     200,
                     {
                         "job_id": jid,
-                        "session_id": sess.id,
+                        "session_id": sid,
                         "status": status,
                         "duration_seconds": duration_s,
                         "unrouted_connections": len(result.unrouted_net_failures),
@@ -1920,7 +2030,7 @@ def make_http_server(
                     },
                 )
             except StoreCapacityError as exc:
-                self._send_json(503, {"error": str(exc)})
+                self._send_json(exc.status_code, {"error": str(exc)})
             except ValueError as exc:
                 self._send_json(400, {"error": str(exc)})
             except Exception as exc:
@@ -2043,7 +2153,11 @@ def make_http_server(
                                 eb = srj_to_extracted_board(args["srj"], eff_cfg)
                                 rr = store._route_fn(eb, eff_cfg)
                             res = {
-                                "output_traces": result_to_srj_traces(rr),
+                                "output_traces": merge_retained_srj_traces(
+                                    args["srj"],
+                                    result_to_srj_traces(rr),
+                                    lock_existing_copper=bool(eff_cfg.lock_existing_copper),
+                                ),
                                 "status": _classify_route_state(rr),
                                 "converged": rr.converged,
                             }

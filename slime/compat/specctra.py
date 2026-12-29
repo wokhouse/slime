@@ -1153,6 +1153,13 @@ def _resolve_pad_layers(shape_layer: str, all_layers: List[str]) -> List[str]:
     return [shape_layer] if shape_layer in all_layers else []
 
 
+def _ceil_scaled(val_mm: float, scale: float) -> int:
+    """Convert a positive mm lower bound to integer units, rounding UP without IEEE-754 +1 ulp bumps."""
+    if val_mm <= 0.0:
+        return 0
+    return int(math.ceil(val_mm * scale - 1e-9))
+
+
 def resolve_dsn_route_config(
     dsn: SpecctraDesign,
     cfg: Optional[RouteConfig] = None,
@@ -1174,19 +1181,19 @@ def resolve_dsn_route_config(
             for nn in nc.nets:
                 rc.target_widths_mm.setdefault(nn, eff_w)
 
-    # Validate explicit via overrides against hard minima & annular ring floor
-    min_od_um = round(dsn.min_via_od_mm * 1000.0) if dsn.min_via_od_mm > 0 else 0
-    min_drill_um = round(dsn.min_via_drill_mm * 1000.0) if dsn.min_via_drill_mm > 0 else 0
-    min_ann_um = round(dsn.min_via_annular_mm * 1000.0) if dsn.min_via_annular_mm > 0 else 0
+    # Validate explicit via overrides against hard minima & annular ring floor (round lower bounds UP)
+    min_od_um = _ceil_scaled(dsn.min_via_od_mm, 1000.0) if dsn.min_via_od_mm > 0 else 0
+    min_drill_um = _ceil_scaled(dsn.min_via_drill_mm, 1000.0) if dsn.min_via_drill_mm > 0 else 0
+    min_ann_um = _ceil_scaled(dsn.min_via_annular_mm, 1000.0) if dsn.min_via_annular_mm > 0 else 0
     eff_drill_um = (
         int(rc.via_drill_override_um)
         if rc.via_drill_override_um is not None
-        else max(75, round(dsn.via_drill_mm * 1000.0))
+        else max(75, _ceil_scaled(dsn.via_drill_mm, 1000.0))
     )
     eff_od_um = (
         int(rc.via_od_override_um)
         if rc.via_od_override_um is not None
-        else max(150, round(dsn.via_od_mm * 1000.0))
+        else max(150, _ceil_scaled(dsn.via_od_mm, 1000.0))
     )
     if rc.via_drill_override_um is not None and eff_drill_um < min_drill_um:
         raise ValueError(
@@ -1386,12 +1393,12 @@ def dsn_to_extracted_board(
         else:
             boundary = sh.box(0.0, 0.0, 20.0, 20.0)
 
-    def_w_um = max(50, round(max(dsn.default_width_mm, dsn.min_track_width_mm) * 1000.0))
+    def_w_um = max(50, _ceil_scaled(max(dsn.default_width_mm, dsn.min_track_width_mm), 1000.0))
     width_set = {def_w_um, max(def_w_um, 200), max(def_w_um, 250), max(def_w_um, 350), max(def_w_um, 500)}
     for tw in rc.target_widths_mm.values():
-        width_set.add(max(def_w_um, round(float(tw) * 1000.0)))
+        width_set.add(max(def_w_um, _ceil_scaled(float(tw), 1000.0)))
     for mw in rc.min_widths_mm.values():
-        width_set.add(max(def_w_um, round(float(mw) * 1000.0)))
+        width_set.add(max(def_w_um, _ceil_scaled(float(mw), 1000.0)))
     width_um = sorted(width_set)
 
     spec = NeutralBoardSpec(
@@ -1409,13 +1416,13 @@ def dsn_to_extracted_board(
         # SES-only output keeps GND routed cleanly (0 unconnected); dsn.pour_nets preserves metadata.
         net_classes={k: list(v.nets) for k, v in dsn.classes.items()},
         min_track_um=def_w_um,
-        clearance_um=max(50, round(max(dsn.default_clearance_mm, dsn.min_clearance_mm) * 1000.0)),
-        via_od_um=max(150, round(dsn.via_od_mm * 1000.0)),
-        via_drill_um=max(75, round(dsn.via_drill_mm * 1000.0)),
-        hole_clr_um=max(100, round(dsn.hole_clearance_mm * 1000.0)),
-        hole_to_hole_um=max(120, round(dsn.hole_to_hole_mm * 1000.0)),
-        edge_clr_um=max(100, round(dsn.edge_clearance_mm * 1000.0)),
-        slot_clr_um=round(dsn.slot_clearance_mm * 1000.0),
+        clearance_um=max(50, _ceil_scaled(max(dsn.default_clearance_mm, dsn.min_clearance_mm), 1000.0)),
+        via_od_um=max(150, _ceil_scaled(dsn.via_od_mm, 1000.0)),
+        via_drill_um=max(75, _ceil_scaled(dsn.via_drill_mm, 1000.0)),
+        hole_clr_um=max(100, _ceil_scaled(dsn.hole_clearance_mm, 1000.0)),
+        hole_to_hole_um=max(120, _ceil_scaled(dsn.hole_to_hole_mm, 1000.0)),
+        edge_clr_um=max(100, _ceil_scaled(dsn.edge_clearance_mm, 1000.0)),
+        slot_clr_um=_ceil_scaled(dsn.slot_clearance_mm, 1000.0),
         width_um=width_um,
     )
     return build_extracted_board(spec, rc)
@@ -1501,8 +1508,10 @@ def write_ses(
         sy = round((-y_mm if use_flip else y_mm) * coord_per_mm)
         return sx, sy
 
-    od_um = round(result.via_od_mm * 1000.0)
-    drill_um = round(result.via_drill_mm * 1000.0)
+    eff_via_od_mm = max(float(result.via_od_mm), float(dsn.min_via_od_mm))
+    eff_via_drill_mm = max(float(result.via_drill_mm), float(dsn.min_via_drill_mm))
+    od_um = _ceil_scaled(eff_via_od_mm, 1000.0)
+    drill_um = _ceil_scaled(eff_via_drill_mm, 1000.0)
     ses_via_layers = sorted(
         {l.name for l in dsn.layers} | set(result.route_layers),
         key=layer_stack_sort_key,
@@ -1512,13 +1521,13 @@ def write_ses(
     if via_ps:
         ps_od, ps_dr = _infer_via_dims(via_ps)
         if ps_od is not None and ps_dr is not None:
-            if abs(ps_od - result.via_od_mm) > 0.005 or abs(ps_dr - result.via_drill_mm) > 0.005:
+            if abs(ps_od - eff_via_od_mm) > 0.005 or abs(ps_dr - eff_via_drill_mm) > 0.005:
                 via_ps = f"Via[0-{layer_count - 1}]_{od_um}:{drill_um}_um"
     if not via_ps:
         via_ps = f"Via[0-{layer_count - 1}]_{od_um}:{drill_um}_um"
     via_ps_q = quote_sexpr_atom(via_ps)
     design_q = quote_sexpr_atom(dsn.name)
-    via_diam_ses = round(result.via_od_mm * coord_per_mm)
+    via_diam_ses = max(1, _ceil_scaled(eff_via_od_mm, coord_per_mm))
 
     lines: List[str] = [
         f"(session {design_q}",
@@ -1568,9 +1577,11 @@ def write_ses(
     tracks_by_net_lw: Dict[str, Dict[Tuple[str, int], List[Tuple[Tuple[float, float], Tuple[float, float]]]]] = (
         defaultdict(lambda: defaultdict(list))
     )
+    min_w_floor = max(0.0, float(dsn.min_track_width_mm))
     for net, li, w_mm, p0, p1 in result.tracks:
         lname = result.route_layers[li] if li < len(result.route_layers) else f"L{li}"
-        w_ses = max(1, round(float(w_mm) * coord_per_mm))
+        eff_w_mm = max(float(w_mm), min_w_floor)
+        w_ses = max(1, _ceil_scaled(eff_w_mm, coord_per_mm))
         tracks_by_net_lw[net][(lname, w_ses)].append((p0, p1))
 
     vias_by_net: Dict[str, List[Tuple[float, float]]] = defaultdict(list)

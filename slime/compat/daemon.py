@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import inspect
+import io
 import json
 import logging
 import math
@@ -29,6 +30,7 @@ from slime.compat.specctra import (
     write_ses,
 )
 from slime.compat.srj import (
+    merge_retained_srj_traces,
     resolve_srj_route_config,
     result_to_srj_traces,
     srj_to_extracted_board,
@@ -86,7 +88,7 @@ def _decode_inline_blob(blob: Any, *, binary: bool = False) -> bytes | str:
     raise ValueError("Inline payload object must contain content_utf8 or content_base64")
 
 
-def _readline_supports_limit(stream: IO[str]) -> bool:
+def _readline_supports_limit(stream: Any) -> bool:
     """Return True when `stream.readline(limit)` accepts a max-character limit parameter."""
     fn = getattr(stream, "readline", None)
     if fn is None:
@@ -128,7 +130,9 @@ class StdioDaemon:
         self._stdout = stdout
         self._route_fn = route_fn or call_route_inmem
         self._max_frame_bytes = max(256, int(max_frame_bytes))
-        self._bounded_readline = _readline_supports_limit(stdin)
+        raw_buf = getattr(stdin, "buffer", None) if isinstance(stdin, io.TextIOWrapper) else None
+        self._bin_stdin: Optional[IO[bytes]] = raw_buf if (raw_buf is not None and callable(getattr(raw_buf, "readline", None))) else None
+        self._bounded_readline = _readline_supports_limit(self._bin_stdin if self._bin_stdin is not None else stdin)
         self._write_lock = threading.Lock()
         self._job_lock = threading.Lock()
         self._active_cancel: Optional[threading.Event] = None
@@ -138,18 +142,58 @@ class StdioDaemon:
         self._not_paused = threading.Event()
         self._not_paused.set()
 
-    def _read_bounded_line(self) -> Tuple[Optional[str], bool]:
-        """Read one line enforcing `self._max_frame_bytes` incrementally to prevent OOM.
+    def _read_bounded_line(self) -> Tuple[Optional[str], bool, Optional[str]]:
+        """Read one line enforcing `self._max_frame_bytes` incrementally and guarding UTF-8 decode per frame.
 
-        Returns `(line, oversized)` where `line is None` signals EOF.
+        Returns `(line, oversized, decode_error)` where `line is None` signals EOF.
         """
+        if self._bin_stdin is not None:
+            buf = bytearray()
+            oversized = False
+            while True:
+                if oversized:
+                    chunk = self._bin_stdin.readline(_READ_CHUNK_CHARS)
+                    if not chunk or chunk.endswith(b"\n"):
+                        return "", True, None
+                    continue
+                rem_bytes = self._max_frame_bytes - len(buf) + 1
+                chunk_cap = min(_READ_CHUNK_CHARS, max(1, rem_bytes))
+                chunk = self._bin_stdin.readline(chunk_cap)
+                if not chunk:
+                    if not buf:
+                        return None, False, None
+                    break
+                buf.extend(chunk)
+                if len(buf) > self._max_frame_bytes:
+                    buf.clear()
+                    oversized = True
+                    if chunk.endswith(b"\n"):
+                        return "", True, None
+                    continue
+                if chunk.endswith(b"\n"):
+                    break
+            try:
+                return bytes(buf).decode("utf-8"), False, None
+            except UnicodeDecodeError as exc:
+                return "", False, f"Invalid UTF-8 frame: {exc}"
+
         if not self._bounded_readline:
-            raw_line = self._stdin.readline()
+            try:
+                raw_line = self._stdin.readline()
+            except UnicodeDecodeError as exc:
+                return "", False, f"Invalid UTF-8 frame: {exc}"
             if not raw_line:
-                return None, False
+                return None, False, None
+            if isinstance(raw_line, bytes):
+                if len(raw_line) > self._max_frame_bytes:
+                    return "", True, None
+                try:
+                    return raw_line.decode("utf-8"), False, None
+                except UnicodeDecodeError as exc:
+                    return "", False, f"Invalid UTF-8 frame: {exc}"
             if len(raw_line.encode("utf-8")) > self._max_frame_bytes:
-                return "", True
-            return raw_line, False
+                return "", True, None
+            return raw_line, False, None
 
         parts: list[str] = []
         total_bytes = 0
@@ -157,27 +201,38 @@ class StdioDaemon:
         while True:
             if oversized:
                 # Drain and discard the remainder of an oversized line in bounded chunks.
-                chunk = self._stdin.readline(_READ_CHUNK_CHARS)
-                if not chunk or chunk.endswith("\n"):
-                    return "", True
+                try:
+                    chunk = self._stdin.readline(_READ_CHUNK_CHARS)
+                except UnicodeDecodeError:
+                    return "", True, None
+                if not chunk or (isinstance(chunk, bytes) and chunk.endswith(b"\n")) or (isinstance(chunk, str) and chunk.endswith("\n")):
+                    return "", True, None
                 continue
             rem_bytes = self._max_frame_bytes - total_bytes + 1
             chunk_cap = min(_READ_CHUNK_CHARS, max(1, rem_bytes))
-            chunk = self._stdin.readline(chunk_cap)
+            try:
+                chunk = self._stdin.readline(chunk_cap)
+            except UnicodeDecodeError as exc:
+                return "", False, f"Invalid UTF-8 frame: {exc}"
             if not chunk:
                 if not parts:
-                    return None, False
-                return "".join(parts), False
+                    return None, False, None
+                return "".join(parts), False, None
+            if isinstance(chunk, bytes):
+                try:
+                    chunk = chunk.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    return "", False, f"Invalid UTF-8 frame: {exc}"
             total_bytes += len(chunk.encode("utf-8"))
             if total_bytes > self._max_frame_bytes:
                 parts.clear()
                 oversized = True
                 if chunk.endswith("\n"):
-                    return "", True
+                    return "", True, None
                 continue
             parts.append(chunk)
             if chunk.endswith("\n"):
-                return "".join(parts), False
+                return "".join(parts), False, None
 
     def _serialize_bounded_error(self, req_id: Any, message: str) -> str:
         ok_id, safe_id = _validate_req_id(req_id)
@@ -358,16 +413,27 @@ class StdioDaemon:
                     result.vias.extend(stitched)
 
             outputs: Dict[str, Any] = {}
+            out_srj_for_drc: Optional[Dict[str, Any]] = None
             if not hard_cancelled and out_fmt != "none":
                 if dsn is not None and out_fmt in ("auto", "ses", "both"):
                     outputs["ses_utf8"] = write_ses(dsn, result, flip_y=flip_y)
                 if (srj is not None and out_fmt in ("auto", "srj", "both")) or out_fmt == "srj":
-                    traces = result_to_srj_traces(result)
+                    new_traces = result_to_srj_traces(result)
+                    traces = (
+                        merge_retained_srj_traces(
+                            srj,
+                            new_traces,
+                            lock_existing_copper=bool(eff_cfg.lock_existing_copper),
+                        )
+                        if srj is not None
+                        else new_traces
+                    )
                     outputs["srj_traces"] = traces
                     if srj is not None:
                         out_srj = dict(srj)
                         out_srj["traces"] = traces
                         outputs["simple_route_json"] = out_srj
+                        out_srj_for_drc = out_srj
                 if (from_kicad_board and out_fmt in ("auto", "json")) or out_fmt == "json":
                     outputs["tracks"] = [
                         {
@@ -384,7 +450,11 @@ class StdioDaemon:
             drc_report = None
             drc_summary = None
             if run_drc and not hard_cancelled:
-                drc_report = make_internal_drc_report(eb, result, source_name=dsn.name if dsn else "board")
+                drc_res = result
+                if out_srj_for_drc is not None:
+                    drc_res = srj_traces_to_inmem_result(out_srj_for_drc, eb)
+                    drc_res.unrouted_net_failures = list(result.unrouted_net_failures)
+                drc_report = make_internal_drc_report(eb, drc_res, source_name=dsn.name if dsn else "board")
                 drc_summary = summarize_drc_report(drc_report)
 
             # Atomically sample hard_cancel_event and clear active state right before publishing output
@@ -431,21 +501,44 @@ class StdioDaemon:
                 )
         except Exception as exc:
             with self._job_lock:
+                hard_cancelled = hard_cancel_event.is_set()
                 if self._active_cancel is cancel_event:
                     self._active_cancel = None
                     self._active_hard_cancel = None
                     self._active_thread = None
                     self._active_id = None
-                self._send(
-                    {
-                        "type": "result",
-                        "id": req_id,
-                        "status": "failed",
-                        "duration_seconds": round(time.monotonic() - t0, 4),
-                        "error": str(exc),
-                        "outputs": {},
-                    }
-                )
+                if hard_cancelled:
+                    self._send(
+                        {
+                            "type": "result",
+                            "id": req_id,
+                            "status": "cancelled",
+                            "duration_seconds": round(time.monotonic() - t0, 4),
+                            "outputs": {},
+                            "drc": None,
+                            "drc_summary": None,
+                            "statistics": {
+                                "converged": False,
+                                "cancelled": True,
+                                "iterations": 0,
+                                "remaining_conflicts": 0,
+                                "track_count": 0,
+                                "via_count": 0,
+                                "unrouted_net_failures": [],
+                            },
+                        }
+                    )
+                else:
+                    self._send(
+                        {
+                            "type": "result",
+                            "id": req_id,
+                            "status": "failed",
+                            "duration_seconds": round(time.monotonic() - t0, 4),
+                            "error": str(exc),
+                            "outputs": {},
+                        }
+                    )
         finally:
             with self._job_lock:
                 if self._active_cancel is cancel_event:
@@ -525,11 +618,14 @@ class StdioDaemon:
         self._send(self._build_ready_frame())
         try:
             while True:
-                raw_line, oversized = self._read_bounded_line()
+                raw_line, oversized, decode_err = self._read_bounded_line()
                 if raw_line is None:
                     break
                 if oversized:
                     self._send({"type": "error", "error": f"Request frame exceeds max_frame_bytes={self._max_frame_bytes}"})
+                    continue
+                if decode_err is not None:
+                    self._send({"type": "error", "error": decode_err})
                     continue
                 line = raw_line.strip()
                 if not line:
