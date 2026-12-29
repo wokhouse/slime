@@ -300,19 +300,40 @@ def _extract_srj_trace_segments(
     default_width_mm: float = 0.15,
 ) -> Tuple[List[Tuple[str, str, float, Tuple[float, float], Tuple[float, float]]], List[Tuple[str, float, float]]]:
     """Extract existing `(net, kicad_layer, width_mm, p0, p1)` tracks and `(net, x, y)` vias from `srj['traces']`."""
+    tracks, vias, _dims = _extract_srj_trace_segments_with_dims(srj, valid_layers, default_width_mm=default_width_mm)
+    return tracks, vias
+
+
+def _extract_srj_trace_segments_with_dims(
+    srj: Mapping[str, Any],
+    valid_layers: Sequence[str],
+    *,
+    default_width_mm: float = 0.15,
+    default_via_od_mm: float = 0.6,
+    default_via_drill_mm: float = 0.3,
+) -> Tuple[List[Tuple[str, str, float, Tuple[float, float], Tuple[float, float]]], List[Tuple[str, float, float]], List[Tuple[float, float]]]:
+    """Extract `(tracks, vias, via_dims_mm)` from `srj['traces']` preserving per-via diameters."""
     valid_set = set(valid_layers)
     tracks: List[Tuple[str, str, float, Tuple[float, float], Tuple[float, float]]] = []
     vias: List[Tuple[str, float, float]] = []
+    via_dims: List[Tuple[float, float]] = []
+    conn_to_net: Dict[str, str] = {}
+    for c in srj.get("connections") or ():
+        if isinstance(c, Mapping) and c.get("name"):
+            nm = str(c["name"])
+            conn_to_net[nm] = nm
     for tr in srj.get("traces") or ():
         if not isinstance(tr, Mapping):
             continue
-        net = str(tr.get("connection_name") or tr.get("net") or "")
+        raw_net = str(tr.get("connection_name") or tr.get("net") or "")
+        net = conn_to_net.get(raw_net, raw_net)
         route = tr.get("route")
         if not isinstance(route, Sequence):
             continue
         prev_wire: Optional[Tuple[str, float, Tuple[float, float]]] = None
         for item in route:
             if not isinstance(item, Mapping):
+                prev_wire = None
                 continue
             rtype = str(item.get("route_type") or "").lower()
             if rtype == "wire":
@@ -327,33 +348,49 @@ def _extract_srj_trace_segments(
                 prev_wire = (kl, w, pt)
             elif rtype == "via":
                 vias.append((net, float(item["x"]), float(item["y"])))
+                raw_od = item.get("outer_diameter") or item.get("outerDiameter") or item.get("diameter") or item.get("via_diameter")
+                raw_dr = item.get("hole_diameter") or item.get("holeDiameter") or item.get("drill") or item.get("drill_diameter")
+                od = float(raw_od) if raw_od is not None else float(default_via_od_mm)
+                dr = float(raw_dr) if raw_dr is not None else float(default_via_drill_mm)
+                via_dims.append((od, dr))
                 prev_wire = None
             else:
                 prev_wire = None
-    return tracks, vias
+    return tracks, vias, via_dims
 
 
 def srj_traces_to_inmem_result(srj: Mapping[str, Any], eb: Any) -> InMemRouteResult:
     """Import pre-existing `srj['traces']` into an `InMemRouteResult` for DRC / validation."""
     default_w = eb.width_um[0] / 1000.0 if eb.width_um else 0.15
-    raw_tracks, vias = _extract_srj_trace_segments(srj, eb.route_layers, default_width_mm=default_w)
+    default_od = eb.via_od_um / 1000.0
+    default_dr = eb.via_drill_um / 1000.0
+    raw_tracks, vias, via_dims = _extract_srj_trace_segments_with_dims(
+        srj,
+        eb.route_layers,
+        default_width_mm=default_w,
+        default_via_od_mm=default_od,
+        default_via_drill_mm=default_dr,
+    )
     layer_to_idx = {ln: i for i, ln in enumerate(eb.route_layers)}
     tracks = [
         (net, layer_to_idx[kl], w_mm, p0, p1)
         for net, kl, w_mm, p0, p1 in raw_tracks
         if kl in layer_to_idx
     ]
-    return InMemRouteResult(
+    res = InMemRouteResult(
         tracks=tracks,
         vias=vias,
         route_layers=list(eb.route_layers),
-        via_od_mm=eb.via_od_um / 1000.0,
-        via_drill_mm=eb.via_drill_um / 1000.0,
+        via_od_mm=default_od,
+        via_drill_mm=default_dr,
         converged=False,
         cancelled=False,
         iterations=0,
         remaining_conflicts=0,
     )
+    if via_dims:
+        res._via_dims_mm = via_dims  # type: ignore[attr-defined]
+    return res
 
 
 def srj_to_extracted_board(

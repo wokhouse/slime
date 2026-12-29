@@ -387,6 +387,15 @@ def _pour_net_pads_connected_to_pour(
         pour_ridxs = {eb.route_layers.index(lock_ln)}
     pour_poly = eb.pour_polys.get(net_name)
     has_poly = pour_poly is not None and not pour_poly.is_empty
+    pour_pieces: List[sh.Polygon] = []
+    if has_poly:
+        if isinstance(pour_poly, sh.Polygon):
+            pour_pieces = [pour_poly]
+        else:
+            pour_pieces = [g for g in getattr(pour_poly, "geoms", ()) if isinstance(g, sh.Polygon) and not g.is_empty]
+        if not pour_pieces:
+            return False
+    matched_piece_idxs: Set[int] = set()
     for pk in pks:
         pinfo = eb.pads.get(pk)
         if pinfo is None:
@@ -395,14 +404,25 @@ def _pour_net_pads_connected_to_pour(
         if not shared:
             return False
         if has_poly:
-            touched = False
+            pad_pieces: Set[int] = set()
             for rli in shared:
                 pg = pinfo.cu_polys.get(rli)
-                if pg is not None and not pg.is_empty and pour_poly.intersects(pg):
-                    touched = True
-                    break
-            if not touched and not sh.contains_xy(pour_poly, pinfo.xy_mm[0], pinfo.xy_mm[1]):
+                if pg is not None and not pg.is_empty:
+                    for pi, piece in enumerate(pour_pieces):
+                        if piece.intersects(pg):
+                            pad_pieces.add(pi)
+            if not pad_pieces:
+                for pi, piece in enumerate(pour_pieces):
+                    if sh.contains_xy(piece, pinfo.xy_mm[0], pinfo.xy_mm[1]):
+                        pad_pieces.add(pi)
+            if not pad_pieces:
                 return False
+            if not matched_piece_idxs:
+                matched_piece_idxs = set(pad_pieces)
+            else:
+                matched_piece_idxs &= pad_pieces
+                if not matched_piece_idxs:
+                    return False
     return True
 
 

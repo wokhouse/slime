@@ -669,6 +669,66 @@ def _verify_live_matches_disk(board: Any, disk_text: str) -> None:
             "(live vias differ from saved .kicad_pcb)."
         )
 
+    # Also check live zones / rule-area keepouts against saved disk `(zone ...)` blocks
+    get_zones = getattr(board, "get_zones", None)
+    if callable(get_zones):
+        live_zones: Counter[Tuple[Any, ...]] = Counter()
+        for z in get_zones():
+            is_ko = bool(
+                getattr(z, "is_rule_area", False)
+                or (callable(getattr(z, "is_rule_area", None)) and z.is_rule_area())
+                or getattr(z, "keepout", None) is not None
+                or getattr(z, "rule_area_settings", None) is not None
+            )
+            z_net = _item_net_name(z) if not is_ko else ""
+            raw_layers = getattr(z, "layers", None) or ()
+            z_layers = tuple(sorted(int(x) for x in raw_layers if _is_valid_ipc_layer_id(x)))
+            pts_nm: List[Tuple[int, int]] = []
+            outline = getattr(z, "outline", None)
+            if outline is not None:
+                raw_pts = getattr(outline, "points", None)
+                if raw_pts is None and hasattr(outline, "outline"):
+                    raw_pts = getattr(outline.outline, "points", None)
+                if raw_pts is not None:
+                    pts_nm = [_vec_xy_nm(p) for p in raw_pts]
+            live_zones[(is_ko, z_net, z_layers, tuple(pts_nm))] += 1
+
+        disk_zones: Counter[Tuple[Any, ...]] = Counter()
+        for _zh, zblk in _iter_root_blocks(disk_text, frozenset({"zone"})):
+            znode = _parse_block(zblk)
+            if not znode:
+                continue
+            is_ko = False
+            z_net = ""
+            z_layer_names: List[str] = []
+            z_pts_nm: List[Tuple[int, int]] = []
+            for ch in znode[1:]:
+                if not isinstance(ch, list) or not ch:
+                    continue
+                tag = str(ch[0])
+                if tag == "keepout":
+                    is_ko = True
+                elif tag == "net_name" and len(ch) >= 2:
+                    z_net = str(ch[1])
+                elif tag == "layer" and len(ch) >= 2:
+                    z_layer_names.append(str(ch[1]))
+                elif tag == "layers":
+                    z_layer_names.extend(str(x) for x in ch[1:])
+                elif tag == "polygon":
+                    for pch in ch[1:]:
+                        if isinstance(pch, list) and pch and str(pch[0]) == "pts":
+                            for pt in pch[1:]:
+                                if isinstance(pt, list) and len(pt) >= 3 and str(pt[0]) == "xy":
+                                    z_pts_nm.append((round(float(pt[1]) * NM_PER_MM), round(float(pt[2]) * NM_PER_MM)))
+            z_layers = tuple(sorted(int(_resolve_ipc_layer(board, ln)) for ln in z_layer_names if ln))
+            disk_zones[(is_ko, "" if is_ko else z_net, z_layers, tuple(z_pts_nm))] += 1
+
+        if live_zones != disk_zones:
+            raise RuntimeError(
+                "Board has unsaved changes; save in KiCad before running slime "
+                "(live zones/keepouts differ from saved .kicad_pcb)."
+            )
+
 
 def _is_valid_ipc_layer_id(lid: Any) -> bool:
     if lid is None:
@@ -1127,12 +1187,14 @@ def _route_report_ok(summary: Dict[str, Any]) -> Tuple[bool, str]:
 
 def _verify_drc_artifact_hash(summary: Dict[str, Any], pcb_path: Path) -> Tuple[bool, str]:
     drc = summary.get("drc")
-    if isinstance(drc, dict):
-        expected = drc.get("pcb_sha256")
-        if isinstance(expected, str) and expected.strip():
-            actual = hashlib.sha256(pcb_path.read_bytes()).hexdigest()
-            if actual != expected.strip():
-                return False, f"verified DRC receipt pcb_sha256 does not match {pcb_path.name}"
+    if not isinstance(drc, dict):
+        return False, "verified DRC receipt missing from route summary"
+    expected = drc.get("pcb_sha256")
+    if not isinstance(expected, str) or not expected.strip():
+        return False, "verified DRC receipt missing pcb_sha256"
+    actual = hashlib.sha256(pcb_path.read_bytes()).hexdigest()
+    if actual != expected.strip():
+        return False, f"verified DRC receipt pcb_sha256 does not match {pcb_path.name}"
     return True, ""
 
 

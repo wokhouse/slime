@@ -1521,7 +1521,12 @@ def write_ses(
     if via_ps:
         ps_od, ps_dr = _infer_via_dims(via_ps)
         if ps_od is not None and ps_dr is not None:
-            if abs(ps_od - eff_via_od_mm) > 0.005 or abs(ps_dr - eff_via_drill_mm) > 0.005:
+            if (
+                ps_od + 1e-9 < eff_via_od_mm
+                or ps_dr + 1e-9 < eff_via_drill_mm
+                or abs(ps_od - eff_via_od_mm) > 0.001
+                or abs(ps_dr - eff_via_drill_mm) > 0.001
+            ):
                 via_ps = f"Via[0-{layer_count - 1}]_{od_um}:{drill_um}_um"
     if not via_ps:
         via_ps = f"Via[0-{layer_count - 1}]_{od_um}:{drill_um}_um"

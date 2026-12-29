@@ -1066,7 +1066,6 @@ def make_internal_drc_report(
     h2h_mm = eb.hole_to_hole_um / 1000.0
     min_track_mm = (eb.width_um[0] / 1000.0) if getattr(eb, "width_um", None) else 0.0
     via_r = result.via_od_mm / 2.0
-    drill_r = result.via_drill_mm / 2.0
     violations: List[Dict[str, Any]] = []
     unconnected_items: List[Dict[str, Any]] = []
 
@@ -1250,12 +1249,19 @@ def make_internal_drc_report(
 
     # Check vias against board edge, each other, foreign tracks, foreign pads, and holes
     if result.vias:
-        via_edge_allowed = eb.board_poly.buffer(-(edge_clr_mm + via_r)) if not eb.board_poly.is_empty else None
-        if via_edge_allowed is not None and not via_edge_allowed.is_empty:
-            sh.prepare(via_edge_allowed)
+        raw_via_dims = getattr(result, "_via_dims_mm", None)
+        via_dims: List[Tuple[float, float]] = [
+            (
+                float(raw_via_dims[i][0]) if (raw_via_dims and i < len(raw_via_dims)) else float(result.via_od_mm),
+                float(raw_via_dims[i][1]) if (raw_via_dims and i < len(raw_via_dims)) else float(result.via_drill_mm),
+            )
+            for i in range(len(result.vias))
+        ]
+        max_via_od = max((d[0] for d in via_dims), default=result.via_od_mm)
+        max_via_drill = max((d[1] for d in via_dims), default=result.via_drill_mm)
         vpts = [sh.Point(x, y) for _, x, y in result.vias]
         vtree = sh.STRtree(vpts)
-        via_pair_req = max(result.via_od_mm + clr_mm, result.via_drill_mm + h2h_mm)
+        via_pair_req = max(max_via_od + clr_mm, max_via_drill + h2h_mm)
         track_trees_by_layer = {
             li: (items, sh.STRtree([it[2] for it in items]), max(it[1] for it in items))
             for li, items in by_layer.items()
@@ -1268,22 +1274,28 @@ def make_internal_drc_report(
         }
         for i, (net, vx, vy) in enumerate(result.vias):
             vpt = vpts[i]
-            if via_edge_allowed is not None and not via_edge_allowed.is_empty and not via_edge_allowed.covers(vpt):
-                violations.append(
-                    {
-                        "type": "copper_edge_clearance",
-                        "severity": "error",
-                        "description": f"Via on {net} violates board edge clearance",
-                        "items": [{"description": f"Via [{net}]", "pos": {"x": vx, "y": vy}}],
-                    }
-                )
+            od_i, dr_i = via_dims[i]
+            vr_i = od_i / 2.0
+            vdr_i = dr_i / 2.0
+            if not eb.board_poly.is_empty:
+                edge_i = eb.board_poly.buffer(-(edge_clr_mm + vr_i))
+                if edge_i.is_empty or not edge_i.covers(vpt):
+                    violations.append(
+                        {
+                            "type": "copper_edge_clearance",
+                            "severity": "error",
+                            "description": f"Via on {net} violates board edge clearance",
+                            "items": [{"description": f"Via [{net}]", "pos": {"x": vx, "y": vy}}],
+                        }
+                    )
             for j in vtree.query(vpt, predicate="dwithin", distance=via_pair_req + 0.05):
                 if j <= i:
                     continue
                 onet, ox, oy = result.vias[j]
+                od_j, dr_j = via_dims[j]
                 dist = math.hypot(vx - ox, vy - oy)
                 # Hole-to-hole drill spacing applies to ALL via pairs regardless of net.
-                h2h_gap = dist - result.via_drill_mm
+                h2h_gap = dist - (dr_i + dr_j) / 2.0
                 if h2h_gap < h2h_mm - 1e-3:
                     violations.append(
                         {
@@ -1301,7 +1313,7 @@ def make_internal_drc_report(
                     )
                 if onet == net:
                     continue
-                gap = dist - 2.0 * via_r
+                gap = dist - (od_i + od_j) / 2.0
                 if gap < clr_mm - 1e-3:
                     violations.append(
                         {
@@ -1316,11 +1328,11 @@ def make_internal_drc_report(
                     )
             for li, (items, ttree, max_w) in track_trees_by_layer.items():
                 lname = eb.route_layers[li] if li < len(eb.route_layers) else f"L{li}"
-                for ti in ttree.query(vpt, predicate="dwithin", distance=via_r + max_w / 2.0 + clr_mm + 0.05):
+                for ti in ttree.query(vpt, predicate="dwithin", distance=vr_i + max_w / 2.0 + clr_mm + 0.05):
                     onet, ow_mm, oseg, _ = items[ti]
                     if onet == net:
                         continue
-                    gap = vpt.distance(oseg) - via_r - ow_mm / 2.0
+                    gap = vpt.distance(oseg) - vr_i - ow_mm / 2.0
                     if gap < clr_mm - 1e-3:
                         violations.append(
                             {
@@ -1337,11 +1349,11 @@ def make_internal_drc_report(
                         )
             for li, (lpads, ptree, max_pclr) in pad_trees_by_layer.items():
                 lname = eb.route_layers[li] if li < len(eb.route_layers) else f"L{li}"
-                for pi in ptree.query(vpt, predicate="dwithin", distance=via_r + max_pclr + 0.05):
+                for pi in ptree.query(vpt, predicate="dwithin", distance=vr_i + max_pclr + 0.05):
                     pnet, pkey, pgeom, p_clr = lpads[pi]
                     if pnet and pnet == net:
                         continue
-                    gap = vpt.distance(pgeom) - via_r
+                    gap = vpt.distance(pgeom) - vr_i
                     if gap < p_clr - 1e-3:
                         violations.append(
                             {
@@ -1357,7 +1369,7 @@ def make_internal_drc_report(
                             }
                         )
             if hole_tree is not None:
-                v_hole_req = max(hole_clr_mm + via_r, h2h_mm + drill_r)
+                v_hole_req = max(hole_clr_mm + vr_i, h2h_mm + vdr_i)
                 for hi in hole_tree.query(vpt, predicate="dwithin", distance=v_hole_req + 0.05):
                     if vpt.distance(hole_geoms[hi]) < v_hole_req - 1e-3:
                         violations.append(
@@ -1369,7 +1381,7 @@ def make_internal_drc_report(
                             }
                         )
             for kg in via_keepouts:
-                if vpt.distance(kg) < via_r - 1e-6:
+                if vpt.distance(kg) < vr_i - 1e-6:
                     violations.append(
                         {
                             "type": "via_keepout",
@@ -1385,7 +1397,7 @@ def make_internal_drc_report(
                         continue
                     if onet and onet == net:
                         continue
-                    gap = vpt.distance(ogeom) - via_r
+                    gap = vpt.distance(ogeom) - vr_i
                     if gap < oclr - 1e-3:
                         violations.append(
                             {
