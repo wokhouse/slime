@@ -6,13 +6,13 @@ import hashlib
 import math
 from pathlib import Path
 import re
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 
 from slime._kicad import pcbnew, run_kicad_drc
 from slime.config import NM
-from slime.nets import is_ground_net
+from slime.nets import classify_part_role, is_ground_net
 from slime.route.extract import ExtractedBoard
 from slime.route.kernel import KernelHandle
 from slime.route.widen import TrackSeg, ViaPt
@@ -73,6 +73,18 @@ def build_drc_receipt(
     }
 
 
+def _nets_by_name(board: Any) -> Dict[str, Any]:
+    """Resolve KiCad 10 `NETINFO_ITEM` map via `GetNetInfo().NetsByName()` with `FindNet` fallback."""
+    net_info = board.GetNetInfo() if hasattr(board, "GetNetInfo") else None
+    if net_info is not None and hasattr(net_info, "NetsByName"):
+        return {str(name): net_obj for name, net_obj in net_info.NetsByName().items() if net_obj is not None}
+    return {
+        board.FindNet(i).GetNetname(): board.FindNet(i)
+        for i in range(board.GetNetCount())
+        if board.FindNet(i)
+    }
+
+
 def emit_and_refill_kicad(
     eb: ExtractedBoard,
     tracks: List[TrackSeg],
@@ -81,8 +93,13 @@ def emit_and_refill_kicad(
     double_refill: bool = True,
     *,
     run_drc: bool = True,
+    verify_readonly: bool = True,
 ) -> Dict:
-    """Emit all tracks and vias natively into KiCad 10 and optionally run canonical zone-refill DRC."""
+    """Emit all tracks and vias natively into KiCad 10 and optionally run canonical zone-refill DRC.
+
+    Set `verify_readonly=False` with `double_refill=False` on intermediate self-heal rounds to parse
+    `drc-refill1.json` directly and skip the redundant `drc-readonly` invocation until the final pass.
+    """
     k = pcbnew()
     pcb_path = Path(eb.pcb_path)
     if not pcb_path.is_file():
@@ -94,7 +111,7 @@ def emit_and_refill_kicad(
     for tr in list(b.GetTracks()):
         b.Delete(tr)
 
-    net_by_name = {b.FindNet(i).GetNetname(): b.FindNet(i) for i in range(b.GetNetCount()) if b.FindNet(i)}
+    net_by_name = _nets_by_name(b)
 
     emitted_tracks = 0
     for net, lay_idx, w_mm, u, v in tracks:
@@ -105,9 +122,11 @@ def emit_and_refill_kicad(
         seg.SetEnd(k.VECTOR2I(round(v[0] * NM), round(v[1] * NM)))
         seg.SetWidth(round(w_mm * NM))
         seg.SetLayer(eb.route_layer_ids[lay_idx])
-        if net in net_by_name:
-            seg.SetNet(net_by_name[net])
         b.Add(seg)
+        net_obj = net_by_name.get(net)
+        if net_obj is not None:
+            seg.SetNet(net_obj)
+            seg.SetNetCode(net_obj.GetNetCode())
         emitted_tracks += 1
 
     # Net-aware via deduplication (never drop a conflicting via of a different net!)
@@ -124,9 +143,11 @@ def emit_and_refill_kicad(
         v.SetDrill(eb.via_drill_um * 1000)
         v.SetViaType(k.VIATYPE_THROUGH)
         v.SetLayerPair(k.F_Cu, k.B_Cu)
-        if net in net_by_name:
-            v.SetNet(net_by_name[net])
         b.Add(v)
+        net_obj = net_by_name.get(net)
+        if net_obj is not None:
+            v.SetNet(net_obj)
+            v.SetNetCode(net_obj.GetNetCode())
         via_count += 1
 
     if not k.SaveBoard(str(pcb_path), b, True):
@@ -146,14 +167,15 @@ def emit_and_refill_kicad(
             "drc_skipped": True,
         }
 
-    run_kicad_drc(pcb_path, out_dir / "drc-refill1.json", refill_zones=True, save_board=True)
+    dr = run_kicad_drc(pcb_path, out_dir / "drc-refill1.json", refill_zones=True, save_board=True)
     h1 = hashlib.sha256(pcb_path.read_bytes()).hexdigest()
     byte_stable = None
     if double_refill:
-        run_kicad_drc(pcb_path, out_dir / "drc-refill2.json", refill_zones=True, save_board=True)
+        dr = run_kicad_drc(pcb_path, out_dir / "drc-refill2.json", refill_zones=True, save_board=True)
         h2 = hashlib.sha256(pcb_path.read_bytes()).hexdigest()
         byte_stable = (h1 == h2)
-    dr = run_kicad_drc(pcb_path, out_dir / "drc-readonly.json", refill_zones=False, save_board=False)
+    if verify_readonly:
+        dr = run_kicad_drc(pcb_path, out_dir / "drc-readonly.json", refill_zones=False, save_board=False)
 
     return build_drc_receipt(
         pcb_path,
@@ -162,6 +184,134 @@ def emit_and_refill_kicad(
         emitted_vias=via_count,
         byte_stable_refill=byte_stable,
     )
+
+
+def verify_final_drc(
+    pcb_path: Path,
+    out_dir: Path,
+    *,
+    emitted_tracks: int,
+    emitted_vias: int,
+    double_refill: bool = True,
+    prev_refill_sha256: Optional[str] = None,
+) -> Dict:
+    """Run final canonical byte-stability (`refill2`) + read-only DRC without re-emitting the board."""
+    pcb_path = Path(pcb_path)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cur_sha = hashlib.sha256(pcb_path.read_bytes()).hexdigest()
+    if prev_refill_sha256 is not None and cur_sha == prev_refill_sha256:
+        h1 = cur_sha
+    else:
+        run_kicad_drc(pcb_path, out_dir / "drc-refill1.json", refill_zones=True, save_board=True)
+        h1 = hashlib.sha256(pcb_path.read_bytes()).hexdigest()
+    byte_stable = None
+    if double_refill:
+        run_kicad_drc(pcb_path, out_dir / "drc-refill2.json", refill_zones=True, save_board=True)
+        h2 = hashlib.sha256(pcb_path.read_bytes()).hexdigest()
+        byte_stable = (h1 == h2)
+    dr = run_kicad_drc(pcb_path, out_dir / "drc-readonly.json", refill_zones=False, save_board=False)
+    return build_drc_receipt(
+        pcb_path,
+        dr,
+        emitted_tracks=emitted_tracks,
+        emitted_vias=emitted_vias,
+        byte_stable_refill=byte_stable,
+    )
+
+
+def place_local_gnd_return_vias(
+    eb: ExtractedBoard,
+    kh: KernelHandle,
+    gnd_net_id: int,
+    existing_vias: List[ViaPt],
+    existing_tracks: Optional[List[TrackSeg]] = None,
+    *,
+    max_dist_mm: float = 2.0,
+    skip_if_within_mm: float = 1.85,
+) -> List[ViaPt]:
+    """Place low-inductance local GND return vias (<= 2.0 mm) near IC and bypass-cap GND pads."""
+    if gnd_net_id <= 0 or not (any(is_ground_net(pn) for pn in eb.pour_nets) or any(is_ground_net(pn) for pn in eb.plane_nets)):
+        return []
+    gnd_name = eb.id_to_net.get(gnd_net_id, "GND")
+    avail = kh.available(gnd_net_id, kh.K).reshape(eb.H, eb.W)
+    step_mm = eb.step_um / 1000.0
+    rad_cells = max(2, int(math.ceil(max_dist_mm / step_mm)))
+    min_via_sep_mm = max(
+        (eb.via_od_um + eb.clearance_um) / 1000.0 + 0.04,
+        (eb.via_drill_um + eb.hole_to_hole_um) / 1000.0 + 0.04,
+        0.65,
+    )
+
+    # Count pads per footprint to identify multi-pin ICs and bypass caps cleanly
+    fp_pad_counts: Dict[str, int] = {}
+    for pinfo in eb.pads.values():
+        fp_pad_counts[pinfo.ref] = fp_pad_counts.get(pinfo.ref, 0) + 1
+
+    # Seed existing GND return points: existing GND vias + GND PTH pads
+    gnd_returns_xy: List[Tuple[float, float]] = [
+        (vx, vy) for vn, vx, vy in existing_vias if is_ground_net(vn)
+    ]
+    all_vias_xy: List[Tuple[float, float]] = [(vx, vy) for _, vx, vy in existing_vias]
+    for pinfo in eb.pads.values():
+        if pinfo.is_pth and is_ground_net(pinfo.net):
+            gnd_returns_xy.append(pinfo.xy_mm)
+
+    gnd_tr_pts: List[Tuple[float, float]] = []
+    if existing_tracks:
+        for nn, _, _, u, v in existing_tracks:
+            if is_ground_net(nn):
+                gnd_tr_pts.append(u)
+                gnd_tr_pts.append(v)
+
+    # Prioritize IC GND pads first, then capacitor (C*) bypass-cap GND pads
+    target_pads: List[Tuple[int, str, Tuple[float, float]]] = []
+    for key, pinfo in sorted(eb.pads.items()):
+        if pinfo.net_id != gnd_net_id or pinfo.is_pth:
+            continue
+        role = classify_part_role(pinfo.ref, pad_count=fp_pad_counts.get(pinfo.ref, 0))
+        if role == "ic":
+            target_pads.append((0, key, pinfo.xy_mm))
+        elif pinfo.ref.upper().startswith("C") and len(pinfo.ref) >= 2 and pinfo.ref[1].isdigit():
+            target_pads.append((1, key, pinfo.xy_mm))
+    target_pads.sort()
+
+    added: List[ViaPt] = []
+    for _prio, _key, (px, py) in target_pads:
+        if any(math.hypot(px - rx, py - ry) <= skip_if_within_mm for rx, ry in gnd_returns_xy):
+            continue
+        gx = int(round((px - eb.x0_mm) / step_mm))
+        gy = int(round((py - eb.y0_mm) / step_mm))
+        ix0 = max(1, gx - rad_cells)
+        iy0 = max(1, gy - rad_cells)
+        ix1 = min(eb.W - 1, gx + rad_cells + 1)
+        iy1 = min(eb.H - 1, gy + rad_cells + 1)
+        if ix0 >= ix1 or iy0 >= iy1:
+            continue
+        ys_i, xs_i = np.nonzero(avail[iy0:iy1, ix0:ix1])
+        if not len(xs_i):
+            continue
+        cxs = eb.x0_mm + (ix0 + xs_i) * step_mm
+        cys = eb.y0_mm + (iy0 + ys_i) * step_mm
+        dists = np.hypot(cxs - px, cys - py)
+        in_r = np.flatnonzero(dists <= max_dist_mm)
+        if not len(in_r):
+            continue
+        order = in_r[np.argsort(dists[in_r])]
+        for hi in order.tolist():
+            vx = round(float(cxs[hi]), 6)
+            vy = round(float(cys[hi]), 6)
+            if any(math.hypot(vx - ox, vy - oy) < min_via_sep_mm for ox, oy in all_vias_xy):
+                continue
+            if any(math.hypot(vx - tx, vy - ty) < 0.45 for tx, ty in gnd_tr_pts):
+                continue
+            u = int(iy0 + ys_i[hi]) * eb.W + int(ix0 + xs_i[hi])
+            added.append((gnd_name, vx, vy))
+            gnd_returns_xy.append((vx, vy))
+            all_vias_xy.append((vx, vy))
+            kh.paint(np.array([u], dtype=np.int32), np.array([kh.K], dtype=np.int32), +1)
+            break
+    return added
 
 
 def place_gnd_stitching_vias(
@@ -232,6 +382,101 @@ def prune_dangling_vias(
             if u is not None:
                 kh.paint(np.array([u], dtype=np.int32), np.array([kh.K], dtype=np.int32), -1)
     return kept, len(removed)
+
+
+_TRK_LEN_RE = re.compile(r"length\s+([0-9.]+)\s*mm", re.IGNORECASE)
+
+
+def prune_dangling_tracks(
+    dr_now: Dict,
+    tracks: List[TrackSeg],
+    vias: List[ViaPt],
+    eb: ExtractedBoard,
+    known_nets: Set[str],
+) -> Tuple[List[TrackSeg], int]:
+    """Remove dead-end track segments flagged as `track_dangling` by KiCad DRC.
+
+    Matches strictly by `(net, layer)` plus exact endpoint/segment proximity and optional DRC
+    length, and only removes segments that actually have a floating degree-1 tip (not touching
+    any same-net pad or via) so connectivity is never broken.
+    """
+    layer_name_to_ridx = {lname: idx for idx, lname in enumerate(eb.route_layers)}
+    targets: List[Tuple[str, Optional[int], float, float, Optional[float]]] = []
+    for v in dr_now.get("violations", []):
+        if v.get("type") != "track_dangling":
+            continue
+        for it_o in v.get("items", []):
+            desc = it_o.get("description", "")
+            pos = it_o.get("pos", {})
+            if "x" not in pos or "y" not in pos:
+                continue
+            tnn = match_known_net(desc, known_nets)
+            if tnn is None:
+                continue
+            rli_m: Optional[int] = None
+            for lname, idx in layer_name_to_ridx.items():
+                if f"on {lname}" in desc:
+                    rli_m = idx
+                    break
+            mlen = _TRK_LEN_RE.search(desc)
+            tlen = float(mlen.group(1)) if mlen else None
+            targets.append((tnn, rli_m, float(pos["x"]), float(pos["y"]), tlen))
+    if not targets:
+        return tracks, 0
+
+    deg: Counter = Counter()
+    for nn, li, _, u, v_pt in tracks:
+        deg[(nn, li, round(u[0], 3), round(u[1], 3))] += 1
+        deg[(nn, li, round(v_pt[0], 3), round(v_pt[1], 3))] += 1
+    via_pts = {(vn, round(vx, 3), round(vy, 3)) for vn, vx, vy in vias}
+    pad_pts_by_net: Dict[Tuple[str, int], List[Tuple[float, float]]] = {}
+    for pinfo in eb.pads.values():
+        if pinfo.net:
+            for pli in pinfo.layers:
+                pad_pts_by_net.setdefault((pinfo.net, pli), []).append(pinfo.xy_mm)
+
+    def _tip_is_pinned(nn: str, li: int, pt: Tuple[float, float]) -> bool:
+        rk = (round(pt[0], 3), round(pt[1], 3))
+        if deg[(nn, li, rk[0], rk[1])] > 1:
+            return True
+        if (nn, rk[0], rk[1]) in via_pts:
+            return True
+        return any(math.hypot(pt[0] - px, pt[1] - py) <= 0.15 for px, py in pad_pts_by_net.get((nn, li), ()))
+
+    def _pt_seg_dist(px: float, py: float, u: Tuple[float, float], v_pt: Tuple[float, float]) -> float:
+        dx, dy = v_pt[0] - u[0], v_pt[1] - u[1]
+        l2 = dx * dx + dy * dy
+        if l2 < 1e-12:
+            return math.hypot(px - u[0], py - u[1])
+        t = max(0.0, min(1.0, ((px - u[0]) * dx + (py - u[1]) * dy) / l2))
+        return math.hypot(px - (u[0] + t * dx), py - (u[1] + t * dy))
+
+    drop_idxs: Set[int] = set()
+    for tnn, rli_m, px, py, tlen in targets:
+        best_idx: Optional[int] = None
+        best_d = 0.03
+        for idx, (nn, li, _w, u, v_pt) in enumerate(tracks):
+            if idx in drop_idxs or nn != tnn:
+                continue
+            if rli_m is not None and li != rli_m:
+                continue
+            seg_len = math.hypot(v_pt[0] - u[0], v_pt[1] - u[1])
+            if tlen is not None and abs(seg_len - tlen) > 0.025:
+                continue
+            d = _pt_seg_dist(px, py, u, v_pt)
+            if d >= best_d:
+                continue
+            # Require at least one genuinely unpinned leaf endpoint (or pour net dangling stub)
+            if (not _tip_is_pinned(nn, li, u)) or (not _tip_is_pinned(nn, li, v_pt)) or (nn in eb.pour_nets):
+                best_d = d
+                best_idx = idx
+        if best_idx is not None:
+            drop_idxs.add(best_idx)
+
+    if not drop_idxs:
+        return tracks, 0
+    kept = [t for i, t in enumerate(tracks) if i not in drop_idxs]
+    return kept, len(drop_idxs)
 
 
 def snap_tracks_to_via_centers(

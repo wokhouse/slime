@@ -1,7 +1,7 @@
 """Pure-Python Specctra `.dsn`/`.ses` parser, KiCad sidecar loader, and writer (zero Java/pcbnew)."""
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
 import json
 import math
@@ -10,9 +10,9 @@ import re
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 import shapely as sh
-from shapely.affinity import rotate, translate
+from shapely.affinity import rotate, scale, translate
 
-from slime._kicad import extract_kicad_zones_sexpr, iter_top_level_sexpr_spans
+from slime._kicad import _has_direct_child, _strip_subforms, iter_top_level_sexpr_spans
 from slime.compat._board_builder import (
     NeutralBoardSpec,
     NeutralKeepoutSpec,
@@ -31,10 +31,15 @@ _UNIT_TO_MM: Dict[str, float] = {
     "um": 0.001,
     "cm": 10.0,
     "inch": 25.4,
+    "in": 25.4,
     "mil": 0.0254,
 }
 
 _SAFE_ATOM_RE = re.compile(r"^[A-Za-z0-9_.\-+:$]+$")
+_SEXPR_WS_RE = re.compile(r"\s+")
+_SEXPR_ATOM_RE = re.compile(r"[^\s()]+")
+_DRU_NUM_UNIT_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)\s*(mm|um|mil|in|inch)?$", re.IGNORECASE)
+_DRU_COMMENT_RE = re.compile(r"#[^\n]*")
 
 
 def quote_sexpr_atom(value: str, *, string_quote: str = '"') -> str:
@@ -53,26 +58,27 @@ def parse_sexpr(text: str) -> List[Any]:
     stack: List[List[Any]] = []
     roots: List[Any] = []
     string_quote = '"'
-
-    def _emit(tok: Any) -> None:
-        if stack:
-            stack[-1].append(tok)
-        else:
-            roots.append(tok)
+    ws_match = _SEXPR_WS_RE.match
+    atom_match = _SEXPR_ATOM_RE.match
 
     while i < n:
+        m_ws = ws_match(text, i)
+        if m_ws is not None:
+            i = m_ws.end()
+            if i >= n:
+                break
         ch = text[i]
-        if ch.isspace():
-            i += 1
-            continue
         if ch == "#":
-            # Line comment (rare, seen in some .rules files)
-            while i < n and text[i] != "\n":
-                i += 1
+            # Line comment (rare, seen in some .rules/.kicad_dru files)
+            nl = text.find("\n", i + 1)
+            i = n if nl < 0 else nl + 1
             continue
         if ch == "(":
             lst: List[Any] = []
-            _emit(lst)
+            if stack:
+                stack[-1].append(lst)
+            else:
+                roots.append(lst)
             stack.append(lst)
             i += 1
             continue
@@ -98,32 +104,48 @@ def parse_sexpr(text: str) -> List[Any]:
             and stack[-1][0].lower() == "string_quote"
             and (i + 1 >= n or text[i + 1].isspace() or text[i + 1] == ")")
         ):
-            _emit(ch)
+            stack[-1].append(ch)
             i += 1
             continue
-        if ch in ('"', "'") and (ch == string_quote or ch == '"'):
+        if ch == string_quote or ch == '"':
             q = ch
             i += 1
-            buf: List[str] = []
-            while i < n:
-                c = text[i]
-                if c == "\\" and i + 1 < n:
-                    buf.append(text[i + 1])
-                    i += 2
-                    continue
-                if c == q:
+            # Fast path when no escape occurs before closing quote
+            end_q = text.find(q, i)
+            bs = text.find("\\", i, end_q if end_q >= 0 else n)
+            if end_q >= 0 and bs < 0:
+                tok = text[i:end_q]
+                i = end_q + 1
+            else:
+                buf: List[str] = []
+                while i < n:
+                    c = text[i]
+                    if c == "\\" and i + 1 < n:
+                        buf.append(text[i + 1])
+                        i += 2
+                        continue
+                    if c == q:
+                        i += 1
+                        break
+                    buf.append(c)
                     i += 1
-                    break
-                buf.append(c)
-                i += 1
-            _emit("".join(buf))
+                tok = "".join(buf)
+            if stack:
+                stack[-1].append(tok)
+            else:
+                roots.append(tok)
             continue
         # Bare atom
-        j = i
-        while j < n and not text[j].isspace() and text[j] not in "()":
-            j += 1
-        _emit(text[i:j])
-        i = j
+        m_atom = atom_match(text, i)
+        if m_atom is None:
+            i += 1
+            continue
+        tok = m_atom.group(0)
+        i = m_atom.end()
+        if stack:
+            stack[-1].append(tok)
+        else:
+            roots.append(tok)
 
     return roots
 
@@ -251,6 +273,8 @@ class SpecctraDesign:
     default_clearance_mm: float = 0.15
     edge_clearance_mm: float = 0.3
     hole_clearance_mm: float = 0.2
+    hole_to_hole_mm: float = 0.25
+    slot_clearance_mm: float = 0.0
     via_padstack_name: str = "Via[0-1]_600:300_um"
     via_od_mm: float = 0.6
     via_drill_mm: float = 0.3
@@ -261,6 +285,8 @@ class SpecctraDesign:
     classes: Dict[str, SpecctraNetClass] = field(default_factory=dict)
     wires: List[SpecctraWire] = field(default_factory=list)
     vias: List[SpecctraVia] = field(default_factory=list)
+    holes: List[sh.Geometry] = field(default_factory=list)
+    slot_holes: List[sh.Geometry] = field(default_factory=list)
     footprint_clearances_mm: Dict[str, float] = field(default_factory=dict)
     pad_clearances_mm: Dict[Tuple[str, str], float] = field(default_factory=dict)
     pour_nets: Set[str] = field(default_factory=set)
@@ -310,12 +336,15 @@ def _shape_to_geom(
 
     if kind == "polygon" and len(nums) >= 7:
         # (polygon <layer> <aperture_width> x1 y1 x2 y2 ...)
+        aperture_mm = nums[0] * scale_mm
         pts = [(nums[i] * scale_mm, nums[i + 1] * sy) for i in range(1, len(nums) - 1, 2)]
         if len(pts) < 3:
             return (layer, None)
         poly = sh.Polygon(pts)
         if not poly.is_valid:
             poly = poly.buffer(0)
+        if not poly.is_empty and aperture_mm > 1e-6:
+            poly = poly.buffer(aperture_mm / 2.0, quad_segs=8)
         return (layer, poly if not poly.is_empty else None)
 
     if kind == "path" and len(nums) >= 5:
@@ -413,16 +442,63 @@ def _apply_rules_sidecar(design: SpecctraDesign, path: Path) -> None:
                         nc.clearance_mm = c
 
 
+def _parse_dru_length_mm(tokens: Sequence[Any]) -> Optional[float]:
+    """Parse a KiCad `.kicad_dru` length like `0.25mm`, `150um`, or `0.25 mm` into mm."""
+    if not tokens:
+        return None
+    joined = " ".join(str(t) for t in tokens[:2]).strip()
+    m = _DRU_NUM_UNIT_RE.match(joined)
+    if not m:
+        m = _DRU_NUM_UNIT_RE.match(str(tokens[0]).strip())
+    if not m:
+        return None
+    val = float(m.group(1))
+    unit = (m.group(2) or "mm").lower()
+    return val * _UNIT_TO_MM.get(unit, 1.0)
+
+
 def _apply_kicad_dru_sidecar(design: SpecctraDesign, path: Path) -> None:
-    dru_txt = path.read_text(encoding="utf-8", errors="replace")
-    for m in re.finditer(r"hole_clearance\s*\(\s*min\s+([0-9.]+)\s*mm", dru_txt):
-        design.hole_clearance_mm = max(design.hole_clearance_mm, float(m.group(1)))
-    for m in re.finditer(r"edge_clearance\s*\(\s*min\s+([0-9.]+)\s*mm", dru_txt):
-        design.edge_clearance_mm = max(design.edge_clearance_mm, float(m.group(1)))
-    for m in re.finditer(r"(?<!hole_)(?<!edge_)clearance\s*\(\s*min\s+([0-9.]+)\s*mm", dru_txt):
-        design.default_clearance_mm = max(design.default_clearance_mm, float(m.group(1)))
-    for m in re.finditer(r"track_width\s*\(\s*min\s+([0-9.]+)\s*mm", dru_txt):
-        design.default_width_mm = max(design.default_width_mm, float(m.group(1)))
+    """Parse KiCad `.kicad_dru` rules safely (stripping `#` comments and scoping conditional rules)."""
+    raw_txt = path.read_text(encoding="utf-8", errors="replace")
+    dru_txt = _DRU_COMMENT_RE.sub("", raw_txt)
+    roots = parse_sexpr(dru_txt)
+    for node in roots:
+        if not isinstance(node, list) or _head(node) != "rule":
+            continue
+        cond_node = _child(node, "condition")
+        cond_str = " ".join(str(x) for x in cond_node[1:]).lower() if cond_node else ""
+        is_conditional = bool(cond_str.strip())
+        is_inner_or_slot = is_conditional and any(
+            tok in cond_str for tok in ("in1", "in2", "in3", "in4", "inner", "slot", "oblong")
+        )
+        for cnode in _children(node, "constraint"):
+            if len(cnode) < 3:
+                continue
+            ckind = str(cnode[1]).lower()
+            min_node = _child(cnode, "min")
+            if not min_node or len(min_node) < 2:
+                continue
+            val_mm = _parse_dru_length_mm(min_node[1:])
+            if val_mm is None or val_mm <= 0:
+                continue
+            if is_conditional:
+                if ckind == "hole_clearance" and is_inner_or_slot:
+                    design.slot_clearance_mm = max(design.slot_clearance_mm, val_mm)
+                continue
+            if ckind == "hole_clearance":
+                design.hole_clearance_mm = max(design.hole_clearance_mm, val_mm)
+            elif ckind == "hole_to_hole":
+                design.hole_to_hole_mm = max(design.hole_to_hole_mm, val_mm)
+            elif ckind == "edge_clearance":
+                design.edge_clearance_mm = max(design.edge_clearance_mm, val_mm)
+            elif ckind == "clearance":
+                design.default_clearance_mm = max(design.default_clearance_mm, val_mm)
+            elif ckind == "track_width":
+                design.default_width_mm = max(design.default_width_mm, val_mm)
+            elif ckind == "via_diameter":
+                design.via_od_mm = max(design.via_od_mm, val_mm)
+            elif ckind in ("via_hole", "hole_size"):
+                design.via_drill_mm = max(design.via_drill_mm, val_mm)
 
 
 def _apply_kicad_pro_sidecar(design: SpecctraDesign, path: Path) -> None:
@@ -434,6 +510,8 @@ def _apply_kicad_pro_sidecar(design: SpecctraDesign, path: Path) -> None:
         return
     # Read board.design_settings.rules that Specctra DSN loses (min_track_width, edge/hole clearance, via rules)
     board_cfg = data.get("board")
+    min_via_annular = 0.0
+    min_through_drill = 0.0
     if isinstance(board_cfg, dict):
         ds = board_cfg.get("design_settings")
         rules = ds.get("rules") if isinstance(ds, dict) else None
@@ -441,15 +519,34 @@ def _apply_kicad_pro_sidecar(design: SpecctraDesign, path: Path) -> None:
             mtw = rules.get("min_track_width")
             if isinstance(mtw, (int, float)) and mtw > 0:
                 design.default_width_mm = min(design.default_width_mm, float(mtw))
+            mc = rules.get("min_clearance")
+            if isinstance(mc, (int, float)) and mc > 0:
+                design.default_clearance_mm = max(design.default_clearance_mm, float(mc))
             mec = rules.get("min_copper_edge_clearance")
             if isinstance(mec, (int, float)) and mec > 0:
                 design.edge_clearance_mm = max(design.edge_clearance_mm, float(mec))
             mhc = rules.get("min_hole_clearance")
             if isinstance(mhc, (int, float)) and mhc > 0:
                 design.hole_clearance_mm = max(design.hole_clearance_mm, float(mhc))
+            mh2h = rules.get("min_hole_to_hole")
+            if isinstance(mh2h, (int, float)) and mh2h > 0:
+                design.hole_to_hole_mm = max(design.hole_to_hole_mm, float(mh2h))
+            mva = rules.get("min_via_annular_width")
+            if isinstance(mva, (int, float)) and mva > 0:
+                min_via_annular = float(mva)
+            mtd = rules.get("min_through_hole_diameter")
+            if isinstance(mtd, (int, float)) and mtd > 0:
+                min_through_drill = float(mtd)
             mvd = rules.get("min_via_diameter")
             if isinstance(mvd, (int, float)) and mvd > 0:
-                design.via_od_mm = min(design.via_od_mm, float(mvd))
+                new_od = min(design.via_od_mm, float(mvd))
+                if min_through_drill > 0:
+                    new_od = max(new_od, min_through_drill + 2.0 * min_via_annular)
+                design.via_od_mm = new_od
+                if min_via_annular > 0 and design.via_drill_mm > design.via_od_mm - 2.0 * min_via_annular:
+                    design.via_drill_mm = max(min_through_drill or 0.1, design.via_od_mm - 2.0 * min_via_annular)
+                elif min_through_drill > 0 and design.via_drill_mm < min_through_drill:
+                    design.via_drill_mm = min_through_drill
 
     ns = data.get("net_settings")
     if not isinstance(ns, dict):
@@ -459,10 +556,16 @@ def _apply_kicad_pro_sidecar(design: SpecctraDesign, path: Path) -> None:
             continue
         cname = str(cls["name"])
         nc = design.classes.setdefault(cname, SpecctraNetClass(name=cname))
-        if isinstance(cls.get("track_width"), (int, float)):
+        if isinstance(cls.get("track_width"), (int, float)) and cls["track_width"] > 0:
             nc.width_mm = float(cls["track_width"])
-        if isinstance(cls.get("clearance"), (int, float)):
+        if isinstance(cls.get("clearance"), (int, float)) and cls["clearance"] > 0:
             nc.clearance_mm = float(cls["clearance"])
+        if cname.lower() == "default":
+            vd = cls.get("via_diameter")
+            vdr = cls.get("via_drill")
+            if isinstance(vd, (int, float)) and vd > 0 and isinstance(vdr, (int, float)) and 0 < vdr < vd:
+                design.via_od_mm = min(design.via_od_mm, float(vd))
+                design.via_drill_mm = min(design.via_drill_mm, float(vdr))
     assignments = ns.get("netclass_assignments")
     if isinstance(assignments, dict):
         for net_name, cls_list in assignments.items():
@@ -473,11 +576,11 @@ def _apply_kicad_pro_sidecar(design: SpecctraDesign, path: Path) -> None:
                     nc.nets.append(str(net_name))
 
 
-_ADJACENT_SIDECAR_EXTS: Tuple[str, ...] = (".rules", ".kicad_pro", ".kicad_dru", ".kicad_pcb")
+_ADJACENT_SIDECAR_EXTS: Tuple[str, ...] = (".kicad_pro", ".kicad_pcb", ".kicad_dru", ".rules")
 
 
 def discover_adjacent_sidecars(main_path: Path) -> List[Path]:
-    """Return matching `<stem>.{rules,kicad_pro,kicad_dru,kicad_pcb}` files beside `main_path`."""
+    """Return matching `<stem>.{kicad_pro,kicad_pcb,kicad_dru,rules}` files beside `main_path`."""
     found: List[Path] = []
     main_resolved = main_path.resolve()
     parent = main_path.parent
@@ -489,64 +592,139 @@ def discover_adjacent_sidecars(main_path: Path) -> List[Path]:
     return found
 
 
+def _drill_geom_from_kicad_pad(
+    fp_xy: Tuple[float, float],
+    fp_rot_deg: float,
+    pd_node: List[Any],
+) -> Tuple[Optional[sh.Geometry], bool]:
+    """Extract world-coordinate drill/slot Shapely polygon and `is_pth_slot` from a KiCad `(pad ...)` S-expr."""
+    if len(pd_node) < 4:
+        return (None, False)
+    pad_type = str(pd_node[2]).lower()
+    if pad_type not in ("thru_hole", "np_thru_hole"):
+        return (None, False)
+    drill_node = _child(pd_node, "drill")
+    if not drill_node or len(drill_node) < 2:
+        return (None, False)
+
+    idx = 1
+    is_oval = False
+    if isinstance(drill_node[idx], str) and drill_node[idx].lower() == "oval":
+        is_oval = True
+        idx += 1
+    nums: List[float] = []
+    off_x, off_y = 0.0, 0.0
+    for tok in drill_node[idx:]:
+        if isinstance(tok, list) and _head(tok) == "offset" and len(tok) >= 3:
+            off_x = _as_float(tok[1], 0.0)
+            off_y = _as_float(tok[2], 0.0)
+        elif isinstance(tok, str):
+            try:
+                nums.append(float(tok))
+            except ValueError:
+                pass
+    if not nums or nums[0] <= 0.0:
+        return (None, False)
+    dx_mm = nums[0]
+    dy_mm = nums[1] if len(nums) >= 2 and nums[1] > 0.0 else dx_mm
+
+    at_node = _child(pd_node, "at")
+    if not at_node or len(at_node) < 3:
+        return (None, False)
+    px = _as_float(at_node[1], 0.0) + off_x
+    py = _as_float(at_node[2], 0.0) + off_y
+    pad_rot = _as_float(at_node[3], 0.0) if len(at_node) >= 4 else 0.0
+
+    # KiCad saves pad (px, py) in footprint-local coords (already Y-mirrored for B.Cu), rotated by -fp_rot_deg.
+    rad = -math.radians(fp_rot_deg)
+    wx = fp_xy[0] + px * math.cos(rad) - py * math.sin(rad)
+    wy = fp_xy[1] + px * math.sin(rad) + py * math.cos(rad)
+
+    if not is_oval and abs(dx_mm - dy_mm) < 1e-4:
+        return (sh.Point(wx, wy).buffer(dx_mm / 2.0, quad_segs=16), False)
+
+    if dx_mm >= dy_mm:
+        half = (dx_mm - dy_mm) / 2.0
+        seg = sh.LineString([(wx - half, wy), (wx + half, wy)])
+        r = dy_mm / 2.0
+    else:
+        half = (dy_mm - dx_mm) / 2.0
+        seg = sh.LineString([(wx, wy - half), (wx, wy + half)])
+        r = dx_mm / 2.0
+    geom = rotate(seg, -pad_rot, origin=(wx, wy)).buffer(max(1e-4, r), quad_segs=16)
+    is_pth_slot = pad_type == "thru_hole" and abs(dx_mm - dy_mm) >= 1e-4
+    return (geom, is_pth_slot)
+
+
 def _apply_kicad_pcb_sidecar(design: SpecctraDesign, path: Path) -> None:
-    """Extract footprint/pad clearance overrides and copper pour net names from `.kicad_pcb` (zero `pcbnew`)."""
+    """Extract footprint/pad clearance overrides, PTH/NPTH drills & slots, and pour nets from `.kicad_pcb` (zero `pcbnew`)."""
     text = path.read_text(encoding="utf-8", errors="replace")
 
     for head, start, end in iter_top_level_sexpr_spans(text):
-        if head not in ("footprint", "module"):
-            continue
-        parsed = parse_sexpr(text[start:end])
-        if not parsed or not isinstance(parsed[0], list):
-            continue
-        fp_node = parsed[0]
-        ref = ""
-        for prop in _children(fp_node, "property"):
-            if len(prop) >= 3 and str(prop[1]) == "Reference":
-                ref = str(prop[2]).strip()
-                break
-        if not ref:
-            for fpt in _children(fp_node, "fp_text"):
-                if len(fpt) >= 3 and str(fpt[1]).lower() == "reference":
-                    ref = str(fpt[2]).strip()
-                    break
-        if not ref:
-            continue
-
-        fp_clr_node = _child(fp_node, "clearance")
-        if fp_clr_node and len(fp_clr_node) >= 2:
-            fp_clr = _as_float(fp_clr_node[1], 0.0)
-            if fp_clr > 0.0:
-                design.footprint_clearances_mm[ref] = max(design.footprint_clearances_mm.get(ref, 0.0), fp_clr)
-
-        for pd_node in _children(fp_node, "pad"):
-            if len(pd_node) < 2:
+        if head in ("footprint", "module"):
+            parsed = parse_sexpr(text[start:end])
+            if not parsed or not isinstance(parsed[0], list):
                 continue
-            pnum = str(pd_node[1])
-            pd_clr_node = _child(pd_node, "clearance")
-            if pd_clr_node and len(pd_clr_node) >= 2:
-                pd_clr = _as_float(pd_clr_node[1], 0.0)
-                if pd_clr > 0.0:
-                    key = (ref, pnum)
-                    design.pad_clearances_mm[key] = max(design.pad_clearances_mm.get(key, 0.0), pd_clr)
+            fp_node = parsed[0]
+            ref = ""
+            for prop in _children(fp_node, "property"):
+                if len(prop) >= 3 and str(prop[1]) == "Reference":
+                    ref = str(prop[2]).strip()
+                    break
+            if not ref:
+                for fpt in _children(fp_node, "fp_text"):
+                    if len(fpt) >= 3 and str(fpt[1]).lower() == "reference":
+                        ref = str(fpt[2]).strip()
+                        break
 
-    for zblk in extract_kicad_zones_sexpr(text, include_keepouts=False, strip_filled=True):
-        parsed = parse_sexpr(zblk)
-        if not parsed or not isinstance(parsed[0], list):
-            continue
-        znode = parsed[0]
-        nn_node = _child(znode, "net_name")
-        if nn_node and len(nn_node) >= 2:
-            nn = str(nn_node[1]).strip()
-            if nn:
-                design.pour_nets.add(nn)
-        else:
-            # KiCad 10 emits `(net "GND")` without a separate `(net_name ...)` form.
-            net_node = _child(znode, "net")
-            if net_node and len(net_node) >= 2:
-                nn = str(net_node[1]).strip()
-                if nn and not nn.isdigit():
+            fp_at = _child(fp_node, "at")
+            fp_xy = (_as_float(fp_at[1], 0.0), _as_float(fp_at[2], 0.0)) if (fp_at and len(fp_at) >= 3) else (0.0, 0.0)
+            fp_rot = _as_float(fp_at[3], 0.0) if (fp_at and len(fp_at) >= 4) else 0.0
+
+            if ref:
+                fp_clr_node = _child(fp_node, "clearance")
+                if fp_clr_node and len(fp_clr_node) >= 2:
+                    fp_clr = _as_float(fp_clr_node[1], 0.0)
+                    if fp_clr > 0.0:
+                        design.footprint_clearances_mm[ref] = max(design.footprint_clearances_mm.get(ref, 0.0), fp_clr)
+
+            for pd_node in _children(fp_node, "pad"):
+                if len(pd_node) < 2:
+                    continue
+                if ref:
+                    pnum = str(pd_node[1])
+                    pd_clr_node = _child(pd_node, "clearance")
+                    if pd_clr_node and len(pd_clr_node) >= 2:
+                        pd_clr = _as_float(pd_clr_node[1], 0.0)
+                        if pd_clr > 0.0:
+                            key = (ref, pnum)
+                            design.pad_clearances_mm[key] = max(design.pad_clearances_mm.get(key, 0.0), pd_clr)
+                drill_g, is_pth_slot = _drill_geom_from_kicad_pad(fp_xy, fp_rot, pd_node)
+                if drill_g is not None and not drill_g.is_empty:
+                    design.holes.append(drill_g)
+                    if is_pth_slot:
+                        design.slot_holes.append(drill_g)
+        elif head == "zone":
+            blk = text[start:end]
+            if _has_direct_child(blk, "keepout"):
+                continue
+            blk = _strip_subforms(blk, frozenset({"filled_polygon", "fill_segments"}))
+            parsed = parse_sexpr(blk)
+            if not parsed or not isinstance(parsed[0], list):
+                continue
+            znode = parsed[0]
+            nn_node = _child(znode, "net_name")
+            if nn_node and len(nn_node) >= 2:
+                nn = str(nn_node[1]).strip()
+                if nn:
                     design.pour_nets.add(nn)
+            else:
+                # KiCad 10 emits `(net "GND")` without a separate `(net_name ...)` form.
+                net_node = _child(znode, "net")
+                if net_node and len(net_node) >= 2:
+                    nn = str(net_node[1]).strip()
+                    if nn and not nn.isdigit():
+                        design.pour_nets.add(nn)
 
 
 def load_dsn(
@@ -620,11 +798,21 @@ def load_dsn(
         bnode = _child(struct, "boundary")
         if bnode:
             bgeoms = []
+            bwindows = []
             for sub in bnode[1:]:
-                if isinstance(sub, list) and _head(sub) in ("polygon", "rect", "circle", "path"):
+                if not isinstance(sub, list):
+                    continue
+                sh_head = _head(sub)
+                if sh_head in ("polygon", "rect", "circle", "path"):
                     _, g = _shape_to_geom(sub, scale_mm, flip_y, closed_path_as_polygon=True)
                     if g is not None and not g.is_empty:
                         bgeoms.append(g)
+                elif sh_head == "window":
+                    for wsub in sub[1:]:
+                        if isinstance(wsub, list) and _head(wsub) in ("polygon", "rect", "circle", "path"):
+                            _, wg = _shape_to_geom(wsub, scale_mm, flip_y, closed_path_as_polygon=True)
+                            if wg is not None and not wg.is_empty:
+                                bwindows.append(wg)
             if bgeoms:
                 # Largest polygon(s) are outer shells; smaller polygons contained inside are cutouts!
                 bgeoms.sort(key=lambda g: g.area, reverse=True)
@@ -634,15 +822,33 @@ def load_dsn(
                         board_geom = board_geom.difference(sub_g)
                     else:
                         board_geom = board_geom.union(sub_g)
+                for wg in bwindows:
+                    board_geom = board_geom.difference(wg)
                 design.boundary = board_geom
 
         for ko_kind in ("keepout", "via_keepout", "wire_keepout", "place_keepout"):
             for knode in _children(struct, ko_kind):
+                kshapes: List[Tuple[str, sh.Geometry]] = []
+                kwindows: List[sh.Geometry] = []
                 for sub in knode[1:]:
-                    if isinstance(sub, list) and _head(sub) in ("polygon", "rect", "circle", "path"):
+                    if not isinstance(sub, list):
+                        continue
+                    sh_head = _head(sub)
+                    if sh_head in ("polygon", "rect", "circle", "path"):
                         lname, g = _shape_to_geom(sub, scale_mm, flip_y, closed_path_as_polygon=True)
                         if g is not None and not g.is_empty:
-                            design.keepouts.append(SpecctraKeepout(kind=ko_kind, layer=lname, geom=g))
+                            kshapes.append((lname, g))
+                    elif sh_head == "window":
+                        for wsub in sub[1:]:
+                            if isinstance(wsub, list) and _head(wsub) in ("polygon", "rect", "circle", "path"):
+                                _, wg = _shape_to_geom(wsub, scale_mm, flip_y, closed_path_as_polygon=True)
+                                if wg is not None and not wg.is_empty:
+                                    kwindows.append(wg)
+                for lname, g in kshapes:
+                    for wg in kwindows:
+                        g = g.difference(wg)
+                    if not g.is_empty:
+                        design.keepouts.append(SpecctraKeepout(kind=ko_kind, layer=lname, geom=g))
 
         for vnode in _children(struct, "via"):
             for tok in vnode[1:]:
@@ -709,7 +915,7 @@ def load_dsn(
                 for knode in _children(imnode, ko_kind):
                     for sub in knode[1:]:
                         if isinstance(sub, list) and _head(sub) in ("polygon", "rect", "circle", "path"):
-                            lname, g = _shape_to_geom(sub, scale_mm, flip_y)
+                            lname, g = _shape_to_geom(sub, scale_mm, flip_y, closed_path_as_polygon=True)
                             if g is not None and not g.is_empty:
                                 img.keepouts.append((ko_kind, g, lname))
             design.images[imname] = img
@@ -835,6 +1041,22 @@ def load_dsn(
     return design
 
 
+def _mirror_layer(layer_name: str, all_cu_layers: List[str]) -> str:
+    """Mirror a copper layer top-to-bottom across the physical stackup (`F.Cu <-> B.Cu`, `In1.Cu <-> In2.Cu`)."""
+    low = layer_name.lower()
+    if low in ("signal", "all", "*", ""):
+        return layer_name
+    try:
+        idx = all_cu_layers.index(layer_name)
+        return all_cu_layers[len(all_cu_layers) - 1 - idx]
+    except ValueError:
+        if layer_name == "F.Cu" and "B.Cu" in all_cu_layers:
+            return "B.Cu"
+        if layer_name == "B.Cu" and "F.Cu" in all_cu_layers:
+            return "F.Cu"
+        return layer_name
+
+
 def _resolve_pad_layers(shape_layer: str, all_layers: List[str]) -> List[str]:
     low = shape_layer.lower()
     if low in ("signal", "all", "*"):
@@ -847,18 +1069,23 @@ def dsn_to_extracted_board(
     cfg: Optional[RouteConfig] = None,
 ) -> Any:
     """Convert a parsed `SpecctraDesign` into a valid `ExtractedBoard` with zero `pcbnew` import."""
-    layer_names = sorted(
-        [l.name for l in dsn.layers if l.layer_type != "power"] or [l.name for l in dsn.layers],
-        key=layer_stack_sort_key,
-    )
-    if not layer_names:
-        layer_names = ["F.Cu", "B.Cu"]
+    all_cu_layers = sorted(dict.fromkeys(l.name for l in dsn.layers), key=layer_stack_sort_key)
+    if not all_cu_layers:
+        all_cu_layers = ["F.Cu", "B.Cu"]
+    power_layers = [l.name for l in dsn.layers if l.layer_type == "power"]
+    dedicated_planes = power_layers if (power_layers and len(power_layers) < len(all_cu_layers)) else None
 
-    # Map (ref, pin_num) -> net_name
+    # Map (ref, pin_num) -> net_name, and net_name -> max netclass clearance
     pin_to_net: Dict[Tuple[str, str], str] = {}
     for nname, net in dsn.nets.items():
         for ref, pnum in net.pins:
             pin_to_net[(ref, pnum)] = nname
+
+    net_class_clr: Dict[str, float] = {}
+    for nc in dsn.classes.values():
+        if nc.clearance_mm and nc.clearance_mm > 0:
+            for nn in nc.nets:
+                net_class_clr[nn] = max(net_class_clr.get(nn, 0.0), nc.clearance_mm)
 
     # Build pads from placements + images + padstacks
     pads: List[NeutralPadSpec] = []
@@ -868,26 +1095,35 @@ def dsn_to_extracted_board(
         if not img:
             continue
         rot_deg = -pl.rotation_deg if dsn.flip_y else pl.rotation_deg
+        rad = math.radians(rot_deg)
+        cos_r = math.cos(rad)
+        sin_r = math.sin(rad)
         is_back = pl.side in ("back", "bottom")
         for pin in img.pins:
             px, py = pin.xy_mm
             if is_back:
                 px = -px
-            rad = math.radians(rot_deg)
-            rx = px * math.cos(rad) - py * math.sin(rad) + pl.xy_mm[0]
-            ry = px * math.sin(rad) + py * math.cos(rad) + pl.xy_mm[1]
+            rx = px * cos_r - py * sin_r + pl.xy_mm[0]
+            ry = px * sin_r + py * cos_r + pl.xy_mm[1]
             ps = dsn.padstacks.get(pin.padstack)
             cu_by_layer: Dict[str, sh.Geometry] = {}
             drill_poly = None
             is_pth = False
             if ps:
-                pin_rot = rot_deg + (-pin.rotation_deg if dsn.flip_y else pin.rotation_deg)
+                # Per Specctra spec: apply local pin rotation first, then X-mirror for back side,
+                # then placement rotation & translation, and mirror stackup layers top-to-bottom.
+                local_pin_rot = -pin.rotation_deg if dsn.flip_y else pin.rotation_deg
                 for pshape in ps.shapes:
                     g = pshape.geom
-                    if abs(pin_rot) > 1e-6:
-                        g = rotate(g, pin_rot, origin=(0.0, 0.0))
+                    if abs(local_pin_rot) > 1e-6:
+                        g = rotate(g, local_pin_rot, origin=(0.0, 0.0))
+                    if is_back:
+                        g = scale(g, xfact=-1.0, yfact=1.0, origin=(0.0, 0.0))
+                    if abs(rot_deg) > 1e-6:
+                        g = rotate(g, rot_deg, origin=(0.0, 0.0))
                     g = translate(g, xoff=rx, yoff=ry)
-                    targets = _resolve_pad_layers(pshape.layer, layer_names)
+                    eff_layer = _mirror_layer(pshape.layer, all_cu_layers) if is_back else pshape.layer
+                    targets = _resolve_pad_layers(eff_layer, all_cu_layers)
                     for tl in targets:
                         cu_by_layer[tl] = sh.unary_union([cu_by_layer[tl], g]) if tl in cu_by_layer else g
                 if len(cu_by_layer) > 1:
@@ -896,12 +1132,13 @@ def dsn_to_extracted_board(
                     drill_poly = sh.Point(rx, ry).buffer(ps.drill_mm[0] / 2.0, quad_segs=16)
             if not cu_by_layer:
                 # Fallback small square pad on top/bottom
-                fl = "B.Cu" if (is_back and "B.Cu" in layer_names) else layer_names[0]
+                fl = "B.Cu" if (is_back and "B.Cu" in all_cu_layers) else all_cu_layers[0]
                 cu_by_layer[fl] = sh.box(rx - 0.15, ry - 0.15, rx + 0.15, ry + 0.15)
             nname = pin_to_net.get((pl.reference, pin.number), "")
             fp_clr = dsn.footprint_clearances_mm.get(pl.reference, 0.0)
             pad_clr = dsn.pad_clearances_mm.get((pl.reference, pin.number), 0.0)
-            local_clr = max(dsn.default_clearance_mm, fp_clr, pad_clr)
+            cls_clr = net_class_clr.get(nname, 0.0) if nname else 0.0
+            local_clr = max(dsn.default_clearance_mm, fp_clr, pad_clr, cls_clr)
             pads.append(
                 NeutralPadSpec(
                     key=f"{pl.reference}.{pin.number}",
@@ -918,9 +1155,12 @@ def dsn_to_extracted_board(
                 )
             )
         for ko_kind, kg, klayer in img.keepouts:
-            g = rotate(kg, rot_deg, origin=(0.0, 0.0)) if abs(rot_deg) > 1e-6 else kg
+            g = scale(kg, xfact=-1.0, yfact=1.0, origin=(0.0, 0.0)) if is_back else kg
+            if abs(rot_deg) > 1e-6:
+                g = rotate(g, rot_deg, origin=(0.0, 0.0))
             g = translate(g, xoff=pl.xy_mm[0], yoff=pl.xy_mm[1])
-            kl = None if klayer.lower() in ("signal", "all", "") else [klayer]
+            eff_klayer = _mirror_layer(klayer, all_cu_layers) if is_back else klayer
+            kl = None if eff_klayer.lower() in ("signal", "all", "") else [eff_klayer]
             keepouts.append(
                 NeutralKeepoutSpec(
                     poly=g,
@@ -964,7 +1204,7 @@ def dsn_to_extracted_board(
             locked_obs.append(
                 NeutralObstacleSpec(
                     geom=sh.Point(v.xy_mm).buffer(rad, quad_segs=12),
-                    layer_names=list(layer_names),
+                    layer_names=list(all_cu_layers),
                     net=v.net,
                     blocks_vias=True,
                 )
@@ -993,10 +1233,13 @@ def dsn_to_extracted_board(
     spec = NeutralBoardSpec(
         source_path=dsn.source_path,
         board_poly=boundary,
-        layer_names=layer_names,
+        layer_names=all_cu_layers,
         pads=pads,
+        holes=list(dsn.holes),
+        slot_holes=list(dsn.slot_holes),
         keepouts=keepouts,
         locked_obstacles=locked_obs,
+        dedicated_plane_layers=dedicated_planes,
         # Leave eb.pour_nets empty by default: route_inmem() skips routing ground nets in
         # pour_nets assuming route_board()'s KiCad zone-island repair pass runs afterward.
         # SES-only output keeps GND routed cleanly (0 unconnected); dsn.pour_nets preserves metadata.
@@ -1006,7 +1249,9 @@ def dsn_to_extracted_board(
         via_od_um=max(150, round(dsn.via_od_mm * 1000.0)),
         via_drill_um=max(75, round(dsn.via_drill_mm * 1000.0)),
         hole_clr_um=max(100, round(dsn.hole_clearance_mm * 1000.0)),
+        hole_to_hole_um=max(120, round(dsn.hole_to_hole_mm * 1000.0)),
         edge_clr_um=max(100, round(dsn.edge_clearance_mm * 1000.0)),
+        slot_clr_um=round(dsn.slot_clearance_mm * 1000.0),
         width_um=width_um,
     )
     return build_extracted_board(spec, rc)
@@ -1016,28 +1261,57 @@ def _coalesce_segments(
     segs: List[Tuple[Tuple[float, float], Tuple[float, float]]],
     tol: float = 1e-4,
 ) -> List[List[Tuple[float, float]]]:
-    """Chain contiguous `(p0, p1)` track segments into polylines for compact SES `(path ...)` forms."""
-    remaining = list(segs)
+    """Chain contiguous `(p0, p1)` track segments into polylines in O(N) via endpoint hashing."""
+    if not segs:
+        return []
+    inv_tol = 1.0 / max(tol, 1e-6)
+
+    def _bucket(pt: Tuple[float, float]) -> Tuple[int, int]:
+        return (round(pt[0] * inv_tol), round(pt[1] * inv_tol))
+
+    adj: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+    for idx, (a, b) in enumerate(segs):
+        adj[_bucket(a)].append(idx)
+        adj[_bucket(b)].append(idx)
+
+    used = [False] * len(segs)
+
+    def _take_connected(pt: Tuple[float, float]) -> Optional[Tuple[float, float]]:
+        bx, by = _bucket(pt)
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                cands = adj.get((bx + dx, by + dy))
+                if not cands:
+                    continue
+                for idx in cands:
+                    if used[idx]:
+                        continue
+                    a, b = segs[idx]
+                    if math.hypot(a[0] - pt[0], a[1] - pt[1]) <= tol:
+                        used[idx] = True
+                        return b
+                    if math.hypot(b[0] - pt[0], b[1] - pt[1]) <= tol:
+                        used[idx] = True
+                        return a
+        return None
+
     chains: List[List[Tuple[float, float]]] = []
-    while remaining:
-        p0, p1 = remaining.pop(0)
-        chain = [p0, p1]
-        extended = True
-        while extended:
-            extended = False
-            tail = chain[-1]
-            for idx, (a, b) in enumerate(remaining):
-                if math.hypot(a[0] - tail[0], a[1] - tail[1]) <= tol:
-                    chain.append(b)
-                    remaining.pop(idx)
-                    extended = True
-                    break
-                if math.hypot(b[0] - tail[0], b[1] - tail[1]) <= tol:
-                    chain.append(a)
-                    remaining.pop(idx)
-                    extended = True
-                    break
-        chains.append(chain)
+    for start_idx, (p0, p1) in enumerate(segs):
+        if used[start_idx]:
+            continue
+        used[start_idx] = True
+        chain: deque[Tuple[float, float]] = deque((p0, p1))
+        while True:
+            nxt = _take_connected(chain[-1])
+            if nxt is None:
+                break
+            chain.append(nxt)
+        while True:
+            prv = _take_connected(chain[0])
+            if prv is None:
+                break
+            chain.appendleft(prv)
+        chains.append(list(chain))
     return chains
 
 
@@ -1065,8 +1339,19 @@ def write_ses(
 
     od_um = round(result.via_od_mm * 1000.0)
     drill_um = round(result.via_drill_mm * 1000.0)
-    layer_count = max(2, len(result.route_layers))
-    via_ps = dsn.via_padstack_name or f"Via[0-{layer_count - 1}]_{od_um}:{drill_um}_um"
+    ses_via_layers = sorted(
+        {l.name for l in dsn.layers} | set(result.route_layers),
+        key=layer_stack_sort_key,
+    ) or list(result.route_layers)
+    layer_count = max(2, len(ses_via_layers))
+    via_ps = dsn.via_padstack_name
+    if via_ps:
+        ps_od, ps_dr = _infer_via_dims(via_ps)
+        if ps_od is not None and ps_dr is not None:
+            if abs(ps_od - result.via_od_mm) > 0.005 or abs(ps_dr - result.via_drill_mm) > 0.005:
+                via_ps = f"Via[0-{layer_count - 1}]_{od_um}:{drill_um}_um"
+    if not via_ps:
+        via_ps = f"Via[0-{layer_count - 1}]_{od_um}:{drill_um}_um"
     via_ps_q = quote_sexpr_atom(via_ps)
     design_q = quote_sexpr_atom(dsn.name)
     via_diam_ses = round(result.via_od_mm * coord_per_mm)
@@ -1105,7 +1390,7 @@ def write_ses(
             f"      (padstack {via_ps_q}",
         ]
     )
-    for lname in result.route_layers:
+    for lname in ses_via_layers:
         lines.append(f"        (shape (circle {quote_sexpr_atom(lname)} {via_diam_ses}))")
     lines.extend(
         [

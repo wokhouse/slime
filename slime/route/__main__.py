@@ -27,7 +27,7 @@ def main(argv=None) -> int:
 
     args = parser.parse_args(argv)
     if args.cmd == "build":
-        p = ensure_kernel_built()
+        p = ensure_kernel_built(force=True)
         print("Built:", p)
         return 0
     if args.cmd == "selftest":

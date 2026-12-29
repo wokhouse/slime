@@ -6,6 +6,7 @@
 
 namespace {
 int emit(const std::vector<uint8_t>& bytes, int status, uint8_t** out, size_t* len) noexcept {
+    if (bytes.empty()) return 2;
     auto* buf = static_cast<uint8_t*>(std::malloc(bytes.size()));
     if (!buf) return 2;
     std::memcpy(buf, bytes.data(), bytes.size());

@@ -103,20 +103,20 @@ slime selftest
 .venv/bin/python -B -m slime.route selftest
 ```
 
-## Drop-in compatibility & KiCad 10/11 plugin
+## Drop-in compatibility & KiCad 9/10/11 plugin
 
-Install `slime-pcb` (`pip install -e .`) to expose `slime` and `slime-freerouting` alongside existing KiCad and autorouter toolchains.
+Install `slime-pcb` (`pip install -e .`) to expose `slime`, `slime-freerouting`, and `slime-serve` alongside existing KiCad and autorouter toolchains.
 
-- **`slime-freerouting` / `slime freerouting`** — Drop-in Freerouting CLI shim supporting Specctra `.dsn`/`.ses`, `-de`, `-do`, `-inc`, `-mp`, `-drc`, and `--router.result_json`.
+- **`slime-freerouting` / `slime freerouting`** — Drop-in Freerouting CLI shim supporting Specctra `.dsn`/`.ses`, `tscircuit` `SimpleRouteJson`, and native `.kicad_pcb` inputs, plus `--feature_flags.load_adjacent_files=true` (auto-loading `.kicad_pro`/`.kicad_pcb`/`.kicad_dru`/`.rules`), `--slime.stitch-gnd`, `-drc`, and `--router.result_json`.
   ```bash
-  slime-freerouting -de board.dsn -do board.ses -mp 25 -drc drc.json --router.result_json result.json
+  slime-freerouting -de board.dsn -do board.ses --feature_flags.load_adjacent_files=true --slime.stitch-gnd -drc drc.json --router.result_json result.json
   ```
-- **`slime serve`** — Runs a local HTTP server (`--host 127.0.0.1 --port 37864` by default) implementing the Freerouting REST API v1 (`/v1/*`), `tscircuit` `/autorouting/*` `SimpleRouteJson` endpoints, and MCP JSON-RPC at `POST /v1/mcp`.
+- **`slime serve` / `slime-serve`** — Runs a local HTTP server (`--host 127.0.0.1 --port 37864` by default) implementing the Freerouting REST API v1 (`/v1/*` with SSE streaming and OpenAPI 3.0.3), `tscircuit` `/autorouting/*` `SimpleRouteJson` endpoints, and MCP JSON-RPC at `POST /v1/mcp` (`slime_route`, `slime_place`, `slime_build`, `slime_drc`, `slime_audit`, `slime_status`).
   ```bash
   slime serve --host 127.0.0.1 --port 37864
   ```
 - **`slime daemon`** — Runs a bidirectional UTF-8 NDJSON stdio daemon for headless integration, progress streaming, and cooperative cancellation.
-- **`integrations/kicad/`** — Pure-IPC KiCad 9/10/11 plugin (`kicad-python` / `kipy`, install optional extra `.[ipc]`). Build and validate the PCM v2 package with:
+- **`integrations/kicad/`** — Pure-IPC KiCad 9/10/11 plugin (`kicad-python` / `kipy`, install optional extra `.[ipc]`) exposing one-click **Autoroute**, **Floorplan**, and **Place & Route** actions with single-commit atomic undo. Build and validate the PCM v2 package with:
   ```bash
   python3 integrations/kicad/build_pcm_zip.py
   ```

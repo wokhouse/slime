@@ -31,6 +31,7 @@ dev = [
 [project.scripts]
 slime = "slime.__main__:main"
 slime-freerouting = "slime.compat.freerouting_cli:main"
+slime-serve = "slime.compat.server:main"
 
 [tool.setuptools.packages.find]
 include = ["slime*", "fieldplace*"]

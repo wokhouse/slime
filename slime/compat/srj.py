@@ -1,7 +1,7 @@
 """`tscircuit` `SimpleRouteJson` (`srj-types.ts`) adapter for `slime.route.solver.route_inmem()`."""
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import defaultdict, deque
 import math
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -56,18 +56,37 @@ def _srj_stackup_layers(srj: Mapping[str, Any]) -> List[str]:
 
 
 def _obstacle_geom(obs: Mapping[str, Any]) -> sh.Geometry:
+    pts = obs.get("points")
+    if isinstance(pts, Sequence) and len(pts) >= 3 and isinstance(pts[0], Mapping):
+        poly = sh.Polygon([(float(p["x"]), float(p["y"])) for p in pts])
+        if not poly.is_valid:
+            poly = poly.buffer(0)
+        if not poly.is_empty:
+            return poly
     center = obs.get("center") or {"x": 0.0, "y": 0.0}
     cx = float(center.get("x", 0.0))
     cy = float(center.get("y", 0.0))
     w = max(1e-4, float(obs.get("width", 0.1)))
     h = max(1e-4, float(obs.get("height", w)))
     shape = str(obs.get("shape") or obs.get("type") or "rect").lower()
+    rot = float(obs.get("ccwRotationDegrees") or 0.0)
     if shape == "circle":
         r = max(w, h) / 2.0
         g: sh.Geometry = sh.Point(cx, cy).buffer(r, quad_segs=16)
+    elif shape in ("oval", "pill", "oblong", "stadium"):
+        if w >= h:
+            half = max(0.0, (w - h) / 2.0)
+            seg = sh.LineString([(cx - half, cy), (cx + half, cy)])
+            r = h / 2.0
+        else:
+            half = max(0.0, (h - w) / 2.0)
+            seg = sh.LineString([(cx, cy - half), (cx, cy + half)])
+            r = w / 2.0
+        g = seg.buffer(max(1e-4, r), quad_segs=16)
+        if abs(rot) > 1e-6:
+            g = rotate(g, rot, origin=(cx, cy))
     else:
         g = sh.box(cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0)
-        rot = float(obs.get("ccwRotationDegrees") or 0.0)
         if abs(rot) > 1e-6:
             g = rotate(g, rot, origin=(cx, cy))
     return g
@@ -275,54 +294,87 @@ def result_to_srj_traces(
     *,
     tol_mm: float = 1e-3,
 ) -> List[Dict[str, Any]]:
-    """Convert `InMemRouteResult` into `tscircuit` `SimplifiedPcbTrace[]`."""
+    """Convert `InMemRouteResult` into `tscircuit` `SimplifiedPcbTrace[]` in O(N) time."""
+    inv_tol = 1.0 / max(tol_mm, 1e-6)
+
+    def _bucket(pt: Tuple[float, float]) -> Tuple[int, int]:
+        return (round(pt[0] * inv_tol), round(pt[1] * inv_tol))
+
     tracks_by_net: Dict[str, List[Tuple[str, float, Tuple[float, float], Tuple[float, float]]]] = defaultdict(list)
+    endpoint_layers: Dict[Tuple[str, Tuple[int, int]], List[str]] = defaultdict(list)
     for net, li, w_mm, p0, p1 in result.tracks:
         k_layer = result.route_layers[li] if li < len(result.route_layers) else f"L{li}"
         s_layer = kicad_layer_to_srj(k_layer)
         tracks_by_net[net].append((s_layer, float(w_mm), p0, p1))
+        for ep in (p0, p1):
+            el = endpoint_layers[(net, _bucket(ep))]
+            if s_layer not in el:
+                el.append(s_layer)
 
     vias_by_net: Dict[str, List[Tuple[float, float]]] = defaultdict(list)
     for net, vx, vy in result.vias:
         vias_by_net[net].append((float(vx), float(vy)))
 
     def _layers_at(net: str, x: float, y: float) -> List[str]:
+        bx, by = _bucket((x, y))
         found: List[str] = []
-        for s_layer, _, p0, p1 in tracks_by_net.get(net, ()):
-            if math.hypot(p0[0] - x, p0[1] - y) <= tol_mm or math.hypot(p1[0] - x, p1[1] - y) <= tol_mm:
-                if s_layer not in found:
-                    found.append(s_layer)
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for sl in endpoint_layers.get((net, (bx + dx, by + dy)), ()):
+                    if sl not in found:
+                        found.append(sl)
         return found
 
     traces: List[Dict[str, Any]] = []
     all_nets = sorted(set(tracks_by_net.keys()) | set(vias_by_net.keys()))
+    default_from = kicad_layer_to_srj(result.route_layers[0]) if result.route_layers else "top"
+    default_to = kicad_layer_to_srj(result.route_layers[-1]) if result.route_layers else "bottom"
+
     for ni, net in enumerate(all_nets):
         route_entries: List[Dict[str, Any]] = []
-        # Group wires into contiguous chains per layer
+        # Group wires into contiguous chains per layer in O(N) via endpoint hash
         by_layer: Dict[str, List[Tuple[float, Tuple[float, float], Tuple[float, float]]]] = defaultdict(list)
         for s_layer, w_mm, p0, p1 in tracks_by_net.get(net, ()):
             by_layer[s_layer].append((w_mm, p0, p1))
 
         for s_layer, segs in sorted(by_layer.items()):
-            remaining = list(segs)
-            while remaining:
-                w0, a, b = remaining.pop(0)
-                chain: List[Tuple[float, float, float]] = [(a[0], a[1], w0), (b[0], b[1], w0)]
-                extended = True
-                while extended:
-                    extended = False
-                    tx, ty, _ = chain[-1]
-                    for idx, (w_i, p0, p1) in enumerate(remaining):
-                        if math.hypot(p0[0] - tx, p0[1] - ty) <= tol_mm:
-                            chain.append((p1[0], p1[1], w_i))
-                            remaining.pop(idx)
-                            extended = True
-                            break
-                        if math.hypot(p1[0] - tx, p1[1] - ty) <= tol_mm:
-                            chain.append((p0[0], p0[1], w_i))
-                            remaining.pop(idx)
-                            extended = True
-                            break
+            adj: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+            for idx, (_w, a, b) in enumerate(segs):
+                adj[_bucket(a)].append(idx)
+                adj[_bucket(b)].append(idx)
+            used = [False] * len(segs)
+
+            def _take(pt: Tuple[float, float]) -> Optional[Tuple[float, float, float]]:
+                bx, by = _bucket(pt)
+                for dx in (-1, 0, 1):
+                    for dy in (-1, 0, 1):
+                        for idx in adj.get((bx + dx, by + dy), ()):
+                            if used[idx]:
+                                continue
+                            w_i, a, b = segs[idx]
+                            if math.hypot(a[0] - pt[0], a[1] - pt[1]) <= tol_mm:
+                                used[idx] = True
+                                return (b[0], b[1], w_i)
+                            if math.hypot(b[0] - pt[0], b[1] - pt[1]) <= tol_mm:
+                                used[idx] = True
+                                return (a[0], a[1], w_i)
+                return None
+
+            for start_idx, (w0, a, b) in enumerate(segs):
+                if used[start_idx]:
+                    continue
+                used[start_idx] = True
+                chain: deque[Tuple[float, float, float]] = deque(((a[0], a[1], w0), (b[0], b[1], w0)))
+                while True:
+                    nxt = _take((chain[-1][0], chain[-1][1]))
+                    if nxt is None:
+                        break
+                    chain.append(nxt)
+                while True:
+                    prv = _take((chain[0][0], chain[0][1]))
+                    if prv is None:
+                        break
+                    chain.appendleft(prv)
                 for x, y, w in chain:
                     route_entries.append(
                         {
@@ -334,8 +386,6 @@ def result_to_srj_traces(
                         }
                     )
 
-        default_from = kicad_layer_to_srj(result.route_layers[0]) if result.route_layers else "top"
-        default_to = kicad_layer_to_srj(result.route_layers[-1]) if result.route_layers else "bottom"
         for vx, vy in vias_by_net.get(net, ()):
             vlayers = _layers_at(net, vx, vy)
             from_l = vlayers[0] if len(vlayers) >= 1 else default_from

@@ -9,6 +9,7 @@ Stable core public API:
     solve_slime, solve_slime_incremental, solve_slime_portfolio,
     load_kicad_board, apply_poses_to_kicad, save_poses_json, load_poses_json,
     BoardOverrides, apply_overrides, diagnose_result, plan_board, PlanArtifacts,
+    author_silkscreen, audit_board, build_board, BuildArtifacts,
     architectural_metrics, count_ratsnest_crossings, verify_hard_geometry.
 """
 from __future__ import annotations
@@ -61,9 +62,13 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "load_active_plugins": ("slime.plugins", "load_active_plugins"),
     "promote_plugin": ("slime.plugins", "promote_plugin"),
     "set_default_plugins": ("slime.plugins", "set_default_plugins"),
-    # Pipeline
+    # Pipeline & end-to-end build / silk / audit
     "PlanArtifacts": ("slime.pipeline", "PlanArtifacts"),
     "plan_board": ("slime.pipeline", "plan_board"),
+    "author_silkscreen": ("slime.silk", "author_silkscreen"),
+    "audit_board": ("slime.audit", "audit_board"),
+    "BuildArtifacts": ("slime.build", "BuildArtifacts"),
+    "build_board": ("slime.build", "build_board"),
     # Rendering
     "RenderArtifacts": ("slime.render", "RenderArtifacts"),
     "render_kicad_catalog": ("slime.render", "render_kicad_catalog"),
@@ -88,6 +93,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "audit_octilinear_angles": ("slime.route", "audit_octilinear_angles"),
 }
 
+_LAZY_EXPORTS = _EXPORTS
 __all__ = ["__version__", *_EXPORTS.keys()]
 
 

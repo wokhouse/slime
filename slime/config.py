@@ -143,6 +143,10 @@ def resolve_kicad_cli() -> Path:
     found = shutil.which("kicad-cli")
     if found:
         return Path(found)
+    if sys.platform == "darwin":
+        mac_cand = Path("/Applications/KiCad/KiCad.app/Contents/MacOS/kicad-cli")
+        if mac_cand.is_file():
+            return mac_cand
     return Path("/usr/bin/kicad-cli")
 
 
@@ -174,7 +178,13 @@ def resolve_slime_lib() -> Path:
     if env:
         return Path(env)
     pkg = Path(__file__).resolve().parent
-    return pkg / "cpp" / f"libslime{_shared_lib_ext()}"
+    in_pkg = pkg / "cpp" / f"libslime{_shared_lib_ext()}"
+    if in_pkg.exists():
+        return in_pkg
+    cached = user_cache_dir() / f"libslime{_shared_lib_ext()}"
+    if cached.exists():
+        return cached
+    return in_pkg
 
 
 def resolve_route_lib() -> Path:

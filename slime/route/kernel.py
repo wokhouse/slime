@@ -7,6 +7,7 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 from typing import List, Optional, Sequence, Tuple
 
@@ -66,11 +67,14 @@ def ensure_kernel_built(force: bool = False) -> Path:
     os.close(fd)
     tmp_path = Path(tmp_name)
     try:
-        cmd = [*cc, "-O3", "-shared", "-fPIC", "-o", str(tmp_path), str(SRC_PATH), "-lm"]
+        cmd = [*cc, "-O3", "-Wall", "-Wextra", "-shared", "-fPIC", "-o", str(tmp_path), str(SRC_PATH), "-lm"]
         proc = subprocess.run(cmd, capture_output=True, text=True)
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout or "").strip()
             raise RuntimeError(f"Failed to compile {lib_path.name} with {' '.join(cc)}: {err}")
+        warn = (proc.stderr or "").strip()
+        if warn:
+            print(warn, file=sys.stderr, flush=True)
         os.chmod(tmp_path, 0o755)
         os.replace(tmp_path, lib_path)
     except BaseException:

@@ -204,7 +204,8 @@ struct Window {
     Window(const Grid& g, Workspace& w, const BranchSpec& br, Pt a, Pt b, int64_t copper,
            double margin, bool two_layers, Result& result) : grid(g), work(w) {
         // Padded one-cell blocked rim makes every neighbour lookup branch-free.
-        const auto m = std::llrint(std::max(0.,margin)*NM);
+        const double safe_margin = std::clamp(std::isfinite(margin) ? margin : 0.0, 0.0, 1e5);
+        const auto m = std::llrint(safe_margin*NM);
         left = g.col(std::min(a.x,b.x)-m)-1;
         top = g.row(std::min(a.y,b.y)-m)-1;
         stride = g.col(std::max(a.x,b.x)+m)-left+2;
@@ -363,7 +364,7 @@ void astar(const Window& w, Result& r, const Congestion* costs, std::vector<int>
         for (int i = 0; i < 8; ++i) {
             const int v = dy[i]*w.stride, id = cur.id+dx[i]+v;
             if (s.blocked[id]) continue;
-            if (i >= 4 && s.blocked[cur.id+dx[i]] && s.blocked[cur.id+v]) continue;
+            if (i >= 4 && (s.blocked[cur.id+dx[i]] || s.blocked[cur.id+v])) continue;
             relax(id,cur.x+dx[i],cur.y+dy[i],i >= 4 ? diag : 1);
         }
         if (two) {

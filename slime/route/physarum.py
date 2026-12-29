@@ -398,7 +398,10 @@ def solve_physarum_2layer(
     ys = by0 + (np.arange(ny) + 0.5) * pitch_mm
     gx, gy = np.meshgrid(xs, ys, indexing="xy")
 
-    interior = sh.contains_xy(eb.board_poly.buffer(-0.20), gx, gy)
+    inset_poly = eb.board_poly.buffer(-0.20)
+    if inset_poly.is_empty:
+        inset_poly = eb.board_poly
+    interior = sh.contains_xy(inset_poly, gx, gy)
     keep_mask = np.zeros((ny, nx), dtype=bool)
     for kg in rule_keepouts:
         _mark_geom_bbox(keep_mask, kg, bx0, by0, pitch_mm, nx, ny)
@@ -434,6 +437,9 @@ def solve_physarum_2layer(
             if len(nz) >= 2:
                 l0, y0, x0 = nz[-1]
                 sources[k_i, l0, y0, x0] -= s_sum
+            elif len(nz) == 1:
+                l0, y0, x0 = nz[0]
+                sources[k_i, l0, y0, x0] = 0.0
 
     resist = np.ones((n_layers, ny, nx), dtype=np.float32)
     resist[0] = np.where(front_body, 3.2, 1.0).astype(np.float32)

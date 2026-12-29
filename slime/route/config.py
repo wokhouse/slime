@@ -63,11 +63,17 @@ class RouteConfig:
     # Hands-off post-DRC self-healing for disconnected pour islands and starved thermals
     self_heal: bool = True
     heal_starved_thermals: bool = True
+    # Board-aware automatic configuration (step_um pitch divisor, 2L B.Cu protection, power widths, local GND vias)
+    auto_config: bool = True
+    # Automatic backup seed / relaxed layer-cost retries when self_heal=True leaves conflicts or opens
+    auto_retry_seeds: int = 2
 
     def validate(self) -> "RouteConfig":
         """Validate scalar bounds and types; raises ValueError on invalid config."""
-        if isinstance(self.step_um, bool) or not isinstance(self.step_um, int) or self.step_um <= 0:
-            raise ValueError(f"step_um must be a positive int, got {self.step_um!r}")
+        if isinstance(self.step_um, bool) or not isinstance(self.step_um, int) or self.step_um < 0:
+            raise ValueError(f"step_um must be a non-negative int (0 = auto), got {self.step_um!r}")
+        if isinstance(self.auto_retry_seeds, bool) or not isinstance(self.auto_retry_seeds, int) or self.auto_retry_seeds < 0:
+            raise ValueError(f"auto_retry_seeds must be a non-negative int, got {self.auto_retry_seeds!r}")
         if isinstance(self.max_iters, bool) or not isinstance(self.max_iters, int) or self.max_iters < 0:
             raise ValueError(f"max_iters must be a non-negative int, got {self.max_iters!r}")
         if isinstance(self.hard_iter, bool) or not isinstance(self.hard_iter, int) or self.hard_iter < 0:
@@ -153,7 +159,7 @@ class RouteConfig:
             "type": "object",
             "additionalProperties": False,
             "properties": {
-                "step_um": {"type": "integer", "minimum": 1, "default": DEFAULT_STEP_UM},
+                "step_um": {"type": "integer", "minimum": 0, "default": DEFAULT_STEP_UM},
                 "max_iters": {"type": "integer", "minimum": 0, "default": DEFAULT_MAX_ITERS},
                 "hard_iter": {"type": "integer", "minimum": 0, "default": 18},
                 "seed": {"type": "integer", "default": DEFAULT_SEED},
@@ -183,6 +189,8 @@ class RouteConfig:
                 "run_drc": {"type": "boolean", "default": True},
                 "self_heal": {"type": "boolean", "default": True},
                 "heal_starved_thermals": {"type": "boolean", "default": True},
+                "auto_config": {"type": "boolean", "default": True},
+                "auto_retry_seeds": {"type": "integer", "minimum": 0, "default": 2},
             },
         }
 
@@ -249,6 +257,8 @@ def add_route_cli_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--drc", action=argparse.BooleanOptionalAction, default=None, help="Run KiCad CLI DRC refill check (default: on).")
     parser.add_argument("--self-heal", action=argparse.BooleanOptionalAction, default=None, help="Enable multi-stage self-healing for disconnected pour islands (default: on).")
     parser.add_argument("--heal-thermals", action=argparse.BooleanOptionalAction, default=None, help="Convert starved_thermal SMD pads on pour nets to full zone connection (default: on).")
+    parser.add_argument("--auto-config", action=argparse.BooleanOptionalAction, default=None, help="Enable board-aware auto-configuration of step_um, layer costs, power widths, and local GND vias (default: on).")
+    parser.add_argument("--auto-retry-seeds", type=int, default=None, help="Number of backup seed / relaxed layer-cost retries if first seed has conflicts or opens (default: 2).")
     parser.add_argument("--fast", action="store_true", default=None, help="Single zone refill DRC (skip double-refill replay).")
     parser.add_argument("--config", type=Path, default=None, help="Optional JSON file with RouteConfig fields (rejects unknown keys).")
     parser.add_argument("--json", action="store_true", help="Emit clean JSON summary to stdout.")
@@ -273,6 +283,8 @@ def route_config_from_args(args: argparse.Namespace) -> RouteConfig:
         "run_drc": getattr(args, "drc", None),
         "self_heal": getattr(args, "self_heal", None),
         "heal_starved_thermals": getattr(args, "heal_thermals", None),
+        "auto_config": getattr(args, "auto_config", None),
+        "auto_retry_seeds": getattr(args, "auto_retry_seeds", None),
     }
     if getattr(args, "ignore_nets", None):
         overrides["ignore_nets"] = _parse_csv(args.ignore_nets)

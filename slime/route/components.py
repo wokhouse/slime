@@ -76,6 +76,93 @@ def _stamp_geom_bbox(
         sub[hit] = np.where((cur == 0) | (cur == nid), nid, -1)
 
 
+def _stamp_capsule_multiradius(
+    planes_and_radii: Sequence[Tuple[np.ndarray, float, bool]],
+    u_pt: Tuple[float, float],
+    v_pt: Tuple[float, float],
+    nid: int,
+    x0_mm: float,
+    y0_mm: float,
+    step_mm: float,
+    W: int,
+    H: int,
+) -> None:
+    """Exact vectorized NumPy capsule-to-grid stamping (zero Shapely allocations per segment)."""
+    if not planes_and_radii:
+        return
+    ax, ay = u_pt
+    bx, by = v_pt
+    r_max = max(r for _, r, _ in planes_and_radii)
+    ix0 = max(0, int(math.floor((min(ax, bx) - r_max - x0_mm) / step_mm)))
+    iy0 = max(0, int(math.floor((min(ay, by) - r_max - y0_mm) / step_mm)))
+    ix1 = min(W, int(math.ceil((max(ax, bx) + r_max - x0_mm) / step_mm)) + 1)
+    iy1 = min(H, int(math.ceil((max(ay, by) + r_max - y0_mm) / step_mm)) + 1)
+    if ix0 >= ix1 or iy0 >= iy1:
+        return
+    xs = x0_mm + np.arange(ix0, ix1, dtype=np.float64) * step_mm
+    ys = y0_mm + np.arange(iy0, iy1, dtype=np.float64) * step_mm
+    dx = bx - ax
+    dy = by - ay
+    l2 = dx * dx + dy * dy
+    rx = xs[None, :] - ax
+    ry = ys[:, None] - ay
+    if l2 > 1e-18:
+        t = np.clip((rx * dx + ry * dy) / l2, 0.0, 1.0)
+        px = rx - t * dx
+        py = ry - t * dy
+        d2 = px * px + py * py
+    else:
+        d2 = rx * rx + ry * ry
+    for plane_2d, r_mm, hard_block in planes_and_radii:
+        hit = d2 <= (r_mm * r_mm)
+        if not hit.any():
+            continue
+        sub = plane_2d[iy0:iy1, ix0:ix1]
+        if hard_block or nid <= 0:
+            sub[hit] = -1
+        else:
+            cur = sub[hit]
+            sub[hit] = np.where((cur == 0) | (cur == nid), nid, -1)
+
+
+def _stamp_disk_multiradius(
+    planes_and_radii: Sequence[Tuple[np.ndarray, float, bool]],
+    vx: float,
+    vy: float,
+    nid: int,
+    x0_mm: float,
+    y0_mm: float,
+    step_mm: float,
+    W: int,
+    H: int,
+) -> None:
+    """Exact vectorized NumPy disk-to-grid stamping (zero Shapely allocations per via)."""
+    if not planes_and_radii:
+        return
+    r_max = max(r for _, r, _ in planes_and_radii)
+    ix0 = max(0, int(math.floor((vx - r_max - x0_mm) / step_mm)))
+    iy0 = max(0, int(math.floor((vy - r_max - y0_mm) / step_mm)))
+    ix1 = min(W, int(math.ceil((vx + r_max - x0_mm) / step_mm)) + 1)
+    iy1 = min(H, int(math.ceil((vy + r_max - y0_mm) / step_mm)) + 1)
+    if ix0 >= ix1 or iy0 >= iy1:
+        return
+    xs = x0_mm + np.arange(ix0, ix1, dtype=np.float64) * step_mm
+    ys = y0_mm + np.arange(iy0, iy1, dtype=np.float64) * step_mm
+    rx = xs[None, :] - vx
+    ry = ys[:, None] - vy
+    d2 = rx * rx + ry * ry
+    for plane_2d, r_mm, hard_block in planes_and_radii:
+        hit = d2 <= (r_mm * r_mm)
+        if not hit.any():
+            continue
+        sub = plane_2d[iy0:iy1, ix0:ix1]
+        if hard_block or nid <= 0:
+            sub[hit] = -1
+        else:
+            cur = sub[hit]
+            sub[hit] = np.where((cur == 0) | (cur == nid), nid, -1)
+
+
 def stamp_copper_into_static(
     eb: ExtractedBoard,
     static_arr: np.ndarray,
@@ -83,10 +170,23 @@ def stamp_copper_into_static(
     vias: Sequence[ViaPt],
     *,
     cushion_mm: float = 0.004,
+    max_width_idx: Optional[int] = None,
+    widths_to_stamp: Optional[Sequence[int]] = None,
 ) -> None:
-    """Stamp tracks (at exact widths) and vias into `static_arr` as net-owned obstacles."""
+    """Stamp tracks (at exact widths) and vias into `static_arr` as net-owned obstacles.
+
+    Pass `max_width_idx` (e.g. `0` for Stage 1/2/repair) or `widths_to_stamp=()` (via-only
+    GND stitching) to skip stamping unused track width classes.
+    """
     L = len(eb.route_layers)
     K = len(eb.width_um)
+    if widths_to_stamp is not None:
+        w_indices = [wi for wi in widths_to_stamp if 0 <= wi < K]
+    elif max_width_idx is not None:
+        w_indices = list(range(min(K, max(0, int(max_width_idx) + 1))))
+    else:
+        w_indices = list(range(K))
+
     step_mm = eb.step_um / 1000.0
     clr_mm = eb.clearance_um / 1000.0
     via_od_mm = eb.via_od_um / 1000.0
@@ -94,40 +194,36 @@ def stamp_copper_into_static(
     h2h_mm = eb.hole_to_hole_um / 1000.0
     hole_clr_mm = max(eb.hole_clr_um, eb.clearance_um) / 1000.0
     via_to_cu = max(via_od_mm / 2.0 + clr_mm, via_drill_mm / 2.0 + hole_clr_mm)
+    half_widths = [eb.width_um[wi] / 2000.0 for wi in w_indices]
+    via_plane = static_arr[K, 0]
 
     for full_nn, rli, w_mm, u_pt, v_pt in tracks:
         if rli < 0 or rli >= L or math.hypot(u_pt[0] - v_pt[0], u_pt[1] - v_pt[1]) < 1e-6:
             continue
         nid = eb.net_ids.get(full_nn, -1)
-        seg_g = sh.LineString([u_pt, v_pt])
         hw = w_mm / 2.0
-        for wi, w_um in enumerate(eb.width_um):
-            _stamp_geom_bbox(
-                static_arr[wi, rli],
-                seg_g.buffer(hw + clr_mm + w_um / 2000.0 + cushion_mm, quad_segs=8),
-                nid, eb.x0_mm, eb.y0_mm, step_mm, eb.W, eb.H,
-            )
-        _stamp_geom_bbox(
-            static_arr[K, 0],
-            seg_g.buffer(hw + via_to_cu + cushion_mm, quad_segs=8),
-            nid, eb.x0_mm, eb.y0_mm, step_mm, eb.W, eb.H,
+        targets: List[Tuple[np.ndarray, float, bool]] = [
+            (static_arr[wi, rli], hw + clr_mm + w_hw + cushion_mm, False)
+            for wi, w_hw in zip(w_indices, half_widths)
+        ]
+        targets.append((via_plane, hw + via_to_cu + cushion_mm, False))
+        _stamp_capsule_multiradius(
+            targets, u_pt, v_pt, nid, eb.x0_mm, eb.y0_mm, step_mm, eb.W, eb.H,
         )
 
     vrad = max(via_od_mm + clr_mm, via_drill_mm + h2h_mm) + cushion_mm
+    via_track_targets: List[Tuple[int, float]] = [
+        (wi, via_to_cu + w_hw + cushion_mm) for wi, w_hw in zip(w_indices, half_widths)
+    ]
     for full_nn, vx, vy in vias:
         nid = eb.net_ids.get(full_nn, -1)
-        pt = sh.Point(vx, vy)
-        for wi, w_um in enumerate(eb.width_um):
-            vg_w = pt.buffer(via_to_cu + w_um / 2000.0 + cushion_mm, quad_segs=10)
+        v_targets: List[Tuple[np.ndarray, float, bool]] = []
+        for wi, r_tw in via_track_targets:
             for rli in range(L):
-                _stamp_geom_bbox(
-                    static_arr[wi, rli], vg_w, nid, eb.x0_mm, eb.y0_mm, step_mm, eb.W, eb.H,
-                )
-        _stamp_geom_bbox(
-            static_arr[K, 0],
-            pt.buffer(vrad, quad_segs=10),
-            nid, eb.x0_mm, eb.y0_mm, step_mm, eb.W, eb.H,
-            hard_block=True,
+                v_targets.append((static_arr[wi, rli], r_tw, False))
+        v_targets.append((via_plane, vrad, True))
+        _stamp_disk_multiradius(
+            v_targets, vx, vy, nid, eb.x0_mm, eb.y0_mm, step_mm, eb.W, eb.H,
         )
 
 
@@ -137,12 +233,22 @@ def rebuild_kh_with_copper(
     vias: Sequence[ViaPt],
     *,
     cushion_mm: Optional[float] = None,
+    max_width_idx: Optional[int] = None,
+    widths_to_stamp: Optional[Sequence[int]] = None,
 ) -> KernelHandle:
     """Create a fresh KernelHandle reflecting actual widened tracks and vias in static occupancy."""
     L = len(eb.route_layers)
     static_now = eb.static.copy()
     pad_q = DEFAULT_MARGINS.repair_cushion_mm if cushion_mm is None else cushion_mm
-    stamp_copper_into_static(eb, static_now, tracks, vias, cushion_mm=pad_q)
+    stamp_copper_into_static(
+        eb,
+        static_now,
+        tracks,
+        vias,
+        cushion_mm=pad_q,
+        max_width_idx=max_width_idx,
+        widths_to_stamp=widths_to_stamp,
+    )
     return KernelHandle(
         eb.W, eb.H, L, eb.step_um, eb.clearance_um, eb.width_um,
         eb.via_od_um, eb.clearance_um, static_now,
@@ -241,6 +347,15 @@ class ExactViaChecker:
                 lim_h = max(eb.hole_clr_um / 1000.0 + self.via_od_mm / 2.0, self.h2h_mm + self.via_drill_mm / 2.0) + 0.010
                 seg_lim_h = self.hole_clr_mm + 0.010
                 vobs.append((None, False, hg_x, lim_h, None, seg_lim_h))
+        if eb.slot_holes and eb.slot_clr_mm > self.hole_clr_mm:
+            lim_sh = eb.slot_clr_mm + self.via_od_mm / 2.0 + 0.010
+            seg_lim_sh = eb.slot_clr_mm + 0.010
+            for sg_x in eb.slot_holes:
+                if not sg_x.is_empty:
+                    vobs.append((None, False, sg_x, lim_sh, None, -1.0))
+                    for rli_s, ln_s in enumerate(eb.route_layers):
+                        if ln_s.startswith("In"):
+                            vobs.append((None, False, sg_x, -1.0, rli_s, seg_lim_sh))
         for kv_x in eb.keep_vias:
             if not kv_x.is_empty:
                 vobs.append((None, False, kv_x, self.via_od_mm / 2.0 + 0.010, None, -1.0))
@@ -272,11 +387,15 @@ class ExactViaChecker:
         if self._vtree is not None:
             for q in self._vtree.query(query_geom, predicate="dwithin", distance=self._max_vlim + 0.05):
                 onet, is_via, og_, lim_, _rli, _slim = self._vobs[q]
+                if lim_ < 0.0:
+                    continue
                 if (not is_via) and onet is not None and onet == owner_net:
                     continue
                 d = sh.distance(pts, og_) - lim_
                 np.minimum(margins, d, out=margins)
         for onet, is_via, og_, lim_, _rli, _slim in self._recent_vobs:
+            if lim_ < 0.0:
+                continue
             if (not is_via) and onet is not None and onet == owner_net:
                 continue
             d = sh.distance(pts, og_) - lim_
@@ -307,11 +426,15 @@ class ExactViaChecker:
         if self._vtree is not None:
             for q in self._vtree.query(pt_v, predicate="dwithin", distance=self._max_vlim + 0.02):
                 onet, is_via, og_, lim_, _rli, _slim = self._vobs[q]
+                if lim_ < 0.0:
+                    continue
                 if (not is_via) and onet is not None and onet == owner_net:
                     continue
                 if pt_v.distance(og_) < lim_ - tol_mm:
                     return False
         for onet, is_via, og_, lim_, _rli, _slim in self._recent_vobs:
+            if lim_ < 0.0:
+                continue
             if (not is_via) and onet is not None and onet == owner_net:
                 continue
             if pt_v.distance(og_) < lim_ - tol_mm:
@@ -483,17 +606,35 @@ def _sample_component_nodes(
     limit: int,
     stride_div: int = 24,
     prioritize_pads: bool = False,
+    clip_bbox: Optional[Tuple[float, float, float, float]] = None,
 ) -> List[Tuple[int, List[Tuple[float, float]]]]:
     N = eb.W * eb.H
     step_mm = eb.step_um / 1000.0
     res_n: List[Tuple[int, List[Tuple[float, float]]]] = []
-    c_u = sh.unary_union([cu_items[i][1] for i in c_ids])
+    # Keep component copper grouped STRICTLY by routing layer so F.Cu pads over B.Cu pours
+    # are never misattributed to a B.Cu-only component!
+    c_by_rli: Dict[int, List[sh.Geometry]] = defaultdict(list)
+    for ci in c_ids:
+        klid, g = cu_items[ci]
+        if klid in lid_to_ridx and not g.is_empty:
+            c_by_rli[lid_to_ridx[klid]].append(g)
+    c_union_by_rli: Dict[int, sh.Geometry] = {
+        rli: sh.unary_union(gs) for rli, gs in c_by_rli.items()
+    }
+    eff_div = max(stride_div, limit)
     for ci in c_ids:
         klid, g = cu_items[ci]
         if klid not in lid_to_ridx:
             continue
         rli = lid_to_ridx[klid]
         bx0, by0, bx1, by1 = g.bounds
+        if clip_bbox is not None:
+            bx0 = max(bx0, clip_bbox[0])
+            by0 = max(by0, clip_bbox[1])
+            bx1 = min(bx1, clip_bbox[2])
+            by1 = min(by1, clip_bbox[3])
+            if bx0 >= bx1 or by0 >= by1:
+                continue
         ix0 = max(1, int(math.floor((bx0 - eb.x0_mm) / step_mm)))
         iy0 = max(1, int(math.floor((by0 - eb.y0_mm) / step_mm)))
         ix1 = min(eb.W - 1, int(math.ceil((bx1 - eb.x0_mm) / step_mm)) + 1)
@@ -504,7 +645,7 @@ def _sample_component_nodes(
         ys_t, xs_t = np.nonzero(sub)
         if not len(xs_t):
             continue
-        stride = max(1, len(xs_t) // stride_div)
+        stride = max(1, len(xs_t) // eff_div)
         xs_s, ys_s = xs_t[::stride], ys_t[::stride]
         cx_t = eb.x0_mm + (ix0 + xs_s) * step_mm
         cy_t = eb.y0_mm + (iy0 + ys_s) * step_mm
@@ -514,10 +655,17 @@ def _sample_component_nodes(
                 break
         if len(res_n) >= limit:
             break
-    for pk in eb.net_pads.get(net_nm, ()):
-        if pk in eb.pin_nodes and any(c_u.intersects(pg) for pg in eb.pads[pk].cu_polys.values()):
+    if clip_bbox is None:
+        for pk in eb.net_pads.get(net_nm, ()):
+            if pk not in eb.pin_nodes:
+                continue
             nd, st = eb.pin_nodes[pk]
-            if avail_t[nd]:
+            if not avail_t[nd]:
+                continue
+            nd_rli = nd // N
+            pad_cu = eb.pads[pk].cu_polys.get(nd_rli)
+            comp_cu = c_union_by_rli.get(nd_rli)
+            if pad_cu is not None and comp_cu is not None and comp_cu.intersects(pad_cu):
                 if prioritize_pads:
                     res_n.insert(0, (nd, st))
                 else:
@@ -604,11 +752,16 @@ def local_fine_bridge(
 
     cen = sub_geom.representative_point()
     sx, sy = cen.x, cen.y
+    main_union_all = sh.unary_union([mg for mg in main_by_layer.values() if mg is not None and not mg.is_empty])
+    d_to_main = sub_geom.distance(main_union_all) if not main_union_all.is_empty else half_w
+    if d_to_main > half_w:
+        return False
+    half_w_eff = min(half_w, max(2.8, d_to_main + 2.4))
     bx0, by0, bx1, by1 = eb.board_poly.bounds
-    x_lo = max(bx0 - step, sx - half_w)
-    x_hi = min(bx1 + step, sx + half_w)
-    y_lo = max(by0 - step, sy - half_w)
-    y_hi = min(by1 + step, sy + half_w)
+    x_lo = max(bx0 - step, sx - half_w_eff)
+    x_hi = min(bx1 + step, sx + half_w_eff)
+    y_lo = max(by0 - step, sy - half_w_eff)
+    y_hi = min(by1 + step, sy + half_w_eff)
     win = sh.box(x_lo, y_lo, x_hi, y_hi)
 
     # Quick reject: no MAIN copper inside the local window
@@ -655,7 +808,7 @@ def local_fine_bridge(
 
     for onet, is_via, og_, vlim, rli_o, slim in obs_entries:
         same_net = (onet is not None and onet == net_nm)
-        if is_via or (not same_net):
+        if vlim >= 0.0 and (is_via or (not same_net)):
             _mark_geom(bv, og_.buffer(vlim + buf_pad, quad_segs=6))
         if (not same_net) and slim >= 0.0:
             tbuf = og_.buffer(hw + slim + buf_pad, quad_segs=6)
@@ -692,6 +845,9 @@ def local_fine_bridge(
             return
         if blks[rli, iy, ix]:
             return
+        # Never seed directly inside same-layer MAIN copper without an explicit stub bridging from sub_comp
+        if t_main[rli, iy, ix] and not stub_legs:
+            return
         fidx = rli * HW + iy * W + ix
         if parent[fidx] != -2:
             return
@@ -715,10 +871,11 @@ def local_fine_bridge(
 
     for pk in eb.net_pads.get(net_nm, ()):
         pinfo = eb.pads[pk]
-        if not any(sub_geom.intersects(pg) for pg in pinfo.cu_polys.values()):
-            continue
         for rli, pg in pinfo.cu_polys.items():
             if not (0 <= rli < n_layers) or pg.is_empty:
+                continue
+            sg_l = sub_by_layer.get(rli) if sub_by_layer is not None else (sub_geom if rli in sub_layers else None)
+            if sg_l is None or sg_l.is_empty or not sg_l.intersects(pg):
                 continue
             pm = np.zeros((H, W), dtype=bool)
             _mark_geom(pm, pg)
@@ -1061,26 +1218,30 @@ def find_blocking_candidates_for_island(
 
     # Pre-filter candidate points that clear ALL immovable obstacles; keep best site per distinct blocker set
     ov_pts = _collect_zone_points(ov_zone, max_candidates)
-    best_by_key: Dict[Tuple[str, ...], Tuple[Tuple[int, int, float, float], float, float, List[str]]] = {}
+    best_by_key: Dict[Tuple[str, ...], Tuple[Tuple[int, int, int, float, float], float, float, List[str]]] = {}
 
     def _eval_candidates(pts: Sequence[Tuple[float, float]], *, needs_stub: bool) -> None:
-        for vx, vy in pts:
-            pt = sh.Point(vx, vy)
-            immov_margin = math.inf
-            if immov_tree is not None:
-                blocked = False
-                for qi in immov_tree.query(pt, predicate="dwithin", distance=max_ivlim + 0.02):
-                    og_, vlim_o, _rli_o, _slim_o = immov[qi]
-                    if vlim_o < 0.0:
-                        continue
-                    margin = pt.distance(og_) - vlim_o
-                    if margin < 0.0:
-                        blocked = True
-                        break
-                    if margin < immov_margin:
-                        immov_margin = margin
-                if blocked:
+        if not pts:
+            return
+        xs_a = np.fromiter((p[0] for p in pts), dtype=np.float64, count=len(pts))
+        ys_a = np.fromiter((p[1] for p in pts), dtype=np.float64, count=len(pts))
+        immov_margins = np.full(len(pts), np.inf, dtype=np.float64)
+        if immov_tree is not None:
+            pts_geom = sh.points(xs_a, ys_a)
+            bbox_g = sh.box(float(xs_a.min()), float(ys_a.min()), float(xs_a.max()), float(ys_a.max()))
+            for qi in immov_tree.query(bbox_g, predicate="dwithin", distance=max_ivlim + 0.02):
+                og_, vlim_o, _rli_o, _slim_o = immov[qi]
+                if vlim_o < 0.0:
                     continue
+                d_arr = sh.distance(pts_geom, og_) - vlim_o
+                np.minimum(immov_margins, d_arr, out=immov_margins)
+        pass_idx = np.flatnonzero(immov_margins >= 0.0)
+        if not len(pass_idx):
+            return
+        for pi in pass_idx.tolist():
+            vx, vy = float(xs_a[pi]), float(ys_a[pi])
+            immov_margin = float(immov_margins[pi])
+            pt = sh.Point(vx, vy)
             blockers: Set[str] = set()
             for qi in mov_tree.query(pt, predicate="dwithin", distance=max_mvlim + 0.02):
                 tnn, tg_, vlim_t, _rli_t, _slim_t = mov[qi]
@@ -1102,7 +1263,9 @@ def find_blocking_candidates_for_island(
                 stub_len = math.hypot(vx - p_on.x, vy - p_on.y)
             b_sorted = sorted(blockers)
             b_key = tuple(b_sorted)
-            score = (len(b_sorted), 1 if needs_stub else 0, round(stub_len, 4), -min(immov_margin, 10.0))
+            # Prefer ripping low-fanout signal nets over huge board-wide power trees (e.g. 34-pin V33)
+            fanout_cost = sum(len(eb.net_pads.get(bn, ())) for bn in b_sorted)
+            score = (len(b_sorted), 1 if needs_stub else 0, fanout_cost // 8, round(stub_len, 4), -min(immov_margin, 10.0))
             prev = best_by_key.get(b_key)
             if prev is None or score < prev[0]:
                 best_by_key[b_key] = (score, round(vx, 4), round(vy, 4), b_sorted)
@@ -1160,6 +1323,248 @@ def find_blocking_nets_for_island(
         max_results=1,
     )
     return cands[0] if cands else None
+
+
+def find_same_layer_seam_candidates(
+    net_nm: str,
+    sub_by_layer: Mapping[int, sh.Geometry],
+    main_by_layer: Mapping[int, sh.Geometry],
+    eb: ExtractedBoard,
+    tracks: Sequence[TrackSeg],
+    vias: Sequence[ViaPt],
+    protected_nets: Sequence[str] = (),
+    *,
+    max_seam_dist_mm: float = 3.5,
+    max_blocking_nets: int = 3,
+    max_results: int = 6,
+) -> List[Tuple[int, List[Tuple[Tuple[float, float], Tuple[float, float]]], List[str]]]:
+    """Find short same-layer octilinear seam bridges `(layer_ridx, legs, blocking_nets)` across split pours.
+
+    Targets pours on `B.Cu` or `F.Cu` (or any routing layer) split by 1-3 movable signal tracks where
+    an opposite-layer through-via cannot fit (e.g. under a QFN or over a keepout).
+    """
+    if not sub_by_layer or not main_by_layer:
+        return []
+    n_layers = len(eb.route_layers)
+    common_layers = [
+        rli for rli in sorted(sub_by_layer.keys())
+        if 0 <= rli < n_layers
+        and rli in main_by_layer
+        and sub_by_layer[rli] is not None
+        and not sub_by_layer[rli].is_empty
+        and main_by_layer[rli] is not None
+        and not main_by_layer[rli].is_empty
+    ]
+    if not common_layers:
+        return []
+
+    clr_mm = eb.clearance_um / 1000.0
+    hole_clr_mm = max(eb.hole_clr_um, eb.clearance_um) / 1000.0
+    via_od_mm = eb.via_od_um / 1000.0
+    via_drill_mm = eb.via_drill_um / 1000.0
+    via_to_cu_mm = max(via_od_mm / 2.0 + clr_mm, via_drill_mm / 2.0 + hole_clr_mm)
+    base_w_mm = eb.width_um[0] / 1000.0
+    base_hw = 0.5 * base_w_mm
+    sedge = eb.board_poly.buffer(-(eb.edge_clr_um / 1000.0 + base_hw + 0.010))
+    if sedge.is_empty:
+        return []
+
+    protected_set: Set[str] = set(protected_nets) | set(eb.pour_nets) | {net_nm}
+
+    def _is_movable(tnn: str) -> bool:
+        if not tnn or tnn in protected_set or tnn not in eb.net_ids:
+            return False
+        return len(eb.net_pads.get(tnn, ())) >= 2
+
+    immov_by_lay: Dict[int, List[Tuple[sh.Geometry, float]]] = {rli: [] for rli in common_layers}
+    mov_by_lay: Dict[int, List[Tuple[str, sh.Geometry, float]]] = {rli: [] for rli in common_layers}
+
+    for p_x in eb.pads.values():
+        if p_x.net == net_nm:
+            continue
+        slim_p = max(clr_mm, p_x.clearance_mm) + 0.010
+        for rli_p, pg_x in p_x.cu_polys.items():
+            if rli_p in immov_by_lay and not pg_x.is_empty:
+                immov_by_lay[rli_p].append((pg_x, slim_p))
+    for hg_x in eb.holes:
+        if not hg_x.is_empty:
+            for rli in common_layers:
+                immov_by_lay[rli].append((hg_x, hole_clr_mm + 0.010))
+    if eb.slot_holes and eb.slot_clr_mm > hole_clr_mm:
+        for sg_x in eb.slot_holes:
+            if not sg_x.is_empty:
+                for rli in common_layers:
+                    if eb.route_layers[rli].startswith("In"):
+                        immov_by_lay[rli].append((sg_x, eb.slot_clr_mm + 0.010))
+    for rli in common_layers:
+        for kg_x in eb.keep_tracks.get(rli, ()):
+            if not kg_x.is_empty:
+                immov_by_lay[rli].append((kg_x, 0.010))
+    slim_v = via_to_cu_mm + 0.010
+    for vnn, vx_, vy_ in vias:
+        if vnn == net_nm:
+            continue
+        vp = sh.Point(vx_, vy_)
+        for rli in common_layers:
+            immov_by_lay[rli].append((vp, slim_v))
+    for tnn, rli_t, w_t, u_t, v_t in tracks:
+        if rli_t not in mov_by_lay or tnn == net_nm:
+            continue
+        if math.hypot(u_t[0] - v_t[0], u_t[1] - v_t[1]) < 1e-7:
+            continue
+        tg = sh.LineString([u_t, v_t])
+        slim_t = 0.5 * w_t + clr_mm + 0.010
+        if _is_movable(tnn):
+            mov_by_lay[rli_t].append((tnn, tg, slim_t))
+        else:
+            immov_by_lay[rli_t].append((tg, slim_t))
+
+    best_by_key: Dict[
+        Tuple[int, Tuple[str, ...]],
+        Tuple[Tuple[int, float, int], int, List[Tuple[Tuple[float, float], Tuple[float, float]]], List[str]],
+    ] = {}
+
+    for rli in common_layers:
+        sub_g = sub_by_layer[rli]
+        main_g = main_by_layer[rli]
+        d_min = sub_g.distance(main_g)
+        if d_min > max_seam_dist_mm:
+            continue
+        immov = immov_by_lay[rli]
+        mov = mov_by_lay[rli]
+        immov_tree = sh.STRtree([x[0] for x in immov]) if immov else None
+        max_islim = max((x[1] for x in immov), default=0.0)
+        mov_tree = sh.STRtree([x[1] for x in mov]) if mov else None
+        max_mslim = max((x[2] for x in mov), default=0.0)
+
+        # Build candidate seam endpoint pairs: closest points + sampled boundary anchors facing MAIN
+        pairs: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
+        p_s0, p_m0 = nearest_points(sub_g, main_g)
+        pairs.append(((round(p_s0.x, 4), round(p_s0.y, 4)), (round(p_m0.x, 4), round(p_m0.y, 4))))
+        near_sub = sub_g.boundary.intersection(main_g.buffer(max_seam_dist_mm))
+        if not near_sub.is_empty and near_sub.length > 0.1:
+            n_samp = min(18, max(4, int(round(near_sub.length / 0.35))))
+            for frac in np.linspace(0.0, 1.0, n_samp):
+                pt_s = near_sub.interpolate(float(frac), normalized=True)
+                if pt_s.is_empty:
+                    continue
+                pt_m = nearest_points(main_g, pt_s)[0]
+                if pt_s.distance(pt_m) <= max_seam_dist_mm:
+                    pairs.append(((round(pt_s.x, 4), round(pt_s.y, 4)), (round(pt_m.x, 4), round(pt_m.y, 4))))
+
+        seen_pairs: Set[Tuple[Tuple[float, float], Tuple[float, float]]] = set()
+        for u_pt, v_pt in pairs:
+            if (u_pt, v_pt) in seen_pairs or math.dist(u_pt, v_pt) < 1e-4:
+                continue
+            seen_pairs.add((u_pt, v_pt))
+            for pts in octilinear_dogleg(u_pt, v_pt):
+                legs = [
+                    (a, b_) for a, b_ in zip(pts, pts[1:])
+                    if math.hypot(b_[0] - a[0], b_[1] - a[1]) >= 1e-5
+                ]
+                if not legs:
+                    continue
+                immov_ok = True
+                blockers: Set[str] = set()
+                tot_len = 0.0
+                for a_pt, b_pt in legs:
+                    tot_len += math.hypot(b_pt[0] - a_pt[0], b_pt[1] - a_pt[1])
+                    line = sh.LineString([a_pt, b_pt])
+                    if not sedge.covers(line):
+                        immov_ok = False
+                        break
+                    if immov_tree is not None:
+                        for qi in immov_tree.query(line, predicate="dwithin", distance=max_islim + base_hw + 0.02):
+                            og_, slim_o = immov[qi]
+                            if line.distance(og_) < base_hw + slim_o:
+                                immov_ok = False
+                                break
+                    if not immov_ok:
+                        break
+                    if mov_tree is not None:
+                        for qi in mov_tree.query(line, predicate="dwithin", distance=max_mslim + base_hw + 0.02):
+                            tnn, tg_, slim_t = mov[qi]
+                            if line.distance(tg_) < base_hw + slim_t:
+                                blockers.add(tnn)
+                                if len(blockers) > max_blocking_nets:
+                                    break
+                    if len(blockers) > max_blocking_nets:
+                        break
+                if (not immov_ok) or len(blockers) > max_blocking_nets or tot_len > max_seam_dist_mm * 1.45:
+                    continue
+                b_sorted = sorted(blockers)
+                key = (rli, tuple(b_sorted))
+                score = (len(b_sorted), round(tot_len, 4), len(legs))
+                prev = best_by_key.get(key)
+                if prev is None or score < prev[0]:
+                    best_by_key[key] = (score, rli, legs, b_sorted)
+
+    ranked = sorted(best_by_key.values(), key=lambda x: x[0])
+    return [(item[1], item[2], item[3]) for item in ranked[: max(1, max_results)]]
+
+
+def find_local_blocking_nets_for_island(
+    net_nm: str,
+    sub_geom: sh.Geometry,
+    main_geom: sh.Geometry,
+    eb: ExtractedBoard,
+    tracks: Sequence[TrackSeg],
+    vias: Sequence[ViaPt],
+    protected_nets: Sequence[str] = (),
+    *,
+    search_radius_mm: float = 2.5,
+    max_nets: int = 4,
+) -> List[str]:
+    """Return up to `max_nets` movable signal nets nearest to the gap between `sub_geom` and `main_geom`."""
+    if sub_geom.is_empty or main_geom.is_empty:
+        return []
+    protected_set: Set[str] = set(protected_nets) | set(eb.pour_nets) | {net_nm}
+
+    def _is_movable(tnn: str) -> bool:
+        if not tnn or tnn in protected_set or tnn not in eb.net_ids:
+            return False
+        pks = eb.net_pads.get(tnn, ())
+        return len(pks) >= 2 and all(pk in eb.pin_nodes for pk in pks)
+
+    p_s, p_m = nearest_points(sub_geom, main_geom)
+    gap_seg = sh.LineString([p_s, p_m]) if p_s.distance(p_m) > 1e-4 else p_s
+    sub_near = sub_geom.buffer(search_radius_mm)
+
+    net_best_d: Dict[str, Tuple[float, float]] = {}
+    for tnn, _rli, _w, u_t, v_t in tracks:
+        if not _is_movable(tnn):
+            continue
+        tg = sh.LineString([u_t, v_t])
+        if not tg.intersects(sub_near):
+            continue
+        d_gap = tg.distance(gap_seg)
+        d_sub = tg.distance(sub_geom)
+        prev = net_best_d.get(tnn)
+        sc = (d_gap, d_sub)
+        if prev is None or sc < prev:
+            net_best_d[tnn] = sc
+    for vnn, vx, vy in vias:
+        if not _is_movable(vnn):
+            continue
+        vp = sh.Point(vx, vy)
+        if not vp.intersects(sub_near):
+            continue
+        sc = (vp.distance(gap_seg), vp.distance(sub_geom))
+        prev = net_best_d.get(vnn)
+        if prev is None or sc < prev:
+            net_best_d[vnn] = sc
+
+    ranked = sorted(
+        net_best_d.items(),
+        key=lambda kv: (
+            1 if len(eb.net_pads.get(kv[0], ())) > 12 else 0,
+            round(kv[1][0], 2),
+            round(kv[1][1], 2),
+            len(eb.net_pads.get(kv[0], ())),
+            kv[0],
+        ),
+    )
+    return [nn for nn, _ in ranked[: max(1, max_nets)]]
 
 
 def bridge_net_components(
@@ -1248,7 +1653,11 @@ def bridge_net_components(
         if stats is not None:
             stats[key] = stats.get(key, 0) + 1
 
-    def _merge_sub_into_main(sub_geom_: sh.Geometry, sub_by_layer_: Dict[int, sh.Geometry]) -> None:
+    def _merge_sub_into_main(
+        sub_geom_: sh.Geometry,
+        sub_by_layer_: Dict[int, sh.Geometry],
+        sub_comp_: Sequence[int],
+    ) -> None:
         nonlocal main_geom
         main_geom = sh.unary_union([main_geom, sub_geom_])
         for rli_m, sg_m in sub_by_layer_.items():
@@ -1256,6 +1665,11 @@ def bridge_net_components(
                 main_by_layer[rli_m] = sh.unary_union([main_by_layer[rli_m], sg_m])
             else:
                 main_by_layer[rli_m] = sg_m
+        merged_pairs = _sample_component_nodes(
+            eb, net_nm, cu_items, sub_comp_, avail_t, lid_to_ridx, limit=32,
+        )
+        if merged_pairs:
+            main_nodes.extend(nd for nd, _ in merged_pairs)
 
     for sub_comp in comp_list[1:]:
         sub_geom = sh.unary_union([cu_items[i][1] for i in sub_comp])
@@ -1290,7 +1704,7 @@ def bridge_net_components(
                             dynamic_via_nodes[(net_nm, round(vx, 3), round(vy, 3))] = u
                         own_v_ids.append(u)
                         avail_v = kh.available(nid, kh.K).reshape(eb.H, eb.W)
-                        _merge_sub_into_main(sub_geom, sub_by_layer)
+                        _merge_sub_into_main(sub_geom, sub_by_layer, sub_comp)
                         _bump("stage1a")
                         changed = True
                         done_sub = True
@@ -1326,7 +1740,7 @@ def bridge_net_components(
                                 emit_via(rx, ry)
                                 exact_via_checker.add_via(net_nm, rx, ry)
                                 own_v_ids.append(_grid_u(rx, ry))
-                                _merge_sub_into_main(sub_geom, sub_by_layer)
+                                _merge_sub_into_main(sub_geom, sub_by_layer, sub_comp)
                                 _bump("stage1b")
                                 changed = True
                                 done_sub = True
@@ -1335,7 +1749,7 @@ def bridge_net_components(
         if done_sub:
             continue
 
-        # 2a. Strict conflict-free C A* bridge from main_nodes to sub_comp
+        # 2a. Strict conflict-free C A* bridge from main_nodes (global + local around sub_comp) to sub_comp
         sub_pairs = _sample_component_nodes(
             eb, net_nm, cu_items, sub_comp, avail_t, lid_to_ridx,
             limit=max_sub_pts, prioritize_pads=True,
@@ -1355,10 +1769,10 @@ def bridge_net_components(
                                 u_s = (p_on_sub.x, p_on_sub.y)
                                 v_s = (nx_, ny_)
                                 # Reject any fallback stub that crosses or violates foreign copper clearance!
-                                if exact_via_checker is not None and not exact_via_checker.segment_ok(
-                                    net_nm, rli, u_s, v_s, base_w_mm
-                                ):
-                                    continue
+                                if exact_via_checker is not None:
+                                    legs = _pick_clean_dogleg(exact_via_checker, net_nm, rli, u_s, v_s, base_w_mm)
+                                    if legs is None:
+                                        continue
                                 sub_pairs.append((rli * N + iy * eb.W + ix, [u_s, v_s]))
                                 break
                         if sub_pairs:
@@ -1367,69 +1781,127 @@ def bridge_net_components(
                         break
 
         if sub_pairs and main_nodes:
+            sbx0, sby0, sbx1, sby1 = sub_geom.bounds
+            local_main_pairs = _sample_component_nodes(
+                eb,
+                net_nm,
+                cu_items,
+                main_comp,
+                avail_t,
+                lid_to_ridx,
+                limit=64,
+                clip_bbox=(sbx0 - 5.0, sby0 - 5.0, sbx1 + 5.0, sby1 + 5.0),
+            )
+            cand_main_nodes = list(dict.fromkeys([nd for nd, _ in local_main_pairs] + main_nodes))
             sub_pairs.sort(key=lambda sp: main_geom.distance(sh.Point(node_to_layer_xy(eb, sp[0])[1:])))
-            for target_s, t_stub in sub_pairs[:max_targets]:
-                if t_stub and exact_via_checker is not None:
-                    if not exact_via_checker.segment_ok(net_nm, target_s // N, t_stub[0], t_stub[1], base_w_mm):
-                        continue
-                p, w = kh.route_branch(
-                    nid,
-                    np.asarray(main_nodes, np.int32),
-                    target_s,
-                    0, 0,
-                    all_mask,
-                    1e5,
-                    list(lcosts),
-                    hf,
-                    via_cost,
-                    np.asarray(own_v_ids, np.int32),
-                )
-                if len(p) == 0:
+
+            # Pre-validate sub_comp seed nodes and stubs, then run REVERSE A* from sub_comp -> MAIN!
+            # Starting from the small sub_comp pocket makes unreachable islands fail in ~0.05 ms
+            # instead of flooding all ~350k cells of MAIN (~3s per trapped island)!
+            valid_sub_nodes: List[int] = []
+            sub_stub_map: Dict[int, List[Tuple[Tuple[float, float], Tuple[float, float]]]] = {}
+            for s_nd, s_stub in sub_pairs[:max_targets]:
+                if s_nd in sub_stub_map:
                     continue
-                pl, wl = p.tolist(), w.tolist()
-                # Verify every emitted bridge segment clears actual widened foreign copper on its layer
-                if exact_via_checker is not None:
-                    seg_clean = True
+                if s_stub:
+                    if exact_via_checker is not None:
+                        legs_ok = _pick_clean_dogleg(
+                            exact_via_checker, net_nm, s_nd // N, s_stub[0], s_stub[1], base_w_mm,
+                        )
+                        if legs_ok is None:
+                            continue
+                    else:
+                        legs_ok = [(s_stub[0], s_stub[1])]
+                    sub_stub_map[s_nd] = legs_ok
+                else:
+                    sub_stub_map[s_nd] = []
+                valid_sub_nodes.append(s_nd)
+
+            if valid_sub_nodes:
+                sub_set = set(valid_sub_nodes)
+                # Pick up to 6 diverse closest MAIN targets (both same-layer and opposite-layer)
+                main_ranked = sorted(
+                    (nd for nd in cand_main_nodes if nd not in sub_set),
+                    key=lambda nd: sub_geom.distance(sh.Point(node_to_layer_xy(eb, nd)[1:])),
+                )
+                probe_targets: List[int] = []
+                seen_lay_cnt: Dict[int, int] = defaultdict(int)
+                for mnd in main_ranked:
+                    ml = mnd // N
+                    if seen_lay_cnt[ml] < 3:
+                        probe_targets.append(mnd)
+                        seen_lay_cnt[ml] += 1
+                    if len(probe_targets) >= 6:
+                        break
+                sub_starts_arr = np.asarray(valid_sub_nodes, np.int32)
+                for main_tgt in probe_targets:
+                    p, w = kh.route_branch(
+                        nid,
+                        sub_starts_arr,
+                        main_tgt,
+                        0, 0,
+                        all_mask,
+                        1e5,
+                        list(lcosts),
+                        hf,
+                        via_cost,
+                        np.asarray(own_v_ids, np.int32),
+                    )
+                    if len(p) < 2:
+                        continue
+                    pl, wl = p.tolist(), w.tolist()
+                    chosen_sub_nd = pl[-1]
+                    stub_legs_ok = sub_stub_map.get(chosen_sub_nd, [])
+                    vs = [a % N for a, b_ in zip(pl, pl[1:]) if (a // N) != (b_ // N)]
+                    # Verify every emitted bridge segment AND via clears actual widened foreign copper
+                    if exact_via_checker is not None:
+                        seg_clean = True
+                        for vu in vs:
+                            _, vx, vy = node_to_layer_xy(eb, vu)
+                            if not exact_via_checker.ok(net_nm, sh.Point(vx, vy)):
+                                seg_clean = False
+                                break
+                        if seg_clean:
+                            for (a, wa), (b_, wb) in zip(zip(pl, wl), zip(pl[1:], wl[1:])):
+                                la, ax, ay = node_to_layer_xy(eb, a)
+                                lb, bx, by = node_to_layer_xy(eb, b_)
+                                if la == lb:
+                                    w_mm = eb.width_um[min(wa, wb)] / 1000.0
+                                    if not exact_via_checker.segment_ok(net_nm, la, (ax, ay), (bx, by), w_mm):
+                                        seg_clean = False
+                                        break
+                        if not seg_clean:
+                            continue
+                    kh.paint(np.asarray(pl + vs, np.int32), np.asarray(wl + [kh.K] * len(vs), np.int32), +1)
+                    own_v_ids.extend(vs)
+                    avail_v = kh.available(nid, kh.K).reshape(eb.H, eb.W)
+                    avail_t = kh.available(nid, 0)
+                    if stub_legs_ok:
+                        for a_pt, b_pt in stub_legs_ok:
+                            emit_seg(chosen_sub_nd // N, a_pt, b_pt, base_w_mm)
+                            if exact_via_checker is not None:
+                                exact_via_checker.add_segment(net_nm, a_pt, b_pt, base_w_mm, layer_ridx=chosen_sub_nd // N)
                     for (a, wa), (b_, wb) in zip(zip(pl, wl), zip(pl[1:], wl[1:])):
                         la, ax, ay = node_to_layer_xy(eb, a)
                         lb, bx, by = node_to_layer_xy(eb, b_)
                         if la == lb:
                             w_mm = eb.width_um[min(wa, wb)] / 1000.0
-                            if not exact_via_checker.segment_ok(net_nm, la, (ax, ay), (bx, by), w_mm):
-                                seg_clean = False
-                                break
-                    if not seg_clean:
-                        continue
-                vs = [a % N for a, b_ in zip(pl, pl[1:]) if (a // N) != (b_ // N)]
-                kh.paint(np.asarray(pl + vs, np.int32), np.asarray(wl + [kh.K] * len(vs), np.int32), +1)
-                own_v_ids.extend(vs)
-                avail_v = kh.available(nid, kh.K).reshape(eb.H, eb.W)
-                avail_t = kh.available(nid, 0)
-                if t_stub:
-                    emit_seg(target_s // N, t_stub[0], t_stub[1], base_w_mm)
-                    if exact_via_checker is not None:
-                        exact_via_checker.add_segment(net_nm, t_stub[0], t_stub[1], base_w_mm, layer_ridx=target_s // N)
-                for (a, wa), (b_, wb) in zip(zip(pl, wl), zip(pl[1:], wl[1:])):
-                    la, ax, ay = node_to_layer_xy(eb, a)
-                    lb, bx, by = node_to_layer_xy(eb, b_)
-                    if la == lb:
-                        w_mm = eb.width_um[min(wa, wb)] / 1000.0
-                        emit_seg(la, (ax, ay), (bx, by), w_mm)
+                            emit_seg(la, (ax, ay), (bx, by), w_mm)
+                            if exact_via_checker is not None:
+                                exact_via_checker.add_segment(net_nm, (ax, ay), (bx, by), w_mm, layer_ridx=la)
+                    for vu in vs:
+                        _, vx, vy = node_to_layer_xy(eb, vu)
+                        emit_via(vx, vy)
                         if exact_via_checker is not None:
-                            exact_via_checker.add_segment(net_nm, (ax, ay), (bx, by), w_mm, layer_ridx=la)
-                for vu in vs:
-                    _, vx, vy = node_to_layer_xy(eb, vu)
-                    emit_via(vx, vy)
-                    if exact_via_checker is not None:
-                        exact_via_checker.add_via(net_nm, vx, vy)
-                    if dynamic_via_nodes is not None:
-                        dynamic_via_nodes[(net_nm, round(vx, 3), round(vy, 3))] = vu
-                main_nodes.extend(pl)
-                _merge_sub_into_main(sub_geom, sub_by_layer)
-                _bump("stage2_astar")
-                changed = True
-                done_sub = True
-                break
+                            exact_via_checker.add_via(net_nm, vx, vy)
+                        if dynamic_via_nodes is not None:
+                            dynamic_via_nodes[(net_nm, round(vx, 3), round(vy, 3))] = vu
+                    main_nodes.extend(pl)
+                    _merge_sub_into_main(sub_geom, sub_by_layer, sub_comp)
+                    _bump("stage2_astar")
+                    changed = True
+                    done_sub = True
+                    break
 
         if done_sub:
             continue
@@ -1451,7 +1923,7 @@ def bridge_net_components(
                 width_mm=base_w_mm,
                 own_via_nodes=own_v_ids,
             ):
-                _merge_sub_into_main(sub_geom, sub_by_layer)
+                _merge_sub_into_main(sub_geom, sub_by_layer, sub_comp)
                 _bump("stage2_local_bfs")
                 changed = True
                 done_sub = True

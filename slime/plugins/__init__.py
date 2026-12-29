@@ -31,7 +31,7 @@ from slime.overrides import BoardOverrides
 
 _PACKAGE_PLUGIN_DIR = Path(__file__).resolve().parent
 _PLUGIN_DIR = _PACKAGE_PLUGIN_DIR
-_BUILTIN_PLUGINS = frozenset({'rf_keepout_guard', 'bus_corridor_polish'})
+_BUILTIN_PLUGINS = frozenset({'rf_keepout_guard', 'bus_corridor_polish', 'bypass_loop_guard'})
 _HOOKS = {'pre_condition': 3, 'post_solve': 3, 'rank_key': 2}
 _SELFTEST_TIMEOUT_S = 120.0
 
@@ -116,6 +116,8 @@ def _load(path: Path, source: bytes) -> SlimePlugin:
     # dataclasses and relative imports a real package during module execution.
     key = f'{__name__}._hook_{uuid4().hex}'
     spec = importlib.util.spec_from_file_location(key, path)
+    if spec is None:
+        raise ValueError(f'cannot load plugin module from {path}')
     module = importlib.util.module_from_spec(spec)
     sys.modules[key] = module
     try:
@@ -195,6 +197,10 @@ def _extract_plugin_metadata_ast(path: Path) -> tuple[str, str]:
                         if isinstance(tgt, ast.Name) and tgt.id == 'description':
                             if isinstance(item.value, ast.Constant) and isinstance(item.value.value, str):
                                 class_desc = item.value.value
+                elif isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+                    if item.target.id == 'description' and isinstance(item.value, ast.Constant):
+                        if isinstance(item.value.value, str):
+                            class_desc = item.value.value
     description = const_desc or class_desc or doc
     return name, description
 

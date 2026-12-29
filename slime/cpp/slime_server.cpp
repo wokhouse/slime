@@ -42,9 +42,12 @@ constexpr int kMaxCudaSolves = 1;
 constexpr int kIdleTimeoutMs = 300 * 1000;
 constexpr int kHeaderDeadlineSec = 30;
 constexpr int kPayloadDeadlineSec = 60;
+constexpr int kSendTimeoutSec = 60;
+constexpr int kPollSliceMs = 250;
 
 std::atomic<unsigned> clients{0};
-volatile sig_atomic_t g_stop = 0;
+std::atomic<bool> g_stop{false};
+static_assert(std::atomic<bool>::is_always_lock_free, "g_stop must be lock-free for signal safety");
 int g_has_cuda = 0;
 
 int max_omp_threads() {
@@ -60,8 +63,8 @@ public:
     explicit Semaphore(int count) : count_(count) {}
     bool acquire() {
         std::unique_lock lock(mu_);
-        cv_.wait(lock, [&] { return count_ > 0 || g_stop; });
-        if (g_stop && count_ <= 0) return false;
+        cv_.wait(lock, [&] { return stopped_ || g_stop.load(std::memory_order_relaxed) || count_ > 0; });
+        if (stopped_ || g_stop.load(std::memory_order_relaxed)) return false;
         --count_;
         return true;
     }
@@ -72,11 +75,18 @@ public:
         }
         cv_.notify_one();
     }
-    void wake_all() { cv_.notify_all(); }
+    void wake_all() {
+        {
+            std::lock_guard lock(mu_);
+            stopped_ = true;
+        }
+        cv_.notify_all();
+    }
 private:
     std::mutex mu_;
     std::condition_variable cv_;
     int count_;
+    bool stopped_ = false;
 };
 
 struct SemaphoreGuard {
@@ -92,7 +102,7 @@ Semaphore cpu_slots{kMaxCpuSolves};
 Semaphore cuda_slots{kMaxCudaSolves};
 
 void on_signal(int) {
-    g_stop = 1;
+    g_stop.store(true, std::memory_order_relaxed);
 }
 
 void install_signal_handlers() {
@@ -102,6 +112,7 @@ void install_signal_handlers() {
     sa.sa_flags = 0;
     sigaction(SIGTERM, &sa, nullptr);
     sigaction(SIGINT, &sa, nullptr);
+    std::signal(SIGPIPE, SIG_IGN);
 }
 
 int remaining_ms(Clock::time_point deadline) {
@@ -114,8 +125,8 @@ int remaining_ms(Clock::time_point deadline) {
 bool wait_readable(int fd, int timeout_ms) {
     const auto end = Clock::now() + std::chrono::milliseconds(std::max(0, timeout_ms));
     for (;;) {
-        if (g_stop) return false;
-        const int slice = std::min(1000, remaining_ms(end));
+        if (g_stop.load(std::memory_order_relaxed)) return false;
+        const int slice = std::min(kPollSliceMs, remaining_ms(end));
         if (slice <= 0) return false;
         pollfd pfd{fd, POLLIN, 0};
         const int rc = poll(&pfd, 1, slice);
@@ -175,14 +186,29 @@ bool reply(int fd, const uint8_t* bytes, size_t size) {
 
 void serve(int fd) {
     const int on = 1;
-    const timeval idle{300, 0};
+    const timeval rcv_to{300, 0};
+    const timeval snd_to{kSendTimeoutSec, 0};
     if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on) ||
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &idle, sizeof idle) ||
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &idle, sizeof idle)) return;
+        setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof on) ||
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv_to, sizeof rcv_to) ||
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd_to, sizeof snd_to)) return;
+    // Best-effort TCP keepalive tuning to reclaim dead peers promptly.
+#ifdef TCP_KEEPIDLE
+    const int keep_idle = 60;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &keep_idle, sizeof keep_idle);
+#endif
+#ifdef TCP_KEEPINTVL
+    const int keep_intvl = 15;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &keep_intvl, sizeof keep_intvl);
+#endif
+#ifdef TCP_KEEPCNT
+    const int keep_cnt = 4;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &keep_cnt, sizeof keep_cnt);
+#endif
 
     uint8_t header[12];
     std::vector<uint8_t> request;
-    while (!g_stop && read_header(fd, header, sizeof header)) {
+    while (!g_stop.load(std::memory_order_relaxed) && read_header(fd, header, sizeof header)) {
         if (std::memcmp(header, SLIME_MAGIC_SLT1, 4)) {
             std::fprintf(stderr, "slime_server: bad SLT1 magic\n");
             return;
@@ -223,6 +249,10 @@ void serve(int fd) {
         if (!out) {
             std::fprintf(stderr, "slime_server: op=%u returned null buffer (rc=%d)\n", op, rc);
             return;
+        }
+        if (rc != 0) {
+            std::fprintf(stderr, "slime_server: op=%u returned status rc=%d (payload=%uB, reply=%zuB)\n",
+                         op, rc, size, len);
         }
         if (!reply(fd, out, len)) return;
     }
@@ -284,9 +314,9 @@ int main(int argc, char** argv) {
     g_has_cuda = slime_has_cuda();
     std::fprintf(stderr, "%s listening on %s:%u (cuda=%d, cpu_slots=%d, cuda_slots=%d)\n",
                  slime_version_string(), host, unsigned(port), g_has_cuda, kMaxCpuSolves, kMaxCudaSolves);
-    while (!g_stop) {
+    while (!g_stop.load(std::memory_order_relaxed)) {
         pollfd pfd{fd, POLLIN, 0};
-        const int rc = poll(&pfd, 1, 250);
+        const int rc = poll(&pfd, 1, kPollSliceMs);
         if (rc < 0) {
             if (errno == EINTR) continue;
             std::perror("slime_server: poll");
@@ -296,11 +326,12 @@ int main(int argc, char** argv) {
         const int peer = accept(fd, nullptr, nullptr);
         if (peer < 0) {
             if (errno == EINTR || errno == ECONNABORTED) continue;
-            if (g_stop) break;
+            if (g_stop.load(std::memory_order_relaxed)) break;
             std::perror("slime_server: accept");
             break;
         }
-        if (clients >= max_clients) {
+        if (clients.load(std::memory_order_relaxed) >= max_clients) {
+            std::fprintf(stderr, "slime_server: client cap reached (%u), rejecting peer\n", max_clients);
             close(peer);
             continue;
         }
@@ -316,8 +347,16 @@ int main(int argc, char** argv) {
     close(fd);
     cpu_slots.wake_all();
     cuda_slots.wake_all();
-    for (int i = 0; i < 200 && clients > 0; ++i) {
+    const unsigned active_at_stop = clients.load(std::memory_order_relaxed);
+    std::fprintf(stderr, "slime_server: shutting down (active_clients=%u)\n", active_at_stop);
+    for (int i = 0; i < 200 && clients.load(std::memory_order_relaxed) > 0; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    const unsigned remaining = clients.load(std::memory_order_relaxed);
+    if (remaining > 0) {
+        std::fprintf(stderr, "slime_server: drain timed out with %u active client(s)\n", remaining);
+    } else {
+        std::fprintf(stderr, "slime_server: clean drain complete\n");
     }
     return 0;
 }

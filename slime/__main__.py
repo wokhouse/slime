@@ -195,6 +195,169 @@ def _cmd_route(args: argparse.Namespace) -> int:
     return 0 if (drc["violations"] == 0 and drc["unconnected"] == 0 and drc["schematic_parity"] == 0) else 2
 
 
+def _cmd_silk(args: argparse.Namespace) -> int:
+    from slime.silk import author_silkscreen
+
+    if not args.in_place and args.out_dir is None:
+        print("error: -o/--out-dir is required unless --in-place is set", file=sys.stderr)
+        return 2
+    try:
+        rep = author_silkscreen(
+            args.board,
+            out_dir=args.out_dir,
+            in_place=args.in_place,
+            min_height_mm=args.min_height,
+            stroke_mm=args.stroke,
+            allow_back_overflow=args.back_overflow,
+            add_pin1_dots=args.pin1_dots,
+            run_drc=args.drc,
+        )
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(rep, indent=2))
+    else:
+        drc = rep.get("drc")
+        drc_str = (
+            f"viol={drc['violations']} opens={drc['unconnected']} parity={drc['schematic_parity']}"
+            if drc is not None
+            else "skipped"
+        )
+        print(
+            f"[silk] {rep['pcb_path']} | front={rep['front_labels']} back_overflow={rep['back_overflow']} "
+            f"unplaced={len(rep['unplaced_refs'])} dots={rep['pin1_dots']} "
+            f"nonzero_angles={rep['nonzero_angle_count']} silk_drc={rep['silk_drc_violations']} ({drc_str})"
+        )
+
+    drc = rep.get("drc")
+    silk_ok = (rep["silk_drc_violations"] in (0, None)) and rep["nonzero_angle_count"] == 0
+    drc_ok = (
+        True
+        if drc is None
+        else (drc["violations"] == 0 and drc["unconnected"] == 0 and drc["schematic_parity"] == 0)
+    )
+    return 0 if (silk_ok and drc_ok) else 2
+
+
+def _cmd_audit(args: argparse.Namespace) -> int:
+    from slime.audit import audit_board
+
+    try:
+        rep = audit_board(
+            args.board,
+            drc_json=args.drc_json,
+            run_drc=args.run_drc,
+        )
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(rep, indent=2))
+        return 0 if rep["ok"] else 2
+
+    status = "OK" if rep["ok"] else "NEEDS_ATTENTION"
+    print(
+        f"[{status}] {rep['board']} ({rep['copper_layers']}L) | "
+        f"segs={rep['track_segments']} len={rep['total_track_length_mm']:.1f}mm "
+        f"vias={rep['total_vias']} (sig={rep['signal_vias']}, gnd={rep['gnd_vias']}) "
+        f"non_oct={rep['non_oct_segments']} (max_err={rep['max_angle_error_deg']:.4f}deg)"
+    )
+    print(
+        f"  return_via max={rep['max_local_return_via_mm']}mm "
+        f"outliers>2mm={len(rep['outliers_over_2mm'])} | "
+        f"power_rails={len(rep['power_rails'])}"
+    )
+    for ln, gp in rep["ground_plane_continuity"].items():
+        print(
+            f"  gnd {ln:6s}: regions={gp['pour_regions']} area={gp['pour_area_mm2']}mm2 "
+            f"largest={gp['largest_region_mm2']}mm2 ratio={gp['continuity_ratio']:.4f}"
+        )
+    if rep["drc"] is not None:
+        d = rep["drc"]
+        print(
+            f"  drc: viol={d['violations']} opens={d['unconnected']} "
+            f"parity={d['schematic_parity']} ignored={d['ignored']}"
+        )
+    for adv in rep["dfm_advisories"]:
+        print(f"  dfm [{adv['severity']}] {adv['code']}: {adv['message']}")
+    return 0 if rep["ok"] else 2
+
+
+def _cmd_build(args: argparse.Namespace) -> int:
+    from slime.build import build_board
+
+    try:
+        rcfg = route_config_from_args(args)
+        finish = _parse_finish(args.finish)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    double_refill = (not bool(args.fast)) if args.double_refill is None else bool(args.double_refill)
+
+    try:
+        art = build_board(
+            args.board,
+            args.out_dir,
+            place=args.place,
+            face=args.face,
+            overrides=args.overrides,
+            route_cfg=rcfg,
+            silk=args.silk,
+            render=args.render,
+            remote_url=args.remote,
+            verify_double_refill=double_refill,
+            donor_pcb=args.donor,
+            silk_min_height_mm=args.silk_min_height,
+            silk_stroke_mm=args.silk_stroke,
+            silk_allow_back_overflow=args.back_overflow,
+            silk_pin1_dots=args.pin1_dots,
+            render_quarter=args.quarter,
+            render_samples=args.samples,
+            render_shadows=args.shadows,
+            render_fab=finish,
+        )
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(art.report, indent=2))
+        return 0 if art.ok else 2
+
+    status = "OK" if art.ok else "NEEDS_ATTENTION"
+    d = art.drc
+    drc_str = (
+        f"viol={d['violations']} opens={d['unconnected']} parity={d['schematic_parity']} "
+        f"stable={d.get('byte_stable_refill')}"
+        if d is not None
+        else "skipped"
+    )
+    print(
+        f"[{status}] build {art.final_pcb.name} in {art.report['timing_seconds']['total']:.1f}s "
+        f"(place={art.placement_action})"
+    )
+    print(f"  final_pcb: {art.final_pcb}")
+    print(f"  report:    {art.report_json}")
+    print(
+        f"  drc:       {drc_str} | non_oct={art.audit['non_oct_segments']} | "
+        f"vias={art.audit['total_vias']} len={art.audit['total_track_length_mm']:.1f}mm"
+    )
+    if art.silk_report is not None:
+        s = art.silk_report
+        print(
+            f"  silk:      front={s['front_labels']} back_overflow={s['back_overflow']} "
+            f"dots={s['pin1_dots']} nonzero_angles={s['nonzero_angle_count']} "
+            f"silk_drc={s['silk_drc_violations']}"
+        )
+    if art.render is not None:
+        print(f"  preview:   {art.render.preview_png}")
+    return 0 if art.ok else 2
+
+
 def _cmd_render(args: argparse.Namespace) -> int:
     from slime.render import render_kicad_catalog
 
@@ -310,6 +473,42 @@ def main(argv: list[str] | None = None) -> int:
     p_route.add_argument("--print-schema", action="store_true", help="Print RouteConfig JSON Schema to stdout and exit.")
     add_route_cli_args(p_route)
 
+    p_build = sub.add_parser(
+        "build",
+        help="Hands-off end-to-end PCB build: preflight -> optional place -> route -> 0-deg silk -> double-refill DRC -> audit.",
+    )
+    p_build.add_argument("board", type=Path, help="Input KiCad project dir or .kicad_pcb (copied, never modified in place).")
+    p_build.add_argument("-o", "--out-dir", type=Path, required=True, help="Output directory for final project + build-report.json.")
+    p_build.add_argument("--place", choices=("auto", "on", "off"), default="auto", help="Placement policy (default: auto).")
+    p_build.add_argument("--face", choices=("F", "B"), default="F", help="Primary placement face (default: F).")
+    p_build.add_argument("--overrides", type=Path, default=None, help="Optional BoardOverrides JSON file for placement.")
+    p_build.add_argument("--silk", action=argparse.BooleanOptionalAction, default=True, help="Author 0-deg silkscreen + Pin-1 dots (default: on).")
+    p_build.add_argument("--silk-min-height", type=float, default=0.85, help="Minimum silkscreen refdes height in mm (default: 0.85).")
+    p_build.add_argument("--silk-stroke", type=float, default=0.15, help="Silkscreen stroke thickness in mm (default: 0.15).")
+    p_build.add_argument("--back-overflow", action=argparse.BooleanOptionalAction, default=True, help="Allow passive refdes overflow to B.Silkscreen (default: on).")
+    p_build.add_argument("--pin1-dots", action=argparse.BooleanOptionalAction, default=True, help="Add 0.15 mm filled Pin-1 orientation dots (default: on).")
+    p_build.add_argument("--double-refill", action=argparse.BooleanOptionalAction, default=None, help="Verify canonical byte-stable double-refill DRC (default: on unless --fast).")
+    p_build.add_argument("--render", action="store_true", help="Also run optional GPU 3D catalog render.")
+    _add_render_args(p_build, flag_prefix="--render")
+    add_route_cli_args(p_build)
+
+    p_silk = sub.add_parser("silk", help="Author board-agnostic 0-degree horizontal silkscreen refdes and Pin-1 dots.")
+    p_silk.add_argument("board", type=Path, help="Input KiCad project dir or .kicad_pcb.")
+    p_silk.add_argument("-o", "--out-dir", type=Path, default=None, help="Output directory for silkscreened copy + report.")
+    p_silk.add_argument("--in-place", action="store_true", help="Modify the target .kicad_pcb in place.")
+    p_silk.add_argument("--min-height", type=float, default=0.85, help="Minimum silkscreen refdes height in mm (default: 0.85).")
+    p_silk.add_argument("--stroke", type=float, default=0.15, help="Silkscreen stroke thickness in mm (default: 0.15).")
+    p_silk.add_argument("--back-overflow", action=argparse.BooleanOptionalAction, default=True, help="Allow passive refdes overflow to B.Silkscreen (default: on).")
+    p_silk.add_argument("--pin1-dots", action=argparse.BooleanOptionalAction, default=True, help="Add 0.15 mm filled Pin-1 orientation dots (default: on).")
+    p_silk.add_argument("--drc", action=argparse.BooleanOptionalAction, default=True, help="Verify with kicad-cli pcb drc (default: on).")
+    p_silk.add_argument("--json", action="store_true", help="Emit pure JSON silkscreen report to stdout.")
+
+    p_audit = sub.add_parser("audit", help="Audit a KiCad 10 board for octilinearity, return vias, power rails, ground pours, and DFM.")
+    p_audit.add_argument("board", type=Path, help="Input KiCad project dir or .kicad_pcb.")
+    p_audit.add_argument("--drc-json", type=Path, default=None, help="Optional existing KiCad DRC JSON file to include.")
+    p_audit.add_argument("--run-drc", action="store_true", help="Run read-only kicad-cli pcb drc and include summary.")
+    p_audit.add_argument("--json", action="store_true", help="Emit pure JSON audit report to stdout.")
+
     p_rend = sub.add_parser("render", help="Render a .kicad_pcb via an optional local or networked GPU 3D catalog launcher.")
     p_rend.add_argument("board", type=Path, help="Input .kicad_pcb (never modified in place).")
     p_rend.add_argument("-o", "--out-dir", type=Path, required=True, help="Output directory for preview.png, catalog.png, catalog.blend.")
@@ -338,6 +537,12 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_plan(args)
     if args.cmd == "route":
         return _cmd_route(args)
+    if args.cmd == "build":
+        return _cmd_build(args)
+    if args.cmd == "silk":
+        return _cmd_silk(args)
+    if args.cmd == "audit":
+        return _cmd_audit(args)
     if args.cmd == "render":
         return _cmd_render(args)
     if args.cmd == "plugins":

@@ -90,7 +90,7 @@ def repair_board_opens(
 
     # Stamp ALL existing tracks (at their actual widened widths) and vias as net-owned obstacles
     ex_tracks, ex_vias, _ = extract_existing_copper(work_pcb, eb)
-    stamp_copper_into_static(eb, eb.static, ex_tracks, ex_vias, cushion_mm=pad_q)
+    stamp_copper_into_static(eb, eb.static, ex_tracks, ex_vias, cushion_mm=pad_q, max_width_idx=0)
     existing_vias_nodes: Dict[str, List[int]] = defaultdict(list)
     for nn, vx, vy in ex_vias:
         if eb.net_ids.get(nn, -1) > 0:
@@ -98,6 +98,7 @@ def repair_board_opens(
             iy_v = max(0, min(eb.H - 1, int(round((vy - eb.y0_mm) / step_mm))))
             existing_vias_nodes[nn].append(iy_v * eb.W + ix_v)
 
+    any_modified = False
     with KernelHandle(
         eb.W, eb.H, L, eb.step_um, eb.clearance_um, eb.width_um,
         eb.via_od_um, eb.clearance_um, eb.static,
@@ -110,7 +111,11 @@ def repair_board_opens(
                 break
 
             b = k.LoadBoard(str(work_pcb))
-            net_by_name = {b.FindNet(i).GetNetname(): b.FindNet(i) for i in range(b.GetNetCount()) if b.FindNet(i)}
+            net_info = b.GetNetInfo() if hasattr(b, "GetNetInfo") else None
+            if net_info is not None and hasattr(net_info, "NetsByName"):
+                net_by_name = {str(nm): obj for nm, obj in net_info.NetsByName().items() if obj is not None}
+            else:
+                net_by_name = {b.FindNet(i).GetNetname(): b.FindNet(i) for i in range(b.GetNetCount()) if b.FindNet(i)}
             added_any = False
 
             # Prune any dangling vias keyed by (net_name, round(x, 3), round(y, 3))
@@ -151,8 +156,9 @@ def repair_board_opens(
                     seg.SetEnd(k.VECTOR2I(round(v_pt[0] * NM), round(v_pt[1] * NM)))
                     seg.SetWidth(round(w_mm * NM))
                     seg.SetLayer(eb.route_layer_ids[rli])
-                    seg.SetNet(_net_obj)
                     b.Add(seg)
+                    seg.SetNet(_net_obj)
+                    seg.SetNetCode(_net_obj.GetNetCode())
 
                 def add_via(vx: float, vy: float, _net_obj=net_obj) -> None:
                     v = k.PCB_VIA(b)
@@ -161,8 +167,9 @@ def repair_board_opens(
                     v.SetDrill(eb.via_drill_um * 1000)
                     v.SetViaType(k.VIATYPE_THROUGH)
                     v.SetLayerPair(k.F_Cu, k.B_Cu)
-                    v.SetNet(_net_obj)
                     b.Add(v)
+                    v.SetNet(_net_obj)
+                    v.SetNetCode(_net_obj.GetNetCode())
 
                 bridged = bridge_net_components(
                     b,
@@ -191,10 +198,11 @@ def repair_board_opens(
 
             if not added_any:
                 break
+            any_modified = True
             if not k.SaveBoard(str(work_pcb), b, True):
                 raise RuntimeError(f"KiCad SaveBoard failed for {work_pcb}")
-            _run_drc(work_pcb, out_dir / f"drc-repair-{rnd}.json", refill=True)
-            dr = _run_drc(work_pcb, out_dir / "drc-readonly.json", refill=False)
+            # Parse refilled DRC directly during intermediate rounds; run readonly once at end
+            dr = _run_drc(work_pcb, out_dir / f"drc-repair-{rnd}.json", refill=True)
             print(
                 f"  [repair r={rnd}] DRC: viol={len(dr.get('violations', []))} "
                 f"opens={len(dr.get('unconnected_items', []))} "
@@ -202,6 +210,9 @@ def repair_board_opens(
                 file=sys.stderr,
                 flush=True,
             )
+
+    if any_modified:
+        dr = _run_drc(work_pcb, out_dir / "drc-readonly.json", refill=False)
 
     return dr
 

@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
+import signal
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence
@@ -22,10 +23,10 @@ from slime.compat.specctra import (
     split_design_spec,
     write_ses,
 )
-from slime.compat.srj import route_srj
+from slime.compat.srj import _collect_warnings, result_to_srj_traces, srj_to_extracted_board
 from slime.config import VERSION
-from slime.io_utils import atomic_write_json
-from slime.route.config import InMemRouteResult, RouteConfig
+from slime.io_utils import atomic_write_bytes, atomic_write_json
+from slime.route.config import InMemRouteResult, RouteConfig, UnroutedNetFailure
 
 _REMOVED_FLAGS = frozenset({"-im", "-us", "-hr"})
 
@@ -62,8 +63,10 @@ Common options:
   --api_server.enabled=true|false             Launch local REST/SRJ/MCP HTTP server
   --gui.enabled=false                         Headless mode (always headless)
   --feature_flags.offline_mode=true           Offline mode (always offline)
-  --feature_flags.load_adjacent_files=true    Auto-load adjacent .rules/.kicad_pro/.kicad_dru/.kicad_pcb
+  --feature_flags.load_adjacent_files=true    Auto-load adjacent .kicad_pro/.kicad_pcb/.kicad_dru/.rules
   --slime.stitch-gnd                          Add DRC-safe GND return & pour stitching vias after routing
+  --slime.step-um=N                           Override routing grid pitch in microns
+  --slime.physarum=true|false                 Enable/disable 2-layer Physarum corridor guide
   --slime.strict-exit                         Exit 2 on DRC violations or unrouted nets
   --version                                   Print version and exit 0
   -help, --help, -h                           Show this help and exit 0
@@ -105,6 +108,8 @@ def parse_freerouting_args(argv: Sequence[str]) -> Dict[str, Any]:
         "api_server_auth": False,
         "strict_exit": False,
         "stitch_gnd": False,
+        "step_um": None,
+        "use_physarum": None,
         "load_adjacent_files": False,
         "lang": None,
         "host": None,
@@ -214,6 +219,10 @@ def parse_freerouting_args(argv: Sequence[str]) -> Dict[str, Any]:
             opts["strict_exit"] = _parse_bool(val if val is not None else "true")
         elif canon == "slime.stitch-gnd":
             opts["stitch_gnd"] = _parse_bool(val if val is not None else "true")
+        elif canon == "slime.step-um":
+            opts["step_um"] = int(val if val is not None else _next_val(key))
+        elif canon == "slime.physarum":
+            opts["use_physarum"] = _parse_bool(val if val is not None else "true")
         elif canon == "slime.flip-y":
             opts["flip_y"] = _parse_bool(val if val is not None else _next_val(key))
         elif canon == "feature_flags.load_adjacent_files":
@@ -241,11 +250,16 @@ def parse_freerouting_args(argv: Sequence[str]) -> Dict[str, Any]:
 def _build_route_config(opts: Dict[str, Any]) -> RouteConfig:
     overrides: Dict[str, Any] = {}
     if opts["max_passes"] is not None:
-        overrides["max_iters"] = max(0, int(opts["max_passes"]))
+        mp = int(opts["max_passes"])
+        overrides["max_iters"] = 250 if mp == 0 else max(1, mp)
     if opts["item_order_seed"] is not None:
         overrides["seed"] = int(opts["item_order_seed"])
     if opts["via_costs"] is not None:
         overrides["via_cost"] = max(0.0, float(opts["via_costs"]))
+    if opts["step_um"] is not None:
+        overrides["step_um"] = int(opts["step_um"])
+    if opts["use_physarum"] is not None:
+        overrides["use_physarum"] = bool(opts["use_physarum"])
     if opts["ignore_net_classes"]:
         overrides["ignore_net_classes"] = list(dict.fromkeys(opts["ignore_net_classes"]))
     if opts["drc"] is None:
@@ -397,8 +411,15 @@ def main(
     result: Optional[InMemRouteResult] = None
     drc_report: Optional[Dict[str, Any]] = None
     drc_summary: Optional[Dict[str, Any]] = None
+    pcb_board_stats: Optional[Dict[str, Any]] = None
     output_written = False
     out_path_str: Optional[str] = opts["do"]
+
+    prev_sigint = None
+    in_main_thread = threading.current_thread() is threading.main_thread()
+    if in_main_thread:
+        prev_sigint = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGINT, lambda _s, _f: cancel_event.set())
 
     try:
         kind = _detect_input_kind(main_path)
@@ -436,28 +457,31 @@ def main(
             srj_payload = json.loads(main_path.read_text(encoding="utf-8"))
             if "input_simple_route_json" in srj_payload and isinstance(srj_payload["input_simple_route_json"], dict):
                 srj_payload = srj_payload["input_simple_route_json"]
-            from slime.compat.srj import result_to_srj_traces, srj_to_extracted_board
-
+            srj_warnings = _collect_warnings(srj_payload)
             eb = srj_to_extracted_board(srj_payload, cfg)
-            if route_fn is None:
-                srj_out = route_srj(srj_payload, cfg, on_progress=on_progress, cancel_event=cancel_event)
-                result = InMemRouteResult(
-                    tracks=[],
-                    vias=[],
-                    route_layers=list(eb.route_layers),
-                    via_od_mm=eb.via_od_um / 1000.0,
-                    via_drill_mm=eb.via_drill_um / 1000.0,
-                    converged=bool(srj_out["stats"]["converged"]),
-                    cancelled=bool(srj_out["stats"]["cancelled"]),
-                    iterations=int(srj_out["stats"]["iterations"]),
-                    remaining_conflicts=int(srj_out["stats"]["remaining_conflicts"]),
-                )
-            else:
-                result = solver_fn(eb, cfg, on_progress=on_progress, cancel_event=cancel_event)
-                traces = result_to_srj_traces(result)
-                out_srj = dict(srj_payload)
-                out_srj["traces"] = traces
-                srj_out = {"output_simple_route_json": out_srj, "output_traces": traces, "stats": {}}
+            result = solver_fn(eb, cfg, on_progress=on_progress, cancel_event=cancel_event)
+            if opts["stitch_gnd"] and result is not None and not result.cancelled:
+                stitched = stitch_gnd_vias(eb, result)
+                if stitched:
+                    result.vias.extend(stitched)
+            traces = result_to_srj_traces(result)
+            out_srj = dict(srj_payload)
+            out_srj["traces"] = traces
+            srj_out = {
+                "output_simple_route_json": out_srj,
+                "output_traces": traces,
+                "stats": {
+                    "converged": result.converged,
+                    "cancelled": result.cancelled,
+                    "iterations": result.iterations,
+                    "remaining_conflicts": result.remaining_conflicts,
+                    "track_count": len(result.tracks),
+                    "via_count": len(result.vias),
+                    "unrouted_net_failures": [f.to_dict() for f in result.unrouted_net_failures],
+                    "timing_seconds": dict(result.timing_seconds),
+                    "warnings": srj_warnings,
+                },
+            }
 
             out_path = Path(opts["do"]) if opts["do"] else main_path.with_suffix(".routed.json")
             out_path_str = str(out_path)
@@ -474,43 +498,113 @@ def main(
 
             out_path = Path(opts["do"]) if opts["do"] else main_path.with_suffix(".routed.kicad_pcb")
             out_path_str = str(out_path)
-            out_dir = out_path.parent / f".slime_cli_{os.getpid()}"
-            summary = route_board(main_path, out_dir, cfg=cfg)
-            routed_files = sorted(out_dir.glob("*.routed.kicad_pcb"))
-            if not routed_files:
-                routed_files = sorted(out_dir.glob("*.kicad_pcb"))
-            if routed_files:
-                import shutil
+            # For native .kicad_pcb routing, enable DRC when requested OR when strict_exit needs real counts.
+            if opts["drc"] or opts["strict_exit"]:
+                cfg = RouteConfig.from_dict({**cfg.to_dict(), "run_drc": True})
+            with tempfile.TemporaryDirectory(prefix="slime-cli-") as tmpdir:
+                out_dir = Path(tmpdir) / "route"
+                summary = route_board(
+                    main_path,
+                    out_dir,
+                    cfg=cfg,
+                    on_progress=on_progress,
+                    cancel_event=cancel_event,
+                )
+                routed_src: Optional[Path] = None
+                if isinstance(summary, dict) and summary.get("routed_pcb"):
+                    cand = Path(str(summary["routed_pcb"]))
+                    if cand.is_file():
+                        routed_src = cand
+                if routed_src is None:
+                    routed_files = sorted(out_dir.glob("*.routed.kicad_pcb")) or sorted(out_dir.glob("*.kicad_pcb"))
+                    if routed_files:
+                        routed_src = routed_files[0]
+                if routed_src is not None:
+                    atomic_write_bytes(out_path, routed_src.read_bytes())
+                    output_written = out_path.is_file()
 
-                out_path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(routed_files[0], out_path)
-                output_written = out_path.is_file()
-            drc_obj = summary.get("drc") if isinstance(summary, dict) else None
-            if opts["drc"]:
-                if isinstance(drc_obj, dict) and "$schema" in drc_obj:
-                    drc_report = drc_obj
-                else:
-                    from slime._kicad import run_kicad_drc
+                drc_obj = summary.get("drc") if isinstance(summary, dict) else None
+                raw_failures = list(summary.get("unrouted_net_failures") or ()) if isinstance(summary, dict) else []
+                failures = [
+                    UnroutedNetFailure(**f) if isinstance(f, dict) else f
+                    for f in raw_failures
+                ]
+                pcb_board_stats = {
+                    "unrouted_connections": len(failures),
+                    "unrouted_net_failures": [f.to_dict() if hasattr(f, "to_dict") else f for f in failures],
+                    "track_count": int(drc_obj.get("emitted_tracks", 0)) if isinstance(drc_obj, dict) else 0,
+                    "via_count": int(drc_obj.get("emitted_vias", 0)) if isinstance(drc_obj, dict) else 0,
+                    "iterations": int(summary.get("negotiate_iters", 0)) if isinstance(summary, dict) else 0,
+                    "remaining_conflicts": int(summary.get("grid_final_conflicts", 0)) if isinstance(summary, dict) else 0,
+                    "converged": bool(summary.get("grid_solved_clean", False)) if isinstance(summary, dict) else False,
+                    "cancelled": bool(summary.get("cancelled", False)) if isinstance(summary, dict) else False,
+                }
 
-                    try:
-                        drc_report = run_kicad_drc(out_path, opts["drc"], refill_zones=True)
-                    except RuntimeError:
-                        drc_report = {
-                            "$schema": "https://schemas.kicad.org/drc.v1.json",
-                            "coordinate_units": "mm",
-                            "slime_version": VERSION,
-                            "source": str(out_path),
-                            "violations": [],
-                            "unconnected_items": [],
-                            "schematic_parity": [],
-                        }
+                # Reuse KiCad DRC JSON produced inside out_dir before tempdir cleanup
+                for drc_name in ("drc-readonly.json", "drc-refill2.json", "drc-refill1.json"):
+                    cand_drc = out_dir / drc_name
+                    if cand_drc.is_file():
+                        drc_report = json.loads(cand_drc.read_text(encoding="utf-8"))
+                        break
+
+                if drc_report is not None:
+                    drc_summary = summarize_drc_report(drc_report)
+                    if opts["drc"]:
                         atomic_write_json(opts["drc"], drc_report)
-                if not Path(opts["drc"]).is_file():
+                elif isinstance(drc_obj, dict) and not drc_obj.get("drc_skipped"):
+                    v_cnt = int(drc_obj.get("violations", 0))
+                    u_cnt = int(drc_obj.get("unconnected", 0))
+                    p_cnt = int(drc_obj.get("schematic_parity", 0))
+                    drc_summary = {
+                        "violation_count": v_cnt,
+                        "unconnected_count": u_cnt,
+                        "schematic_parity_count": p_cnt,
+                        "by_type": {},
+                        "clean": (v_cnt == 0 and u_cnt == 0 and p_cnt == 0),
+                    }
+                    if opts["drc"]:
+                        from slime._kicad import run_kicad_drc
+
+                        try:
+                            drc_report = run_kicad_drc(routed_src or out_path, opts["drc"], refill_zones=False)
+                            drc_summary = summarize_drc_report(drc_report)
+                        except RuntimeError:
+                            drc_report = {
+                                "$schema": "https://schemas.kicad.org/drc.v1.json",
+                                "coordinate_units": "mm",
+                                "slime_version": VERSION,
+                                "source": str(out_path),
+                                "violations": [],
+                                "unconnected_items": [],
+                                "schematic_parity": [],
+                            }
+                            atomic_write_json(opts["drc"], drc_report)
+                elif opts["drc"]:
+                    drc_report = {
+                        "$schema": "https://schemas.kicad.org/drc.v1.json",
+                        "coordinate_units": "mm",
+                        "slime_version": VERSION,
+                        "source": str(out_path),
+                        "violations": [],
+                        "unconnected_items": [],
+                        "schematic_parity": [],
+                    }
                     atomic_write_json(opts["drc"], drc_report)
-                drc_summary = summarize_drc_report(drc_report)
+                    drc_summary = summarize_drc_report(drc_report)
 
         duration_s = time.monotonic() - t0
-        status = "COMPLETED" if (result is None or result.converged) else ("CANCELLED" if result.cancelled else "PARTIAL")
+        if result is not None:
+            status = "COMPLETED" if result.converged else ("CANCELLED" if result.cancelled else "PARTIAL")
+        elif pcb_board_stats is not None:
+            if pcb_board_stats["cancelled"]:
+                status = "CANCELLED"
+            elif pcb_board_stats["converged"] and (drc_summary is None or drc_summary.get("clean", True)):
+                status = "COMPLETED"
+            else:
+                status = "PARTIAL"
+        else:
+            status = "COMPLETED"
+
         manifest = _result_manifest(
             status=status,
             duration_s=duration_s,
@@ -519,6 +613,8 @@ def main(
             result=result,
             drc_summary=drc_summary,
         )
+        if pcb_board_stats is not None:
+            manifest["board_statistics"] = pcb_board_stats
         if opts["result_json"]:
             atomic_write_json(opts["result_json"], manifest)
         if ndjson:
@@ -527,9 +623,21 @@ def main(
         if not output_written:
             return 1
         if opts["strict_exit"]:
-            v_cnt = drc_summary["violation_count"] if drc_summary else (result.remaining_conflicts if result else 0)
-            u_cnt = drc_summary["unconnected_count"] if drc_summary else (len(result.unrouted_net_failures) if result else 0)
-            if v_cnt > 0 or u_cnt > 0:
+            if drc_summary is not None:
+                v_cnt = int(drc_summary.get("violation_count", 0))
+                u_cnt = int(drc_summary.get("unconnected_count", 0))
+                p_cnt = int(drc_summary.get("schematic_parity_count", 0))
+            elif result is not None:
+                v_cnt = result.remaining_conflicts
+                u_cnt = len(result.unrouted_net_failures)
+                p_cnt = 0
+            elif pcb_board_stats is not None:
+                v_cnt = int(pcb_board_stats["remaining_conflicts"])
+                u_cnt = int(pcb_board_stats["unrouted_connections"])
+                p_cnt = 0
+            else:
+                v_cnt = u_cnt = p_cnt = 0
+            if v_cnt > 0 or u_cnt > 0 or p_cnt > 0:
                 return 2
         return 0
 
@@ -554,6 +662,9 @@ def main(
         else:
             print(f"error: {exc}", file=sys.stderr)
         return 1
+    finally:
+        if in_main_thread and prev_sigint is not None:
+            signal.signal(signal.SIGINT, prev_sigint)
 
 
 if __name__ == "__main__":

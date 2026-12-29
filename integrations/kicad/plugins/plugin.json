@@ -25,6 +25,15 @@
       "show-button": true,
       "entrypoint": "entry.py",
       "args": ["--action", "place"]
+    },
+    {
+      "identifier": "build_board",
+      "name": "Place & Route with Slime",
+      "description": "Run hands-off Physarum floorplanning, multi-layer autorouting, and self-healing in one atomic commit.",
+      "scopes": ["pcb"],
+      "show-button": true,
+      "entrypoint": "entry.py",
+      "args": ["--action", "build"]
     }
   ]
 }

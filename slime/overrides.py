@@ -29,6 +29,11 @@ from .model import (
     part_pads_at,
     transformed_poly,
 )
+from .spatial import detect_circle_center_nm
+
+_DEFAULT_CARDINAL_SET = frozenset({0.0, 90.0, 180.0, 270.0})
+_OCTILINEAR_ANGLES = (0.0, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0)
+_RADIAL_15_ANGLES = tuple(float(a) for a in range(0, 360, 15))
 
 # Backward-compatible alias for older callers/plugins
 _branch_refs = branch_refs
@@ -101,14 +106,19 @@ def _finite(values):
 
 
 def _keepout(d, face):
+    if not isinstance(d, Mapping):
+        raise ValueError(f"invalid keepout (expected object): {d!r}")
     xy = [d.get(key) for key in ("x0_mm", "y0_mm", "x1_mm", "y1_mm")]
     gap = d.get("gap_mm", 0.0)
-    if not d.get("id") or not _finite([*xy, gap]) or gap < 0:
+    if not isinstance(d.get("id"), str) or not d.get("id") or not _finite([*xy, gap]) or gap < 0:
         raise ValueError(f"invalid keepout: {d}")
     x0, y0, x1, y1 = (validate_kicad_nm(v * NM, f"keepout {d['id']}") for v in xy)
     if x0 >= x1 or y0 >= y1:
         raise ValueError(f"empty or reversed keepout: {d['id']}")
-    return ObstacleSpec(d["id"], face, sh.box(x0, y0, x1, y1), round(gap * NM), d.get("kind", "rule"))
+    kind = d.get("kind", "rule")
+    if not isinstance(kind, str) or not kind:
+        raise ValueError(f"invalid keepout kind: {d}")
+    return ObstacleSpec(d["id"], face, sh.box(x0, y0, x1, y1), round(gap * NM), kind)
 
 
 def _solver_options(config, opts):
@@ -213,6 +223,63 @@ def _rebase_obstacles(spec, board):
     return static_obs, promoted_rules
 
 
+def _rebase_moving_rules(spec: BoardSpec, board: BoardSpec) -> list[MovingRuleSpec]:
+    """Rebase existing moving-rule polygons when all owners moved together via pin/nudge/fix."""
+    out: list[MovingRuleSpec] = []
+    for mr in board.moving_rules:
+        if mr.owners and all(o in spec.parts and o in board.parts for o in mr.owners):
+            deltas = []
+            for o in mr.owners:
+                b_p = spec.parts[o]
+                a_p = board.parts[o]
+                deltas.append((a_p.x0_nm - b_p.x0_nm, a_p.y0_nm - b_p.y0_nm, norm_angle(a_p.ang0_deg - b_p.ang0_deg)))
+            if len(set(deltas)) == 1 and deltas[0] != (0, 0, 0.0):
+                dx, dy, da = deltas[0]
+                if mr.keep_angle_fixed or da == 0.0:
+                    poly = sh.affinity.translate(mr.poly0, dx, dy)
+                else:
+                    b0 = spec.parts[mr.owners[0]]
+                    a0 = board.parts[mr.owners[0]]
+                    poly = transformed_poly(
+                        mr.poly0, b0.x0_nm, b0.y0_nm, b0.ang0_deg, a0.x0_nm, a0.y0_nm, a0.ang0_deg
+                    )
+                mr = replace(mr, poly0=poly)
+        out.append(mr)
+    return out
+
+
+def _expand_angles_for_mode(board: BoardSpec, cfg: SlimeConfig, opts: BoardOverrides) -> SlimeConfig:
+    """Keep Python PartSpec.allowed_angles in lockstep with C++ octilinear/radial_rim angle expansion."""
+    mode = cfg.angle_mode
+    if mode not in ("octilinear", "radial_rim", 1, 2):
+        return cfg
+    is_radial = mode in ("radial_rim", 2)
+    if is_radial and cfg.circle_center_nm is None:
+        detected = detect_circle_center_nm(board.edge_poly)
+        if detected is not None:
+            cfg = replace(cfg, circle_center_nm=detected)
+    extra_fixed: list[float] = []
+    if is_radial:
+        for p in board.parts.values():
+            if p.fixed and not p.ref.startswith("OPP_"):
+                base = norm_angle(p.ang0_deg)
+                for off in (0.0, 90.0, 180.0, 270.0):
+                    extra_fixed.append(norm_angle(base + off))
+    radial_2p = tuple(dict.fromkeys((*_RADIAL_15_ANGLES, *_OCTILINEAR_ANGLES, *extra_fixed)))
+    for ref, part in list(board.parts.items()):
+        if part.fixed or not part.can_rotate or ref in opts.allowed_angles:
+            continue
+        cur_set = {norm_angle(a) for a in part.allowed_angles}
+        if cur_set != _DEFAULT_CARDINAL_SET:
+            continue
+        if is_radial:
+            expanded = radial_2p if part.is_two_pin else _OCTILINEAR_ANGLES
+            board.parts[ref] = replace(part, allowed_angles=expanded)
+        elif part.is_two_pin:
+            board.parts[ref] = replace(part, allowed_angles=_OCTILINEAR_ANGLES)
+    return cfg
+
+
 def apply_overrides(
     spec: BoardSpec,
     config: SlimeConfig,
@@ -239,13 +306,13 @@ def apply_overrides(
             part = replace(part, fixed=False, can_rotate=True)
         if ref in opts.allowed_angles:
             angles = opts.allowed_angles[ref]
-            if not angles or not _finite(angles):
+            if not isinstance(angles, (list, tuple)) or not angles or not _finite(angles):
                 raise ValueError(f"{ref}: expected nonempty finite allowed_angles")
             part = replace(part, allowed_angles=tuple(angles), can_rotate=not part.fixed)
         if ref in opts.pin_poses or ref in opts.nudge_mm:
             absolute = ref in opts.pin_poses
             values = (opts.pin_poses if absolute else opts.nudge_mm)[ref]
-            if len(values) != 3 or not _finite(values):
+            if not isinstance(values, (list, tuple)) or len(values) != 3 or not _finite(values):
                 raise ValueError(f"{ref}: expected [x_mm, y_mm, ang_deg]")
             x, y, angle = values
             origin = Pose(0, 0, 0.0) if absolute else base
@@ -258,11 +325,13 @@ def apply_overrides(
         if warm is not None:
             warm[ref] = _native(part) if part.fixed else base
         board.parts[ref] = part
+    board.moving_rules = _rebase_moving_rules(spec, board)
     static_obs, promoted_rules = _rebase_obstacles(spec, board)
     board.obstacles = static_obs
     board.obstacles.extend(_keepout(d, spec.face) for d in opts.extra_keepouts)
     if promoted_rules:
         board.moving_rules.extend(promoted_rules)
+    cfg = _expand_angles_for_mode(board, cfg, opts)
     # Only incremental SL01 requests may carry a warm pose map.
     cfg = replace(cfg, warm_poses=warm if cfg.dirty_parts else None)
     return board, cfg, warm
@@ -360,7 +429,7 @@ def diagnose_result(spec: BoardSpec, result: SlimeResult, *, top_k: int = 5) -> 
     candidates = {r for b in branches for r in branch_refs(spec, b.branch_id)}
     for pair in tight:
         candidates.update((pair["ref_a"], pair["ref_b"]))
-    dirty = sorted(r for r in candidates if not spec.parts[r].fixed)
+    dirty = sorted(r for r in candidates if r in spec.parts and not spec.parts[r].fixed)
     hint = (
         "Replay with poses.json and edit dirty_parts to choose what can move. "
         "pin_poses: [x_mm, y_mm, degrees]; nudge_mm: [dx_mm, dy_mm, delta_degrees]. "

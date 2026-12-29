@@ -394,7 +394,7 @@ void cache_static(const BoardData& b, StaticEnv& e) {
 } // namespace
 
 namespace detail {
-// Private to rf_geom/rf_router. Placement samples cell centers; routing samples grid nodes.
+// Private to slime_geom/slime_router. Placement samples cell centers; routing samples grid nodes.
 void static_mask(const BoardData& b, int64_t step, bool routing, int64_t& x0, int64_t& y0,
                  int& nx, int& ny, std::vector<uint8_t>& grid) {
     if (step <= 0) throw std::invalid_argument("invalid grid step");
@@ -423,8 +423,8 @@ void static_mask(const BoardData& b, int64_t step, bool routing, int64_t& x0, in
         for (size_t i = 0; i < size_t(nx)*ny; ++i) grid[i] &= !inside[i];
     }
     for (const auto& o : b.obstacles) {
-        if (routing && o.kind != "drill" && o.kind != "antenna" && o.kind != "cord" &&
-            o.kind != "cut" && o.kind != "flange") continue;
+        if (routing && o.kind != "drill" && o.kind != "rule" && o.kind != "service" &&
+            o.kind != "antenna" && o.kind != "cord" && o.kind != "cut" && o.kind != "flange") continue;
         if (o.gap_nm < 0 || o.gap_nm > proto::kMaxGapNm)
             throw std::invalid_argument("invalid obstacle gap_nm");
         raster(grid,nx,ny,sx,sy,step,o.poly,routing ? std::max<int64_t>(o.gap_nm,200000) : o.gap_nm+10000);
@@ -547,7 +547,12 @@ std::string validate(const BoardData& b, const StaticEnv& env, const std::vector
             if (moved(p,c.pose)) return "fixed_moved:"+p.ref;
             continue;
         }
-        if (!p.can_rotate && norm_angle(c.pose.ang_deg) != norm_angle(p.ang0_deg)) return "forbidden_rotation:"+p.ref;
+        const double ang_norm = norm_angle(c.pose.ang_deg);
+        if (!p.can_rotate && ang_norm != norm_angle(p.ang0_deg)) return "forbidden_rotation:"+p.ref;
+        if (!p.allowed_angles.empty() &&
+            std::none_of(p.allowed_angles.begin(), p.allowed_angles.end(),
+                         [&](double a) { return norm_angle(a) == ang_norm; }))
+            return "forbidden_angle:"+p.ref;
         c.court = part_court_at(p,c.pose);
         if (!poly_covers_poly(allowed,c.court)) return "outside_allowed:"+p.ref;
         for (size_t i = 0; i < env.obs_polys.size(); ++i) {
@@ -596,6 +601,7 @@ std::string validate(const BoardData& b, const StaticEnv& env, const std::vector
         const auto& owners = r.owner_part_ids;
         if (owners.empty()) return "moving_rule_shear:"+r.id;
         bool have = false;
+        int first_owner = -1;
         Pose delta;
         for (int i : owners) {
             if (i < 0 || i >= n) return "invalid_rule_owner:"+r.id;
@@ -608,12 +614,21 @@ std::string validate(const BoardData& b, const StaticEnv& env, const std::vector
             }
             if (have && (d.x_nm != delta.x_nm || d.y_nm != delta.y_nm || d.ang_deg != delta.ang_deg))
                 return "moving_rule_shear:"+r.id;
+            if (!have) first_owner = i;
             delta = d;
             have = true;
         }
         if (!have) continue;
         if (r.keep_angle_fixed && delta.ang_deg != 0) return "moving_rule_rotated:"+r.id;
-        const Poly mp = transform_poly(r.poly0,0,0,0,delta.x_nm,delta.y_nm,0);
+        Poly mp;
+        if (r.keep_angle_fixed || delta.ang_deg == 0.0) {
+            mp = transform_poly(r.poly0,0,0,0,delta.x_nm,delta.y_nm,0);
+        } else {
+            const auto& p0 = b.parts[first_owner];
+            const Pose q0 = p0.fixed ? Pose{p0.x0_nm, p0.y0_nm, p0.ang0_deg}
+                                     : (index[first_owner] >= 0 ? group[index[first_owner]].pose : poses[first_owner]);
+            mp = transform_poly(r.poly0,p0.x0_nm,p0.y0_nm,p0.ang0_deg,q0.x_nm,q0.y_nm,q0.ang_deg);
+        }
         if (!poly_covers_poly(b.edge_polys,mp)) return "moving_rule_outside_edge:"+r.id;
         for (const auto& ob : b.obstacles) {
             if (ob.kind != "drill" && ob.kind != "rule" && ob.kind != "service") continue;
@@ -621,7 +636,8 @@ std::string validate(const BoardData& b, const StaticEnv& env, const std::vector
         }
         for (int i = 0; i < n; ++i) {
             if (!active(i) || std::find(owners.begin(),owners.end(),i) != owners.end()) continue;
-            if (b.parts[i].ref.starts_with("OPP_")) continue;
+            // SL01 does not serialize per-part face; opposite-face virtual anchors use OPP_ + empty court.
+            if (b.parts[i].ref.starts_with("OPP_") || court(i).outer.empty()) continue;
             if (too_close(mp,court(i),r.gap_nm)) return "moving_rule_court:"+r.id+":"+b.parts[i].ref;
         }
     }

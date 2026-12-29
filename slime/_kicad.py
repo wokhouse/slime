@@ -1,9 +1,11 @@
 """Centralized lazy KiCad SWIG `pcbnew`, `kicad-cli`, geometry, and S-expression helpers."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 from typing import Any
@@ -12,6 +14,23 @@ import shapely as sh
 from shapely import Polygon, union_all
 
 from slime.config import NM, resolve_kicad_cli
+
+_SEXPR_OUTSIDE_RE = re.compile(r'[()";]')
+_SEXPR_STR_RE = re.compile(r'["\\]')
+_ATOM_END_RE = re.compile(r'[\s()"]')
+
+
+def quote_kicad_sexpr_str(value: str) -> str:
+    """Return a KiCad S-expression double-quoted string with exact backslash escaping."""
+    escaped = (
+        str(value)
+        .replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
+        .replace("\t", "\\t")
+    )
+    return f'"{escaped}"'
 
 
 def pcbnew():
@@ -87,9 +106,23 @@ def run_kicad_drc(
     schematic_parity: bool = True,
     all_track_errors: bool = True,
     timeout_s: float = 120.0,
+    readonly_verify: bool = False,
 ) -> dict[str, Any]:
-    """Run `kicad-cli pcb drc` with isolated config/temp dirs and return parsed JSON."""
+    """Run `kicad-cli pcb drc` with isolated config/temp dirs and return parsed JSON.
+
+    When `readonly_verify=True` (requires `save_board=False`), hashes `pcb_path` before and
+    after invoking `kicad-cli` and raises `RuntimeError` if the board file was modified.
+    """
     pcb = Path(pcb_path)
+    if not pcb.is_file():
+        raise FileNotFoundError(f"Board file not found: {pcb}")
+    if timeout_s <= 0:
+        raise ValueError(f"timeout_s must be positive, got {timeout_s!r}")
+    if readonly_verify and save_board:
+        raise ValueError("readonly_verify=True cannot be combined with save_board=True")
+
+    before_sha256 = hashlib.sha256(pcb.read_bytes()).digest() if readonly_verify else None
+
     out = Path(out_json)
     out.parent.mkdir(parents=True, exist_ok=True)
 
@@ -130,87 +163,130 @@ def run_kicad_drc(
             raise RuntimeError(f"kicad-cli not found at {cli}") from exc
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError(f"kicad-cli pcb drc timed out after {timeout_s}s") from exc
+        except OSError as exc:
+            raise RuntimeError(f"Failed to launch kicad-cli at {cli}: {exc}") from exc
 
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip()
         raise RuntimeError(f"kicad-cli pcb drc failed (exit {proc.returncode}): {err}")
     if not out.is_file():
         raise RuntimeError(f"kicad-cli pcb drc succeeded without writing {out}")
-    return json.loads(out.read_text(encoding="utf-8"))
+    if before_sha256 is not None:
+        after_sha256 = hashlib.sha256(pcb.read_bytes()).digest()
+        if after_sha256 != before_sha256:
+            raise RuntimeError(f"kicad-cli pcb drc unexpectedly modified read-only board {pcb}")
+    try:
+        parsed = json.loads(out.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"kicad-cli pcb drc wrote unreadable JSON to {out}: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise RuntimeError(f"kicad-cli pcb drc output at {out} is not a JSON object")
+    return parsed
 
 
 # --- Quote- & paren-aware KiCad S-expression utilities ---
 
 
+def _skip_string_literal(text: str, pos: int) -> int:
+    """Advance `pos` (just after an opening `\"`) to the index right after the matching closing `\"`."""
+    n = len(text)
+    while pos < n:
+        m = _SEXPR_STR_RE.search(text, pos)
+        if m is None:
+            return n
+        if text[m.start()] == "\\":
+            pos = m.end() + 1
+        else:
+            return m.end()
+    return n
+
+
+def _extract_head_token(text: str, open_idx: int, limit: int) -> str:
+    """Extract the unquoted or quoted head token immediately following `(` at `open_idx`."""
+    j = open_idx + 1
+    while j < limit and text[j].isspace():
+        j += 1
+    if j >= limit:
+        return ""
+    if text[j] == '"':
+        end_q = _skip_string_literal(text, j + 1)
+        return text[j + 1 : max(j + 1, end_q - 1)]
+    m = _ATOM_END_RE.search(text, j, limit)
+    k = m.start() if m is not None else limit
+    return text[j:k]
+
+
+def _find_root_open_paren(text: str) -> int:
+    """Find the opening `(` of the root S-expression form, skipping whitespace and `;` comments."""
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch == "(":
+            return i
+        if ch == ";":
+            nl = text.find("\n", i + 1)
+            i = n if nl < 0 else nl + 1
+            continue
+        i += 1
+    return -1
+
+
 def iter_top_level_sexpr_spans(text: str) -> list[tuple[str, int, int]]:
     """Return `(head_token, start_idx, end_idx)` for direct children of the root `(kicad_pcb ...)` form.
 
-    Handles quoted strings with backslash escapes and arbitrary whitespace/indentation/CRLF.
+    Handles quoted strings with backslash escapes, `;` line comments, and arbitrary whitespace/CRLF.
     """
     n = len(text)
-    i = 0
-    # Find opening '(' of root form
-    while i < n and text[i] != "(":
-        i += 1
-    if i >= n:
+    root_open = _find_root_open_paren(text)
+    if root_open < 0:
         return []
-    i += 1  # step inside root
+    pos = root_open + 1
 
     # Skip root head atom (e.g. kicad_pcb)
-    while i < n and text[i].isspace():
-        i += 1
-    while i < n and not text[i].isspace() and text[i] not in "()":
-        i += 1
+    while pos < n and text[pos].isspace():
+        pos += 1
+    if pos < n and text[pos] == '"':
+        pos = _skip_string_literal(text, pos + 1)
+    else:
+        m_atom = _ATOM_END_RE.search(text, pos)
+        pos = m_atom.start() if m_atom is not None else n
 
     spans: list[tuple[str, int, int]] = []
-    in_str = False
-    escaped = False
     depth = 1
     child_start = -1
 
-    while i < n:
-        ch = text[i]
-        if in_str:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_str = False
-            i += 1
-            continue
-
+    while pos < n:
+        m = _SEXPR_OUTSIDE_RE.search(text, pos)
+        if m is None:
+            break
+        idx = m.start()
+        ch = text[idx]
         if ch == '"':
-            in_str = True
-            i += 1
+            pos = _skip_string_literal(text, idx + 1)
             continue
-
+        if ch == ";":
+            if idx == 0 or text[idx - 1].isspace():
+                nl = text.find("\n", idx + 1)
+                pos = n if nl < 0 else nl + 1
+            else:
+                pos = idx + 1
+            continue
         if ch == "(":
             depth += 1
             if depth == 2:
-                child_start = i
-            i += 1
+                child_start = idx
+            pos = idx + 1
             continue
-
-        if ch == ")":
-            if depth == 2 and child_start >= 0:
-                end = i + 1
-                # Extract head token right after '('
-                j = child_start + 1
-                while j < end and text[j].isspace():
-                    j += 1
-                k = j
-                while k < end and not text[k].isspace() and text[k] not in "()":
-                    k += 1
-                spans.append((text[j:k], child_start, end))
-                child_start = -1
-            depth -= 1
-            if depth <= 0:
-                break
-            i += 1
-            continue
-
-        i += 1
+        # ch == ")"
+        if depth == 2 and child_start >= 0:
+            end = idx + 1
+            spans.append((_extract_head_token(text, child_start, end), child_start, end))
+            child_start = -1
+        depth -= 1
+        if depth <= 0:
+            break
+        pos = idx + 1
 
     return spans
 
@@ -222,59 +298,51 @@ def _strip_subforms(block: str, drop_heads: frozenset[str]) -> str:
         return block
     out: list[str] = []
     last = 0
-    i = 1
-    in_str = False
-    escaped = False
+    pos = 1
     depth = 1
     child_start = -1
 
-    while i < n:
-        ch = block[i]
-        if in_str:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_str = False
-            i += 1
-            continue
+    while pos < n:
+        m = _SEXPR_OUTSIDE_RE.search(block, pos)
+        if m is None:
+            break
+        idx = m.start()
+        ch = block[idx]
         if ch == '"':
-            in_str = True
-            i += 1
+            pos = _skip_string_literal(block, idx + 1)
+            continue
+        if ch == ";":
+            if idx == 0 or block[idx - 1].isspace():
+                nl = block.find("\n", idx + 1)
+                pos = n if nl < 0 else nl + 1
+            else:
+                pos = idx + 1
             continue
         if ch == "(":
             depth += 1
             if depth == 2:
-                child_start = i
-            i += 1
+                child_start = idx
+            pos = idx + 1
             continue
-        if ch == ")":
-            if depth == 2 and child_start >= 0:
-                end = i + 1
-                j = child_start + 1
-                while j < end and block[j].isspace():
-                    j += 1
-                k = j
-                while k < end and not block[k].isspace() and block[k] not in "()":
-                    k += 1
-                head = block[j:k]
-                if head in drop_heads:
-                    # Also trim leading spaces/tabs on the same line
-                    cut_start = child_start
-                    while cut_start > last and block[cut_start - 1] in " \t":
+        # ch == ")"
+        if depth == 2 and child_start >= 0:
+            end = idx + 1
+            head = _extract_head_token(block, child_start, end)
+            if head in drop_heads:
+                cut_start = child_start
+                while cut_start > last and block[cut_start - 1] in " \t":
+                    cut_start -= 1
+                if cut_start > last and block[cut_start - 1] == "\n":
+                    cut_start -= 1
+                    if cut_start > last and block[cut_start - 1] == "\r":
                         cut_start -= 1
-                    if cut_start > last and block[cut_start - 1] == "\n":
-                        cut_start -= 1
-                        if cut_start > last and block[cut_start - 1] == "\r":
-                            cut_start -= 1
-                    out.append(block[last:cut_start])
-                    last = end
-                child_start = -1
-            depth -= 1
-            i += 1
-            continue
-        i += 1
+                out.append(block[last:cut_start])
+                last = end
+            child_start = -1
+        depth -= 1
+        if depth <= 0:
+            break
+        pos = idx + 1
 
     out.append(block[last:])
     return "".join(out)
@@ -283,45 +351,35 @@ def _strip_subforms(block: str, drop_heads: frozenset[str]) -> str:
 def _has_direct_child(block: str, head_name: str) -> bool:
     """Return True if S-expression `block` has a direct child form `(head_name ...)`."""
     n = len(block)
-    i = 1
-    in_str = False
-    escaped = False
+    pos = 1
     depth = 1
-    while i < n:
-        ch = block[i]
-        if in_str:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_str = False
-            i += 1
-            continue
+    while pos < n:
+        m = _SEXPR_OUTSIDE_RE.search(block, pos)
+        if m is None:
+            break
+        idx = m.start()
+        ch = block[idx]
         if ch == '"':
-            in_str = True
-            i += 1
+            pos = _skip_string_literal(block, idx + 1)
+            continue
+        if ch == ";":
+            if idx == 0 or block[idx - 1].isspace():
+                nl = block.find("\n", idx + 1)
+                pos = n if nl < 0 else nl + 1
+            else:
+                pos = idx + 1
             continue
         if ch == "(":
             depth += 1
-            if depth == 2:
-                j = i + 1
-                while j < n and block[j].isspace():
-                    j += 1
-                k = j
-                while k < n and not block[k].isspace() and block[k] not in "()":
-                    k += 1
-                if block[j:k] == head_name:
-                    return True
-            i += 1
+            if depth == 2 and _extract_head_token(block, idx, n) == head_name:
+                return True
+            pos = idx + 1
             continue
-        if ch == ")":
-            depth -= 1
-            if depth <= 0:
-                break
-            i += 1
-            continue
-        i += 1
+        # ch == ")"
+        depth -= 1
+        if depth <= 0:
+            break
+        pos = idx + 1
     return False
 
 
@@ -370,41 +428,38 @@ def append_kicad_zones_sexpr(text: str, zone_blocks: list[str]) -> str:
     """Insert `(zone ...)` blocks immediately before the root `(kicad_pcb ...)` closing paren."""
     if not zone_blocks:
         return text
-    # Find the exact closing ')' of the root form, ignoring trailing comments/whitespace
     n = len(text)
-    i = 0
-    while i < n and text[i] != "(":
-        i += 1
-    if i >= n:
+    root_open = _find_root_open_paren(text)
+    if root_open < 0:
         raise ValueError("Not a valid KiCad S-expression file (missing root '(')")
 
-    in_str = False
-    escaped = False
+    pos = root_open
     depth = 0
     root_end = -1
-    while i < n:
-        ch = text[i]
-        if in_str:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_str = False
-            i += 1
-            continue
+    while pos < n:
+        m = _SEXPR_OUTSIDE_RE.search(text, pos)
+        if m is None:
+            break
+        idx = m.start()
+        ch = text[idx]
         if ch == '"':
-            in_str = True
-            i += 1
+            pos = _skip_string_literal(text, idx + 1)
+            continue
+        if ch == ";":
+            if idx == 0 or text[idx - 1].isspace():
+                nl = text.find("\n", idx + 1)
+                pos = n if nl < 0 else nl + 1
+            else:
+                pos = idx + 1
             continue
         if ch == "(":
             depth += 1
-        elif ch == ")":
+        else:
             depth -= 1
             if depth == 0:
-                root_end = i
+                root_end = idx
                 break
-        i += 1
+        pos = idx + 1
     if root_end < 0:
         raise ValueError("Unbalanced parentheses in KiCad S-expression file")
 

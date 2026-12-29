@@ -127,19 +127,27 @@ def _templates_pair_legal(
                     return False
     # Check copper clearance only for pad bboxes that could come within copper_gap_nm!
     cg = spec.copper_gap_nm
-    for _r1, n1, p1 in t1.rel_pads:
-        x0, y0, x1, y1 = p1.bounds
-        ax0, ay0, ax1, ay1 = x0 + o1[0], y0 + o1[1], x1 + o1[0], y1 + o1[1]
-        if ax1 + cg < b2[0] or ax0 - cg > b2[2] or ay1 + cg < b2[1] or ay0 - cg > b2[3]:
+    pb1 = t1.rel_pad_bounds if len(t1.rel_pad_bounds) == len(t1.rel_pads) else None
+    pb2 = t2.rel_pad_bounds if len(t2.rel_pad_bounds) == len(t2.rel_pads) else None
+    o1x, o1y = o1
+    o2x, o2y = o2
+    b2x0, b2y0, b2x1, b2y1 = b2
+    for i1, (_r1, n1, p1) in enumerate(t1.rel_pads):
+        x0, y0, x1, y1 = pb1[i1] if pb1 is not None else p1.bounds
+        ax0, ay0, ax1, ay1 = x0 + o1x, y0 + o1y, x1 + o1x, y1 + o1y
+        if ax1 + cg < b2x0 or ax0 - cg > b2x1 or ay1 + cg < b2y0 or ay0 - cg > b2y1:
             continue
-        for _r2, n2, p2 in t2.rel_pads:
+        tp1 = None
+        for i2, (_r2, n2, p2) in enumerate(t2.rel_pads):
             if n1 and n1 == n2:
                 continue
-            u0, v0, u1, v1 = p2.bounds
-            dx = max(0.0, max(ax0 - (u1 + o2[0]), (u0 + o2[0]) - ax1))
-            dy = max(0.0, max(ay0 - (v1 + o2[1]), (v0 + o2[1]) - ay1))
+            u0, v0, u1, v1 = pb2[i2] if pb2 is not None else p2.bounds
+            dx = max(0.0, max(ax0 - (u1 + o2x), (u0 + o2x) - ax1))
+            dy = max(0.0, max(ay0 - (v1 + o2y), (v0 + o2y) - ay1))
             if dx * dx + dy * dy < cg * cg:
-                if translate(p1, o1[0], o1[1]).distance(translate(p2, o2[0], o2[1])) < cg - 1:
+                if tp1 is None:
+                    tp1 = translate(p1, o1x, o1y)
+                if tp1.distance(translate(p2, o2x, o2y)) < cg - 1:
                     return False
     return True
 
@@ -168,8 +176,23 @@ def _fast_state_energy(
     weights: Dict[str, float],
 ) -> Tuple[float, Dict[str, float]]:
     """Fast unified Electrical + Architectural Craft energy (sub-millisecond per state!)."""
-    # 1. Compute all pad coordinates for moved parts
-    poses = _build_poses(spec, modules, state)
+    # 1. Compute all pad coordinates directly from cached template relative pad centers (O(1) per pad!)
+    mov_pad_xy: Dict[Tuple[str, str], Tuple[int, int]] = {}
+    poses_fallback: Optional[Dict[str, Pose]] = None
+    for m in modules:
+        tpl, (ox, oy) = state[m.id]
+        if tpl.rel_pad_xy:
+            for key, (rx, ry) in tpl.rel_pad_xy.items():
+                mov_pad_xy[key] = (ox + rx, oy + ry)
+        else:
+            if poses_fallback is None:
+                poses_fallback = _build_poses(spec, modules, state)
+            for r in m.members:
+                part = spec.parts[r]
+                q = poses_fallback[r]
+                for pd in part.pads:
+                    mov_pad_xy.setdefault((r, pd.num), part_pad_xy_at(part, pd, q))
+
     # Tiered wirelength
     e_local = 0.0
     e_bus = 0.0
@@ -178,13 +201,10 @@ def _fast_state_energy(
         xs = []
         ys = []
         for r, pnum in net.pins:
-            if r not in spec.parts:
-                continue
-            if spec.parts[r].fixed:
-                xy = fixed_pad_xy.get((r, pnum))
-            else:
-                pd = pad_lookup.get((r, pnum))
-                xy = part_pad_xy_at(spec.parts[r], pd, poses[r]) if pd is not None else None
+            key = (r, pnum)
+            xy = fixed_pad_xy.get(key)
+            if xy is None:
+                xy = mov_pad_xy.get(key)
             if xy is not None:
                 xs.append(xy[0])
                 ys.append(xy[1])
@@ -262,13 +282,17 @@ def _fast_state_energy(
         if nearest_d < target_avenue_nm:
             avenue_pen += (target_avenue_nm - nearest_d) / NM
 
-    # (c) Symmetry balance gently around symmetry axis if defined
+    # (c) Symmetry balance gently around symmetry axis/axes if defined
     sym_pen = 0.0
-    if spec.symmetry_x_nm is not None and boxes:
+    if (spec.symmetry_x_nm is not None or spec.symmetry_y_nm is not None) and boxes:
         total_area = sum((b[2] - b[0]) * (b[3] - b[1]) for b in boxes)
         if total_area > 0:
-            mean_x = sum(((b[0] + b[2]) / 2.0) * (b[2] - b[0]) * (b[3] - b[1]) for b in boxes) / total_area
-            sym_pen = abs(mean_x - spec.symmetry_x_nm) / NM
+            if spec.symmetry_x_nm is not None:
+                mean_x = sum(((b[0] + b[2]) / 2.0) * (b[2] - b[0]) * (b[3] - b[1]) for b in boxes) / total_area
+                sym_pen += abs(mean_x - spec.symmetry_x_nm) / NM
+            if spec.symmetry_y_nm is not None:
+                mean_y = sum(((b[1] + b[3]) / 2.0) * (b[2] - b[0]) * (b[3] - b[1]) for b in boxes) / total_area
+                sym_pen += abs(mean_y - spec.symmetry_y_nm) / NM
 
     total = (
         weights["local"] * e_local
@@ -422,8 +446,9 @@ def _find_initial_feasible_state_dual_sat(
             )
             best_choice = None
             best_key = math.inf
+            placed_integral = env.build_dynamic_integral(placed_boxes, spec.gap_nm)
             for tpl in tpls[:14]:
-                free_xy = env.find_all_free_origins_dual_sat(tpl, placed_boxes, spec.gap_nm)
+                free_xy = env.find_all_free_origins_from_integral(tpl, placed_integral)
                 if len(free_xy) == 0:
                     continue
                 cx = free_xy[:, 0] + tpl.width_nm * 0.5
@@ -459,8 +484,9 @@ def _find_initial_feasible_state_dual_sat(
             evicted = False
             for victim in peers_by_dist[:6]:
                 sub_boxes = _placed_sub_boxes(v for om, v in placed.items() if om != victim)
+                sub_integral = env.build_dynamic_integral(sub_boxes, spec.gap_nm)
                 for tpl in tpls[:8]:
-                    free_xy = env.find_all_free_origins_dual_sat(tpl, sub_boxes, spec.gap_nm)
+                    free_xy = env.find_all_free_origins_from_integral(tpl, sub_integral)
                     if len(free_xy) == 0:
                         continue
                     cx = free_xy[:, 0] + tpl.width_nm * 0.5
@@ -552,7 +578,7 @@ def _eval_full_state(
     """Evaluate exact energy including ratsnest crossings and branch detours."""
     fe, _ = _fast_state_energy(spec, modules, state, pad_lookup, fixed_pad_xy, spec.datum_x_nm, spec.datum_y_nm, w)
     ps = _build_poses(spec, modules, state)
-    cr = count_ratsnest_crossings(spec, ps)
+    cr = count_ratsnest_crossings(spec, ps, pad_lookup=pad_lookup)
     det = 0.0
     if router is not None:
         dr = router.evaluate_branches(ps, branches)
@@ -574,6 +600,10 @@ def _propose_single_module_move(
     pad_lookup: Dict[Tuple[str, str], PadSpec],
     cur_state: Dict[str, Tuple[MacroTemplate, Tuple[int, int]]],
     rng: random.Random,
+    *,
+    mod_ext_pins: Optional[Dict[str, List[Tuple[str, str]]]] = None,
+    fixed_pad_xy: Optional[Dict[Tuple[str, str], Tuple[int, int]]] = None,
+    ref_to_mod: Optional[Dict[str, str]] = None,
 ) -> Optional[Dict[str, Tuple[MacroTemplate, Tuple[int, int]]]]:
     """Lift one module and query all exact 0.25 mm free spots on the full face."""
     mid = rng.choice(mod_ids)
@@ -588,24 +618,48 @@ def _propose_single_module_move(
     if len(templates_by_mod[mid]) > 1:
         cand_tpls.extend(rng.sample(templates_by_mod[mid], min(2, len(templates_by_mod[mid]))))
     tx, ty = targets[mid]
-    mset = set(mod_by_id[mid].members)
-    cur_poses = _build_poses(spec, modules, cur_state)
-    n_xs, n_ys = [], []
-    for net in spec.nets:
-        if any(r in mset for r, _ in net.pins):
-            for r, pnum in net.pins:
-                if r not in mset and r in spec.parts:
-                    pd = pad_lookup.get((r, pnum))
-                    if pd is not None:
-                        px, py = part_pad_xy_at(spec.parts[r], pd, cur_poses[r])
-                        n_xs.append(px)
-                        n_ys.append(py)
+    n_xs: List[float] = []
+    n_ys: List[float] = []
+    if mod_ext_pins is not None and fixed_pad_xy is not None and ref_to_mod is not None:
+        for r, pnum in mod_ext_pins.get(mid, ()):
+            xy = fixed_pad_xy.get((r, pnum))
+            if xy is not None:
+                n_xs.append(xy[0])
+                n_ys.append(xy[1])
+            else:
+                omid = ref_to_mod.get(r)
+                if omid is not None and omid in cur_state:
+                    otpl, (oox, ooy) = cur_state[omid]
+                    rxy = otpl.rel_pad_xy.get((r, pnum))
+                    if rxy is not None:
+                        n_xs.append(oox + rxy[0])
+                        n_ys.append(ooy + rxy[1])
+                    else:
+                        pd = pad_lookup.get((r, pnum))
+                        if pd is not None:
+                            rp = otpl.rel_poses[r]
+                            px, py = part_pad_xy_at(spec.parts[r], pd, Pose(oox + rp.x_nm, ooy + rp.y_nm, rp.ang_deg))
+                            n_xs.append(px)
+                            n_ys.append(py)
+    else:
+        mset = set(mod_by_id[mid].members)
+        cur_poses = _build_poses(spec, modules, cur_state)
+        for net in spec.nets:
+            if any(r in mset for r, _ in net.pins):
+                for r, pnum in net.pins:
+                    if r not in mset and r in spec.parts:
+                        pd = pad_lookup.get((r, pnum))
+                        if pd is not None:
+                            px, py = part_pad_xy_at(spec.parts[r], pd, cur_poses[r])
+                            n_xs.append(px)
+                            n_ys.append(py)
     if n_xs:
-        tx = float(np.mean(n_xs))
-        ty = float(np.mean(n_ys))
+        tx = sum(n_xs) / len(n_xs)
+        ty = sum(n_ys) / len(n_ys)
 
+    other_integral = env.build_dynamic_integral(other_sub, spec.gap_nm)
     for tpl in cand_tpls:
-        free_xy = env.find_all_free_origins_dual_sat(tpl, other_sub, spec.gap_nm)
+        free_xy = env.find_all_free_origins_from_integral(tpl, other_integral)
         if len(free_xy) == 0:
             continue
         if rng.random() < 0.80:
@@ -661,8 +715,9 @@ def _propose_pair_swap_move(
     c2x, c2y = o2[0] + t2_cur.width_nm * 0.5, o2[1] + t2_cur.height_nm * 0.5
 
     p1 = t1_pick = None
+    integral_1 = env.build_dynamic_integral(other_sub, spec.gap_nm)
     for t1 in [t1_cur] + rng.sample(templates_by_mod[m1], min(3, len(templates_by_mod[m1]))):
-        f1 = env.find_all_free_origins_dual_sat(t1, other_sub, spec.gap_nm)
+        f1 = env.find_all_free_origins_from_integral(t1, integral_1)
         if len(f1) == 0:
             continue
         idx1 = np.argsort(np.hypot(f1[:, 0] + t1.width_nm * 0.5 - c2x, f1[:, 1] + t1.height_nm * 0.5 - c2y))[:8]
@@ -681,9 +736,10 @@ def _propose_pair_swap_move(
         return None
 
     boxes_with_1 = other_sub + _placed_sub_boxes([(t1_pick, p1)])
+    integral_2 = env.build_dynamic_integral(boxes_with_1, spec.gap_nm)
     p2 = t2_pick = None
     for t2 in [t2_cur] + rng.sample(templates_by_mod[m2], min(3, len(templates_by_mod[m2]))):
-        f2 = env.find_all_free_origins_dual_sat(t2, boxes_with_1, spec.gap_nm)
+        f2 = env.find_all_free_origins_from_integral(t2, integral_2)
         if len(f2) == 0:
             continue
         idx2 = np.argsort(np.hypot(f2[:, 0] + t2.width_nm * 0.5 - c1x, f2[:, 1] + t2.height_nm * 0.5 - c1y))[:8]
@@ -724,6 +780,9 @@ def _run_sa_restart(
     iters_per: int,
     rng: random.Random,
     eval_offset: int,
+    *,
+    mod_ext_pins: Optional[Dict[str, List[Tuple[str, str]]]] = None,
+    ref_to_mod: Optional[Dict[str, str]] = None,
 ) -> Tuple[Dict[str, Tuple[MacroTemplate, Tuple[int, int]]], float, int, int]:
     """Run one Dual-SAT LNS + simulated annealing restart without stale detour acceptance."""
     cur_state = dict(init_state)
@@ -742,7 +801,19 @@ def _run_sa_restart(
         temp = 0.0 if frac > 0.78 else t_start * ((t_end / t_start) ** (frac / 0.78))
         if rng.random() < 0.78 or len(mod_ids) < 2:
             chosen = _propose_single_module_move(
-                spec, env, modules, mod_by_id, mod_ids, templates_by_mod, targets, pad_lookup, cur_state, rng
+                spec,
+                env,
+                modules,
+                mod_by_id,
+                mod_ids,
+                templates_by_mod,
+                targets,
+                pad_lookup,
+                cur_state,
+                rng,
+                mod_ext_pins=mod_ext_pins,
+                fixed_pad_xy=fixed_pad_xy,
+                ref_to_mod=ref_to_mod,
             )
         else:
             chosen = _propose_pair_swap_move(spec, env, mod_ids, templates_by_mod, cur_state, rng)
@@ -755,7 +826,7 @@ def _run_sa_restart(
         trial_state.update(chosen)
         fe, _ = _fast_state_energy(spec, modules, trial_state, pad_lookup, fixed_pad_xy, spec.datum_x_nm, spec.datum_y_nm, w)
         tp = _build_poses(spec, modules, trial_state)
-        tc = count_ratsnest_crossings(spec, tp)
+        tc = count_ratsnest_crossings(spec, tp, pad_lookup=pad_lookup)
         prelim = fe + w["cross"] * tc
         if router is not None:
             # Never accept a move using a stale cur_det from the previous state.
@@ -820,7 +891,7 @@ def _local_coordinate_polish(
                 cands.add((ob[2] - cur_tpl.width_nm, oy))
                 cands.add((ox, ob[3] - cur_tpl.height_nm))
             best_loc = None
-            for nx, ny in cands:
+            for nx, ny in sorted(cands):
                 if (nx, ny) == (ox, oy):
                     continue
                 if not all(
@@ -835,7 +906,7 @@ def _local_coordinate_polish(
                 ts[mid] = (cur_tpl, (nx, ny))
                 fe, _ = _fast_state_energy(spec, modules, ts, pad_lookup, fixed_pad_xy, spec.datum_x_nm, spec.datum_y_nm, w)
                 tp = _build_poses(spec, modules, ts)
-                tc = count_ratsnest_crossings(spec, tp)
+                tc = count_ratsnest_crossings(spec, tp, pad_lookup=pad_lookup)
                 pr = fe + w["cross"] * tc
                 if pr < best_prelim - 1e-4 and (best_loc is None or pr < best_loc[0]):
                     best_loc = (pr, ts, tp)
@@ -862,12 +933,15 @@ def _polish_two_pin_polarity(
 ) -> Dict[str, Pose]:
     """Zero-footprint-change 180-deg polarity polish on every movable 2-pin passive."""
     final_poses = dict(poses)
+    cur_cross = count_ratsnest_crossings(spec, final_poses, pad_lookup=pad_lookup)
     for r, part in sorted(spec.parts.items()):
         cur_p = final_poses[r]
         flip_ang = two_pin_flip_angle(part, cur_p.ang_deg)
         if flip_ang is None:
             continue
         r_nets = [n for n in spec.nets if any(ref == r for ref, _ in n.pins)]
+        if not r_nets:
+            continue
         q_flip = Pose(cur_p.x_nm, cur_p.y_nm, flip_ang)
         cur_score = local_net_score(spec, r_nets, final_poses, pad_lookup)
         flip_score = local_net_score(spec, r_nets, final_poses, pad_lookup, override_ref=r, override_pose=q_flip)
@@ -875,8 +949,10 @@ def _polish_two_pin_polarity(
             cand_poses = dict(final_poses)
             cand_poses[r] = q_flip
             if not verify_hard_geometry(spec, cand_poses):
-                if count_ratsnest_crossings(spec, cand_poses) <= count_ratsnest_crossings(spec, final_poses):
+                cand_cross = count_ratsnest_crossings(spec, cand_poses, pad_lookup=pad_lookup)
+                if cand_cross <= cur_cross:
                     final_poses = cand_poses
+                    cur_cross = cand_cross
     return final_poses
 
 
@@ -941,12 +1017,24 @@ def solve_architectural(
         sc = sh.union_all([spec.parts[r].court0 for r in m.members]).centroid
         native_targets[m.id] = (sc.x, sc.y)
 
+    restarts = max(1, restarts)
     global_best_state = None
     global_best_score = math.inf
     total_evals = 0
     total_accepts = 0
     mod_ids = [m.id for m in modules]
     mod_by_id = {m.id: m for m in modules}
+    ref_to_mod = {r: m.id for m in modules for r in m.members}
+    mod_ext_pins: Dict[str, List[Tuple[str, str]]] = {}
+    for m in modules:
+        mset = set(m.members)
+        ext_p: List[Tuple[str, str]] = []
+        for net in spec.nets:
+            if any(r in mset for r, _ in net.pins):
+                for r, pnum in net.pins:
+                    if r not in mset and r in spec.parts:
+                        ext_p.append((r, pnum))
+        mod_ext_pins[m.id] = ext_p
     iters_per = max(140, budget_iters // restarts)
 
     for restart in range(restarts):
@@ -979,6 +1067,8 @@ def solve_architectural(
             iters_per,
             rng,
             total_evals,
+            mod_ext_pins=mod_ext_pins,
+            ref_to_mod=ref_to_mod,
         )
         total_evals += restart_evals
         total_accepts += restart_accepts

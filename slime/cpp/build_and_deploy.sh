@@ -174,7 +174,7 @@ def build_smoke_sl01() -> bytes:
     # SolverConfig: 1 seed, cardinal, 0.25mm sat, 0.20mm detour, no ALNS
     w += [
         struct.pack('<II', 1, 42),
-        struct.pack('<iqdBdiidI', 0, 250_000, 0.20, 0, 0.0, 2, 4, 1.0, 1),
+        struct.pack('<iqdBdiidi', 0, 250_000, 0.20, 0, 0.0, 2, 4, 1.0, 1),
     ]
     # explicit_nuclei, explicit_couples, incremental=0, warm_poses, dirty_parts
     w += [struct.pack('<II', 0, 0), struct.pack('<BII', 0, 0, 0)]

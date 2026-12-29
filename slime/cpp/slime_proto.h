@@ -51,7 +51,7 @@ inline constexpr float kNormPctNet = 0.990f;
 inline constexpr uint32_t kMaxGridDim = 512u;
 inline constexpr uint32_t kMaxCommodities = 512u;
 inline constexpr uint32_t kMaxIters = 200u;
-// Cap K * M float elements at 16M (64 MiB per K*M array, ~448 MiB across 7 device buffers).
+// Cap K * M float elements at 16M (64 MiB per K*M array, ~384 MiB across 6 device buffers).
 inline constexpr size_t kMaxPhysarumElements = 16u * 1024u * 1024u;
 
 } // namespace slime::proto

@@ -285,14 +285,214 @@ void test_errors(BoardData b, SolverConfig cfg) {
         CHECK(is_ground_net("/pwr/sub/agnd"));
         CHECK(is_ground_net("DGND"));
         CHECK(is_ground_net("pgnd"));
+        CHECK(is_ground_net("GNDA"));
+        CHECK(is_ground_net("GNDD"));
+        CHECK(is_ground_net("GNDP"));
         CHECK(is_ground_net("/analog/VSS"));
+        CHECK(is_ground_net("AVSS"));
+        CHECK(is_ground_net("DVSS"));
         CHECK(!is_ground_net("GND_SENSE"));
         CHECK(!is_ground_net("VCC"));
         CHECK(!is_ground_net("SWDIO"));
     }
+    // Invalid board face, angle_mode, porosity_strength, and extreme warm_poses coords.
+    {
+        auto bad = b; bad.face = 'X'; roundtrip(request(bad,cfg,1),nullptr);
+        auto bad_cfg = cfg; bad_cfg.angle_mode = 3; roundtrip(request(b,bad_cfg,1),nullptr);
+        bad_cfg = cfg; bad_cfg.angle_mode = -1; roundtrip(request(b,bad_cfg,1),nullptr);
+        bad_cfg = cfg; bad_cfg.porosity_strength = -0.1; roundtrip(request(b,bad_cfg,1),nullptr);
+        bad_cfg = cfg;
+        bad_cfg.warm_poses.clear();
+        for (const auto& p : b.parts) bad_cfg.warm_poses.push_back({p.x0_nm, p.y0_nm, p.ang0_deg});
+        bad_cfg.warm_poses[1].x_nm = proto::kMaxCoordNm + 1;
+        roundtrip(request(b,bad_cfg,2),nullptr);
+    }
     cfg.sat_step_nm = 0; roundtrip(request(b,cfg,0),nullptr);
     cfg.sat_step_nm = 250000; b.nets[0].pins[0].second = -1;
     roundtrip(request(b,cfg,0),nullptr);
+}
+
+void test_new_invariants() {
+    // 1. allowed_angles enforcement in verify_hard_geometry_cpp and angle_mode=1/2 solver.
+    {
+        auto b = fixture();
+        b.parts[3].allowed_angles = {90.0, 270.0};
+        std::vector<Pose> bad_poses;
+        for (const auto& p : b.parts) bad_poses.push_back({p.x0_nm, p.y0_nm, p.ang0_deg});
+        CHECK(verify_hard_geometry_cpp(b, bad_poses).starts_with("forbidden_angle:C1"));
+        for (int am : {1, 2}) {
+            SolverConfig cfg;
+            cfg.angle_mode = am;
+            cfg.enable_cg_alns = false;
+            b.has_circle_center = (am == 2);
+            b.circle_cx_nm = 18 * NM;
+            b.circle_cy_nm = 12 * NM;
+            auto r = solve_single_seed(b, cfg, 7);
+            CHECK(r.hard_ok);
+            const double ang = norm_angle(r.poses[3].ang_deg);
+            CHECK(ang == 90.0 || ang == 270.0);
+        }
+    }
+
+    // 2. Rotated moving_rule (keep_angle_fixed=false) rotates around owner origin & skips OPP_.
+    {
+        BoardData b;
+        b.edge_polys = b.allowed_polys = {rect(10*NM, 10*NM, 20*NM, 20*NM)};
+        PartSpec p0;
+        p0.id = 0; p0.ref = "J_MOV"; p0.fixed = false; p0.can_rotate = true;
+        p0.x0_nm = 10*NM; p0.y0_nm = 10*NM; p0.ang0_deg = 0.0;
+        p0.court0 = rect(10*NM, 10*NM, 2*NM, 2*NM);
+        PartSpec p1;
+        p1.id = 1; p1.ref = "R1"; p1.fixed = true; p1.can_rotate = false;
+        p1.x0_nm = 10*NM; p1.y0_nm = 7*NM; p1.ang0_deg = 0.0;
+        p1.court0 = rect(10*NM, 7*NM, 2*NM, 2*NM);
+        PartSpec opp;
+        opp.id = 2; opp.ref = "OPP_U9"; opp.fixed = true; opp.can_rotate = false;
+        opp.x0_nm = 13*NM; opp.y0_nm = 10*NM; opp.ang0_deg = 0.0;
+        opp.court0 = rect(13*NM, 10*NM, 2*NM, 2*NM);
+        b.parts = {p0, p1, opp};
+        // Off-center drill at (13, 10): at ang=0 it overlaps OPP_U9 (ignored!),
+        // at ang=90 KiCad CCW (Y-down: dx'=dy, dy'=-dx) it rotates to (10, 7) -> collides with R1!
+        b.moving_rules = {{"drill:J_MOV:0", {0}, rect(13*NM, 10*NM, NM, NM), 250000, false}};
+        std::vector<Pose> q = {{10*NM, 10*NM, 0.0}, {10*NM, 7*NM, 0.0}, {13*NM, 10*NM, 0.0}};
+        CHECK(verify_hard_geometry_cpp(b, q).empty());
+        q[0].ang_deg = 90.0;
+        CHECK(verify_hard_geometry_cpp(b, q).starts_with("moving_rule_court:drill:J_MOV:0:R1"));
+        q[0].ang_deg = 180.0; // rotates drill to (7, 10), clear of R1
+        CHECK(verify_hard_geometry_cpp(b, q).empty());
+    }
+
+    // 3. FastRouter blocks "rule"/"service" obstacles and forbids diagonal corner-cutting.
+    {
+        BoardData b;
+        b.edge_polys = b.allowed_polys = {rect(10*NM, 5*NM, 20*NM, 10*NM)};
+        PartSpec a, z;
+        a.id = 0; a.ref = "P0"; a.x0_nm = 3*NM; a.y0_nm = 5*NM; a.court0 = rect(3*NM, 5*NM, NM, NM);
+        a.pads.push_back({"1", 0, "S", 3*NM, 5*NM, rect(3*NM, 5*NM, NM/4, NM/4), 0});
+        z.id = 1; z.ref = "P1"; z.x0_nm = 17*NM; z.y0_nm = 5*NM; z.court0 = rect(17*NM, 5*NM, NM, NM);
+        z.pads.push_back({"1", 0, "S", 17*NM, 5*NM, rect(17*NM, 5*NM, NM/4, NM/4), 0});
+        b.parts = {a, z};
+        std::vector<Pose> q = {{3*NM, 5*NM, 0}, {17*NM, 5*NM, 0}};
+        std::vector<uint8_t> pl = {1, 1};
+        BranchSpec br{"s", 0, "S", 0, 0, 1, 0, 0.18, 1.0, true};
+        for (const char* kind : {"rule", "service"}) {
+            b.obstacles = {{"wall", kind, rect(10*NM, 5*NM, 2*NM, 10*NM), 200000}};
+            FastRouter rt(b, 0.20);
+            CHECK(!rt.route_branch(q, pl, br).found);
+        }
+        // Tight 1-cell-wide L-corridor around an inner blocked corner must turn orthogonally
+        // (exact 11.00 mm) rather than cutting diagonally through the corner (10.883 mm).
+        b.edge_polys = b.allowed_polys = {rect(10*NM, 7*NM, 20*NM, 14*NM)};
+        b.obstacles = {
+            {"outer_top", "cut", rect(10*NM, 2350000, 20*NM, 4700000), 200000}, // blocks y<=4.8, y=5.0 free
+            {"outer_right", "cut", rect(15150000, 7*NM, 9700000, 14*NM), 200000}, // blocks x>=10.2, x=10.0 free
+            {"inner_corner", "cut", rect(4850000, 9650000, 9700000, 8700000), 200000}, // blocks x<=9.8, y>=5.2
+        };
+        b.parts[0].x0_nm = 3*NM; b.parts[0].y0_nm = 5*NM;
+        b.parts[0].pads[0].x0_nm = 3*NM; b.parts[0].pads[0].y0_nm = 5*NM;
+        b.parts[0].pads[0].poly0 = rect(3*NM, 5*NM, 100000, 100000);
+        b.parts[1].x0_nm = 10*NM; b.parts[1].y0_nm = 9*NM;
+        b.parts[1].pads[0].x0_nm = 10*NM; b.parts[1].pads[0].y0_nm = 9*NM;
+        b.parts[1].pads[0].poly0 = rect(10*NM, 9*NM, 100000, 100000);
+        q = {{3*NM, 5*NM, 0}, {10*NM, 9*NM, 0}};
+        FastRouter rt_diag(b, 0.20);
+        auto r_diag = rt_diag.route_branch(q, pl, br);
+        CHECK(r_diag.found && std::abs(r_diag.length_mm - 11.0) < 1e-6);
+    }
+
+    // 4. Multi-letter ref prefixes (LDO1, DAC1, HP1) and indirect DPS through series passives.
+    {
+        BoardData b;
+        b.edge_polys = b.allowed_polys = {rect(15*NM, 10*NM, 30*NM, 20*NM)};
+        auto add_p = [&](const char* ref, int npads, int64_t x, int64_t y, int64_t sz, bool fixed) {
+            PartSpec p;
+            p.id = int(b.parts.size()); p.ref = ref; p.fixed = fixed; p.can_rotate = !fixed;
+            p.is_two_pin = (npads == 2);
+            p.x0_nm = x; p.y0_nm = y; p.court0 = rect(x, y, sz, sz);
+            for (int j = 0; j < npads; ++j) {
+                int64_t px = x + ((j % 2) ? sz/3 : -sz/3);
+                int64_t py = y + (j - npads/2) * (NM / 4);
+                p.pads.push_back({std::to_string(j+1), -1, "", px, py, rect(px, py, NM/5, NM/5), j});
+            }
+            b.parts.push_back(p);
+        };
+        add_p("LDO1", 6, 8*NM, 10*NM, 3*NM, false);
+        add_p("DAC1", 6, 16*NM, 10*NM, 3*NM, false);
+        add_p("HP1", 4, 25*NM, 10*NM, 3*NM, true);
+        add_p("H1", 2, 2*NM, 2*NM, 2*NM, true);
+        for (int k = 0; k < 4; ++k) add_p(("R" + std::to_string(k+1)).c_str(), 2, 20*NM, (8+k)*NM, NM, false);
+        // Connect LDO1 -> DAC1 and DAC1 -> R1..R4 -> HP1 (series bus)
+        auto add_n = [&](const char* name, std::vector<std::pair<int,int>> pins) {
+            NetSpec n;
+            n.id = int(b.nets.size()); n.name = name; n.tier = 2; n.weight = 4.0;
+            for (auto [pi, pj] : pins) {
+                b.parts[pi].pads[pj].net_id = n.id;
+                b.parts[pi].pads[pj].net_name = name;
+            }
+            n.pins = std::move(pins);
+            b.nets.push_back(n);
+        };
+        add_n("VREG", {{0, 0}, {1, 0}});
+        for (int k = 0; k < 4; ++k) {
+            // Put DAC1's pads on its RIGHT edge (+x) facing HP1, then test 0 vs 180!
+            b.parts[1].pads[k + 1].x0_nm = 16*NM + 1400000;
+            b.parts[1].pads[k + 1].y0_nm = 10*NM + (k - 1.5) * 400000;
+            b.parts[2].pads[k].x0_nm = 25*NM - 1400000;
+            b.parts[2].pads[k].y0_nm = 10*NM + (k - 1.5) * 400000;
+            add_n(("A" + std::to_string(k)).c_str(), {{1, k + 1}, {4 + k, 0}});
+            add_n(("B" + std::to_string(k)).c_str(), {{4 + k, 1}, {2, k}});
+        }
+        auto web = peel_circuit_web(b, {});
+        CHECK(std::find(web.movable_nuclei.begin(), web.movable_nuclei.end(), 0) != web.movable_nuclei.end());
+        CHECK(std::find(web.movable_nuclei.begin(), web.movable_nuclei.end(), 1) != web.movable_nuclei.end());
+        CHECK(std::find(web.fixed_nuclei.begin(), web.fixed_nuclei.end(), 2) != web.fixed_nuclei.end());
+        CHECK(std::find(web.fixed_nuclei.begin(), web.fixed_nuclei.end(), 3) == web.fixed_nuclei.end());
+        // Indirect DPS: with R1..R4 unplaced (and owned by HP1/DAC1), DAC1 at 0 deg faces HP1
+        // and must score strictly better than DAC1 flipped 180 deg!
+        std::vector<Pose> q;
+        for (const auto& p : b.parts) q.push_back({p.x0_nm, p.y0_nm, p.ang0_deg});
+        std::vector<uint8_t> pl(b.parts.size(), 0);
+        pl[2] = 1; // only fixed HP1 placed
+        const double s0 = score_nucleus_dps_pose(b, web, q, pl, {}, 1, {16*NM, 10*NM, 0.0});
+        const double s180 = score_nucleus_dps_pose(b, web, q, pl, {}, 1, {16*NM, 10*NM, 180.0});
+        CHECK(s0 < s180);
+    }
+
+    // 5. CG-ALNS 180-degree nucleus flip escape (when +90 is blocked/forbidden).
+    {
+        BoardData b;
+        b.edge_polys = b.allowed_polys = {rect(12*NM, 10*NM, 24*NM, 20*NM)};
+        PartSpec j1, u1;
+        j1.id = 0; j1.ref = "J1"; j1.fixed = true; j1.can_rotate = false;
+        j1.x0_nm = 4*NM; j1.y0_nm = 10*NM; j1.court0 = rect(4*NM, 10*NM, 3*NM, 6*NM);
+        u1.id = 1; u1.ref = "U1"; u1.fixed = false; u1.can_rotate = true;
+        u1.x0_nm = 14*NM; u1.y0_nm = 10*NM; u1.court0 = rect(14*NM, 10*NM, 4*NM, 6*NM);
+        u1.allowed_angles = {0.0, 90.0, 180.0, 270.0};
+        for (int k = 0; k < 4; ++k) {
+            int64_t jy = 10*NM + (k - 1.5) * NM;
+            j1.pads.push_back({std::to_string(k+1), k, "D" + std::to_string(k),
+                               5400000, jy, rect(5400000, jy, NM/4, NM/4), k});
+            // Native U1 (ang=0) puts pads on RIGHT edge in reversed order -> ang=180 untwists all 4!
+            int64_t uy = 10*NM - (k - 1.5) * NM;
+            u1.pads.push_back({std::to_string(k+1), k, "D" + std::to_string(k),
+                               15800000, uy, rect(15800000, uy, NM/4, NM/4), k});
+        }
+        b.parts = {j1, u1};
+        for (int k = 0; k < 4; ++k) {
+            b.nets.push_back({k, "D" + std::to_string(k), 2, 8.0, 0.18, {{0, k}, {1, k}}});
+        }
+        // Warm-start U1 at twisted ang=0; CG-ALNS must explore +180 and untwist all 4 bus lines.
+        SolverConfig cfg;
+        cfg.seeds = {7};
+        cfg.enable_cg_alns = true;
+        cfg.alns_budget_ms = 60.0;
+        cfg.warm_poses = {{4*NM, 10*NM, 0.0}, {14*NM, 10*NM, 0.0}};
+        cfg.dirty_parts = {1};
+        auto res = solve_incremental(b, cfg);
+        CHECK(res.hard_ok);
+        CHECK(norm_angle(res.poses[1].ang_deg) == 180.0);
+        CHECK(res.crossings == 0);
+    }
 }
 } // namespace
 
@@ -304,6 +504,7 @@ int main() try {
     cfg.enable_cg_alns = false;
     test_errors(b,cfg);
     test_full_scan();
+    test_new_invariants();
     // A rule with a mechanical owner pins the entire group. An OT plan
     // must not overwrite the already committed other owner's native pose.
     auto pinned = b;

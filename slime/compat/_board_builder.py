@@ -70,7 +70,7 @@ class _FallbackExtractedBoard:
     pin_nodes: Dict[str, Tuple[int, List[Tuple[float, float]]]]
     slot_holes: List[sh.Geometry] = field(default_factory=list)
     slot_clr_mm: float = 0.0
-    rule_keepouts: Dict[int, List[sh.Geometry]] = field(default_factory=dict)
+    rule_keepouts: List[Tuple[Set[int], bool, bool, sh.Geometry]] = field(default_factory=list)
     fp_bodies: List[sh.Geometry] = field(default_factory=list)
     pin_node_fallbacks: List[str] = field(default_factory=list)
 
@@ -182,6 +182,35 @@ class NeutralBoardSpec:
     margin_cells: int = 14
 
 
+def _geom_bbox_hit(
+    geom: Optional[sh.Geometry],
+    x0_mm: float,
+    y0_mm: float,
+    step_mm: float,
+    W: int,
+    H: int,
+    *,
+    xs_all: Optional[np.ndarray] = None,
+    ys_all: Optional[np.ndarray] = None,
+) -> Optional[Tuple[int, int, int, int, np.ndarray]]:
+    """Compute local bbox slice `(iy0, iy1, ix0, ix1, hit_bool)` via `shapely.intersects_xy`."""
+    if geom is None or geom.is_empty:
+        return None
+    bx0, by0, bx1, by1 = geom.bounds
+    ix0 = max(0, int(math.floor((bx0 - x0_mm) / step_mm)))
+    iy0 = max(0, int(math.floor((by0 - y0_mm) / step_mm)))
+    ix1 = min(W, int(math.ceil((bx1 - x0_mm) / step_mm)) + 1)
+    iy1 = min(H, int(math.ceil((by1 - y0_mm) / step_mm)) + 1)
+    if ix0 >= ix1 or iy0 >= iy1:
+        return None
+    xs = xs_all[ix0:ix1] if xs_all is not None else (x0_mm + np.arange(ix0, ix1, dtype=np.float64) * step_mm)
+    ys = ys_all[iy0:iy1] if ys_all is not None else (y0_mm + np.arange(iy0, iy1, dtype=np.float64) * step_mm)
+    if (ix1 - ix0) * (iy1 - iy0) >= 256:
+        sh.prepare(geom)
+    hit = sh.intersects_xy(geom, xs[None, :], ys[:, None])
+    return iy0, iy1, ix0, ix1, hit
+
+
 def rasterize_geom(
     geom: Optional[sh.Geometry],
     x0_mm: float,
@@ -189,23 +218,82 @@ def rasterize_geom(
     step_mm: float,
     W: int,
     H: int,
+    *,
+    xs_all: Optional[np.ndarray] = None,
+    ys_all: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Exact pixel-center rasterization via `shapely.intersects_xy` over the geometry bbox."""
     out = np.zeros((H, W), dtype=bool)
-    if geom is None or geom.is_empty:
-        return out
-    bx0, by0, bx1, by1 = geom.bounds
-    ix0 = max(0, int(math.floor((bx0 - x0_mm) / step_mm)))
-    iy0 = max(0, int(math.floor((by0 - y0_mm) / step_mm)))
-    ix1 = min(W, int(math.ceil((bx1 - x0_mm) / step_mm)) + 1)
-    iy1 = min(H, int(math.ceil((by1 - y0_mm) / step_mm)) + 1)
-    if ix0 >= ix1 or iy0 >= iy1:
-        return out
-    xs = x0_mm + np.arange(ix0, ix1, dtype=np.float64) * step_mm
-    ys = y0_mm + np.arange(iy0, iy1, dtype=np.float64) * step_mm
-    gx, gy = np.meshgrid(xs, ys, indexing="xy")
-    out[iy0:iy1, ix0:ix1] = sh.intersects_xy(geom, gx, gy)
+    bbox_hit = _geom_bbox_hit(geom, x0_mm, y0_mm, step_mm, W, H, xs_all=xs_all, ys_all=ys_all)
+    if bbox_hit is not None:
+        iy0, iy1, ix0, ix1, hit = bbox_hit
+        out[iy0:iy1, ix0:ix1] = hit
     return out
+
+
+def _or_mask_bbox(
+    mask_2d: np.ndarray,
+    geom: Optional[sh.Geometry],
+    x0_mm: float,
+    y0_mm: float,
+    step_mm: float,
+    W: int,
+    H: int,
+    *,
+    xs_all: Optional[np.ndarray] = None,
+    ys_all: Optional[np.ndarray] = None,
+) -> None:
+    """OR a geometry's local bbox rasterization directly into `mask_2d` in place."""
+    bbox_hit = _geom_bbox_hit(geom, x0_mm, y0_mm, step_mm, W, H, xs_all=xs_all, ys_all=ys_all)
+    if bbox_hit is not None:
+        iy0, iy1, ix0, ix1, hit = bbox_hit
+        mask_2d[iy0:iy1, ix0:ix1] |= hit
+
+
+def _stamp_wall_bbox(
+    grid_2d: np.ndarray,
+    geom: Optional[sh.Geometry],
+    x0_mm: float,
+    y0_mm: float,
+    step_mm: float,
+    W: int,
+    H: int,
+    *,
+    xs_all: Optional[np.ndarray] = None,
+    ys_all: Optional[np.ndarray] = None,
+) -> None:
+    """Stamp hard wall (`-1`) into `grid_2d` strictly within `geom`'s local bbox."""
+    bbox_hit = _geom_bbox_hit(geom, x0_mm, y0_mm, step_mm, W, H, xs_all=xs_all, ys_all=ys_all)
+    if bbox_hit is not None:
+        iy0, iy1, ix0, ix1, hit = bbox_hit
+        sub = grid_2d[iy0:iy1, ix0:ix1]
+        sub[hit] = -1
+
+
+def _stamp_owner_bbox(
+    grid_2d: np.ndarray,
+    geom: Optional[sh.Geometry],
+    owner: int,
+    x0_mm: float,
+    y0_mm: float,
+    step_mm: float,
+    W: int,
+    H: int,
+    *,
+    xs_all: Optional[np.ndarray] = None,
+    ys_all: Optional[np.ndarray] = None,
+) -> None:
+    """Stamp net ownership (`owner > 0`) or hard wall (`owner < 0`) in place over `geom`'s local bbox."""
+    bbox_hit = _geom_bbox_hit(geom, x0_mm, y0_mm, step_mm, W, H, xs_all=xs_all, ys_all=ys_all)
+    if bbox_hit is None:
+        return
+    iy0, iy1, ix0, ix1, hit = bbox_hit
+    sub = grid_2d[iy0:iy1, ix0:ix1]
+    if owner < 0:
+        sub[hit] = -1
+    else:
+        cur = sub[hit]
+        sub[hit] = np.where((cur == 0) | (cur == owner), owner, -1)
 
 
 def _fix_poly(geom: sh.Geometry) -> sh.Geometry:
@@ -377,23 +465,28 @@ def build_extracted_board(
     # Keepouts per layer
     keep_tracks: Dict[int, List[sh.Geometry]] = {i: [] for i in range(L)}
     keep_vias: List[sh.Geometry] = []
+    rule_keepouts: List[Tuple[Set[int], bool, bool, sh.Geometry]] = []
     for ko in spec.keepouts:
         kp = _fix_poly(ko.poly)
         if kp.is_empty:
             continue
         target_layers = (
-            range(L)
+            list(range(L))
             if ko.layer_names is None
             else [lname_to_idx[ln] for ln in ko.layer_names if ln in lname_to_idx]
         )
+        if ko.block_tracks or ko.block_vias:
+            rule_keepouts.append((set(target_layers), bool(ko.block_tracks), bool(ko.block_vias), kp))
         if ko.block_tracks:
             for li in target_layers:
                 keep_tracks[li].append(kp)
         if ko.block_vias:
             keep_vias.append(kp)
 
-    # Rasterize static obstacle tensor: int16[(K+1), L, H, W]
+    # Rasterize static obstacle tensor: int16[(K+1), L, H, W] via local bbox slicing
     static = np.zeros((K + 1, L, H, W), dtype=np.int16)
+    xs_all = x0_mm + np.arange(W, dtype=np.float64) * step_mm
+    ys_all = y0_mm + np.arange(H, dtype=np.float64) * step_mm
     clr_mm = clearance_um / 1000.0
     hole_clr_mm = hole_clr_um / 1000.0
     edge_clr_mm = edge_clr_um / 1000.0
@@ -403,65 +496,129 @@ def build_extracted_board(
     slot_clr_mm = slot_clr_um / 1000.0
     grid_pad_mm = DEFAULT_MARGINS.raster_cushion_mm
 
-    holes_u = sh.unary_union(holes) if holes else sh.Polygon()
-    slot_u = sh.unary_union(slot_holes) if slot_holes else sh.Polygon()
+    # Precompute board-outline walls for all K track widths + via layer using exact monotone
+    # inward-erosion bracketing (2 full-grid evaluations instead of K+1; bit-identical output).
+    shrink_radii: List[float] = [edge_clr_mm + (w_um / 1000.0) / 2.0 + grid_pad_mm for w_um in width_um]
+    via_shrink = edge_clr_mm + via_od_mm / 2.0 + grid_pad_mm
+    all_shrinks = shrink_radii + [via_shrink]
+    r_min = min(all_shrinks)
+    r_max = max(all_shrinks)
+    allowed_min = board_poly.buffer(-r_min)
+    allowed_max = board_poly.buffer(-r_max) if r_max > r_min + 1e-9 else allowed_min
+
+    use_bracket = (not allowed_min.is_empty) and (not allowed_max.is_empty)
+    in_min_mask: Optional[np.ndarray] = None
+    in_max_mask: Optional[np.ndarray] = None
+    ring_ys_idx: Optional[np.ndarray] = None
+    ring_xs_idx: Optional[np.ndarray] = None
+    ring_xs_mm: Optional[np.ndarray] = None
+    ring_ys_mm: Optional[np.ndarray] = None
+    if use_bracket:
+        in_min_mask = rasterize_geom(allowed_min, x0_mm, y0_mm, step_mm, W, H, xs_all=xs_all, ys_all=ys_all)
+        if r_max > r_min + 1e-9:
+            in_max_mask = rasterize_geom(allowed_max, x0_mm, y0_mm, step_mm, W, H, xs_all=xs_all, ys_all=ys_all)
+            ring = in_min_mask & (~in_max_mask)
+            ring_ys_idx, ring_xs_idx = np.nonzero(ring)
+            ring_xs_mm = xs_all[ring_xs_idx]
+            ring_ys_mm = ys_all[ring_ys_idx]
+        else:
+            in_max_mask = in_min_mask
+
+    def _board_wall_for_shrink(shrink_mm: float, fallback_shrink_mm: float) -> np.ndarray:
+        if use_bracket and in_min_mask is not None and in_max_mask is not None:
+            if abs(shrink_mm - r_min) <= 1e-9:
+                return ~in_min_mask
+            if abs(shrink_mm - r_max) <= 1e-9:
+                return ~in_max_mask
+            if r_min < shrink_mm < r_max and ring_ys_idx is not None and ring_xs_idx is not None:
+                allowed_g = board_poly.buffer(-shrink_mm)
+                if not allowed_g.is_empty:
+                    inside = in_max_mask.copy()
+                    if ring_xs_mm is not None and ring_ys_mm is not None and ring_xs_mm.size > 0:
+                        sh.prepare(allowed_g)
+                        inside[ring_ys_idx, ring_xs_idx] = sh.intersects_xy(allowed_g, ring_xs_mm, ring_ys_mm)
+                    return ~inside
+        allowed_g = board_poly.buffer(-shrink_mm)
+        if allowed_g.is_empty:
+            allowed_g = board_poly.buffer(-fallback_shrink_mm)
+        return ~rasterize_geom(allowed_g, x0_mm, y0_mm, step_mm, W, H, xs_all=xs_all, ys_all=ys_all)
 
     for wi, w_um in enumerate(width_um):
         hw = (w_um / 1000.0) / 2.0
-        allowed_w = board_poly.buffer(-(edge_clr_mm + hw + grid_pad_mm))
-        if allowed_w.is_empty:
-            # Tiny boards: fall back to raw outline minus half-width only
-            allowed_w = board_poly.buffer(-min(hw + grid_pad_mm, edge_clr_mm))
-        wall = ~rasterize_geom(allowed_w, x0_mm, y0_mm, step_mm, W, H)
-        if not holes_u.is_empty:
-            wall |= rasterize_geom(
-                holes_u.buffer(hole_clr_mm + hw + grid_pad_mm, quad_segs=12),
-                x0_mm, y0_mm, step_mm, W, H,
-            )
-        slot_wall = (
-            rasterize_geom(
-                slot_u.buffer(slot_clr_mm + hw + grid_pad_mm, quad_segs=12),
-                x0_mm, y0_mm, step_mm, W, H,
-            )
-            if (not slot_u.is_empty and slot_clr_mm > hole_clr_mm)
-            else None
-        )
+        wall = _board_wall_for_shrink(shrink_radii[wi], min(hw + grid_pad_mm, edge_clr_mm))
+        if holes:
+            h_buf = hole_clr_mm + hw + grid_pad_mm
+            for hg in holes:
+                _or_mask_bbox(
+                    wall,
+                    hg.buffer(h_buf, quad_segs=12),
+                    x0_mm, y0_mm, step_mm, W, H,
+                    xs_all=xs_all, ys_all=ys_all,
+                )
         for li in range(L):
-            lw = wall.copy()
-            if slot_wall is not None and route_layers[li].startswith("In"):
-                lw |= slot_wall
+            static[wi, li, wall] = -1
+            if slot_holes and slot_clr_mm > hole_clr_mm and route_layers[li].startswith("In"):
+                s_buf = slot_clr_mm + hw + grid_pad_mm
+                for sg in slot_holes:
+                    _stamp_wall_bbox(
+                        static[wi, li],
+                        sg.buffer(s_buf, quad_segs=12),
+                        x0_mm, y0_mm, step_mm, W, H,
+                        xs_all=xs_all, ys_all=ys_all,
+                    )
             if keep_tracks[li]:
-                ku = sh.unary_union(keep_tracks[li]).buffer(hw + 0.015, quad_segs=8)
-                lw |= rasterize_geom(ku, x0_mm, y0_mm, step_mm, W, H)
-            static[wi, li, lw] = -1
+                k_buf = hw + 0.015
+                for kg in keep_tracks[li]:
+                    _stamp_wall_bbox(
+                        static[wi, li],
+                        kg.buffer(k_buf, quad_segs=8),
+                        x0_mm, y0_mm, step_mm, W, H,
+                        xs_all=xs_all, ys_all=ys_all,
+                    )
 
     # Via layer static[K, 0]
-    via_edge = board_poly.buffer(-(edge_clr_mm + via_od_mm / 2.0 + grid_pad_mm))
-    if via_edge.is_empty:
-        via_edge = board_poly.buffer(-via_od_mm / 2.0)
-    vwall = ~rasterize_geom(via_edge, x0_mm, y0_mm, step_mm, W, H)
-    if not holes_u.is_empty:
+    vwall = _board_wall_for_shrink(via_shrink, via_od_mm / 2.0)
+    static[K, 0, vwall] = -1
+    if holes:
         v_hole_buf = max(hole_clr_mm + via_od_mm / 2.0, h2h_mm + via_drill_mm / 2.0) + grid_pad_mm
-        vwall |= rasterize_geom(holes_u.buffer(v_hole_buf, quad_segs=12), x0_mm, y0_mm, step_mm, W, H)
-    if not slot_u.is_empty and slot_clr_mm > hole_clr_mm:
-        vwall |= rasterize_geom(
-            slot_u.buffer(slot_clr_mm + via_od_mm / 2.0 + grid_pad_mm, quad_segs=12),
-            x0_mm, y0_mm, step_mm, W, H,
-        )
+        for hg in holes:
+            _stamp_wall_bbox(
+                static[K, 0],
+                hg.buffer(v_hole_buf, quad_segs=12),
+                x0_mm, y0_mm, step_mm, W, H,
+                xs_all=xs_all, ys_all=ys_all,
+            )
+    if slot_holes and slot_clr_mm > hole_clr_mm:
+        v_slot_buf = max(slot_clr_mm + via_od_mm / 2.0, h2h_mm + via_drill_mm / 2.0) + grid_pad_mm
+        for sg in slot_holes:
+            _stamp_wall_bbox(
+                static[K, 0],
+                sg.buffer(v_slot_buf, quad_segs=12),
+                x0_mm, y0_mm, step_mm, W, H,
+                xs_all=xs_all, ys_all=ys_all,
+            )
     if keep_vias:
-        vwall |= rasterize_geom(
-            sh.unary_union(keep_vias).buffer(via_od_mm / 2.0 + 0.01, quad_segs=8),
-            x0_mm, y0_mm, step_mm, W, H,
-        )
+        kv_buf = via_od_mm / 2.0 + 0.01
+        for kg in keep_vias:
+            _stamp_wall_bbox(
+                static[K, 0],
+                kg.buffer(kv_buf, quad_segs=8),
+                x0_mm, y0_mm, step_mm, W, H,
+                xs_all=xs_all, ys_all=ys_all,
+            )
     via_exclude_extra = [_fix_poly(g) for g in spec.via_exclude_extra if g is not None and not g.is_empty]
     if via_exclude_extra:
-        vwall |= rasterize_geom(
-            sh.unary_union(via_exclude_extra).buffer(via_drill_mm / 2.0 + 0.015, quad_segs=8),
-            x0_mm, y0_mm, step_mm, W, H,
-        )
-    static[K, 0, vwall] = -1
+        ve_buf = via_drill_mm / 2.0 + 0.015
+        for eg in via_exclude_extra:
+            _stamp_wall_bbox(
+                static[K, 0],
+                eg.buffer(ve_buf, quad_segs=8),
+                x0_mm, y0_mm, step_mm, W, H,
+                xs_all=xs_all, ys_all=ys_all,
+            )
 
-    # Stamp locked existing obstacles (tracks, vias, pours, foreign copper)
+    # Stamp locked existing obstacles (tracks, vias, pours, foreign copper) in place over local bbox
+    locked_for_stubs: Dict[int, List[Tuple[int, sh.Geometry, float]]] = {i: [] for i in range(L)}
     for obs in spec.locked_obstacles:
         og = _fix_poly(obs.geom)
         if og.is_empty:
@@ -472,27 +629,35 @@ def build_extracted_board(
             obs_nid = -1
         oclr = max(clr_mm, float(obs.clearance_mm)) if obs.clearance_mm is not None else clr_mm
         target_lis = [lname_to_idx[ln] for ln in obs.layer_names if ln in lname_to_idx]
+        for li in target_lis:
+            locked_for_stubs[li].append((obs_nid, og, oclr))
         for wi, w_um in enumerate(width_um):
             hw = (w_um / 1000.0) / 2.0
-            m = rasterize_geom(og.buffer(oclr + hw + grid_pad_mm, quad_segs=8), x0_mm, y0_mm, step_mm, W, H)
-            for li in target_lis:
-                if obs_nid < 0:
-                    static[wi, li, m] = -1
-                else:
-                    cur = static[wi, li, m]
-                    static[wi, li, m] = np.where((cur == 0) | (cur == obs_nid), obs_nid, -1)
-        if obs.blocks_vias:
-            vm = rasterize_geom(
-                og.buffer(oclr + via_od_mm / 2.0 + grid_pad_mm, quad_segs=8),
+            bbox_hit = _geom_bbox_hit(
+                og.buffer(oclr + hw + grid_pad_mm, quad_segs=8),
                 x0_mm, y0_mm, step_mm, W, H,
+                xs_all=xs_all, ys_all=ys_all,
             )
-            if obs_nid < 0:
-                static[K, 0, vm] = -1
-            else:
-                cur_v = static[K, 0, vm]
-                static[K, 0, vm] = np.where((cur_v == 0) | (cur_v == obs_nid), obs_nid, -1)
+            if bbox_hit is None:
+                continue
+            iy0, iy1, ix0, ix1, hit = bbox_hit
+            for li in target_lis:
+                sub = static[wi, li, iy0:iy1, ix0:ix1]
+                if obs_nid < 0:
+                    sub[hit] = -1
+                else:
+                    cur = sub[hit]
+                    sub[hit] = np.where((cur == 0) | (cur == obs_nid), obs_nid, -1)
+        if obs.blocks_vias:
+            _stamp_owner_bbox(
+                static[K, 0],
+                og.buffer(oclr + via_od_mm / 2.0 + grid_pad_mm, quad_segs=8),
+                obs_nid,
+                x0_mm, y0_mm, step_mm, W, H,
+                xs_all=xs_all, ys_all=ys_all,
+            )
 
-    # Stamp pads with net ownership; ignored/unscoped/NC pads become hard -1 walls
+    # Stamp pads with net ownership in place over each pad's local bbox; ignored/unscoped/NC pads become -1 walls
     for pinfo in pads.values():
         is_routable = _is_net_routable(pinfo.net, ignored_nets, include_nets)
         owner = pinfo.net_id if (pinfo.net_id > 0 and is_routable) else -1
@@ -500,21 +665,20 @@ def build_extracted_board(
         for li, pg in pinfo.cu_polys.items():
             for wi, w_um in enumerate(width_um):
                 hw = (w_um / 1000.0) / 2.0
-                m = rasterize_geom(pg.buffer(pclr + hw + grid_pad_mm, quad_segs=10), x0_mm, y0_mm, step_mm, W, H)
-                if owner < 0:
-                    static[wi, li, m] = -1
-                else:
-                    cur = static[wi, li, m]
-                    static[wi, li, m] = np.where((cur == 0) | (cur == owner), owner, -1)
-            vm = rasterize_geom(
+                _stamp_owner_bbox(
+                    static[wi, li],
+                    pg.buffer(pclr + hw + grid_pad_mm, quad_segs=10),
+                    owner,
+                    x0_mm, y0_mm, step_mm, W, H,
+                    xs_all=xs_all, ys_all=ys_all,
+                )
+            _stamp_owner_bbox(
+                static[K, 0],
                 pg.buffer(pclr + via_od_mm / 2.0 + grid_pad_mm, quad_segs=10),
+                owner,
                 x0_mm, y0_mm, step_mm, W, H,
+                xs_all=xs_all, ys_all=ys_all,
             )
-            if owner < 0:
-                static[K, 0, vm] = -1
-            else:
-                cur_v = static[K, 0, vm]
-                static[K, 0, vm] = np.where((cur_v == 0) | (cur_v == owner), owner, -1)
 
     # 1-cell border guard
     static[:, :, 0, :] = -1
@@ -547,6 +711,7 @@ def build_extracted_board(
             for p in pads.values()
             if li in p.cu_polys
         ]
+        items_li.extend(locked_for_stubs[li])
         for hg in holes:
             items_li.append((-1, hg, hole_clr_mm))
         if route_layers[li].startswith("In") and slot_holes and slot_clr_mm > hole_clr_mm:
@@ -557,6 +722,11 @@ def build_extracted_board(
         max_oclr = max((x[2] for x in items_li), default=clr_mm)
         tree_li = sh.STRtree([x[1] for x in items_li]) if items_li else None
         pad_trees[li] = (items_li, tree_li, max_oclr)
+
+    stub_hw = (width_um[0] / 1000.0) / 2.0
+    allowed_stub_edge = board_poly.buffer(-(edge_clr_mm + stub_hw + 0.004))
+    if not allowed_stub_edge.is_empty:
+        sh.prepare(allowed_stub_edge)
 
     def stub_is_clean(
         li: int,
@@ -572,13 +742,11 @@ def build_extracted_board(
         ext_seg = seg.difference(pad_poly) if (pad_poly is not None and not pad_poly.is_empty) else seg
         if ext_seg.is_empty:
             return True
-        hw = (width_um[0] / 1000.0) / 2.0
-        allowed = board_poly.buffer(-(edge_clr_mm + hw + 0.004))
-        if not allowed.is_empty and not allowed.covers(ext_seg):
+        if not allowed_stub_edge.is_empty and not allowed_stub_edge.covers(ext_seg):
             return False
         items_li, tree_li, max_oclr = pad_trees[li]
         if tree_li is not None:
-            q_dist = max(max_oclr, p_clr_mm) + hw + DEFAULT_MARGINS.stub_probe_cushion_mm + 0.01
+            q_dist = max(max_oclr, p_clr_mm) + stub_hw + DEFAULT_MARGINS.stub_probe_cushion_mm + 0.01
             for q_idx in tree_li.query(
                 ext_seg,
                 predicate="dwithin",
@@ -587,11 +755,12 @@ def build_extracted_board(
                 onid, og, oclr = items_li[q_idx]
                 if onid == nid and nid > 0:
                     continue
-                if ext_seg.distance(og) < max(oclr, p_clr_mm) + hw + 0.003:
+                if ext_seg.distance(og) < max(oclr, p_clr_mm) + stub_hw + 0.003:
                     return False
         return True
 
     pin_nodes: Dict[str, Tuple[int, List[Tuple[float, float]]]] = {}
+    pin_node_fallbacks: List[str] = []
     N = W * H
     for key, pinfo in pads.items():
         if not _is_net_routable(pinfo.net, ignored_nets, include_nets):
@@ -654,13 +823,15 @@ def build_extracted_board(
                         stub_seg = sh.LineString([(px, py), (nx_mm, ny_mm)])
                         for wi, w_um in enumerate(width_um):
                             hw_w = (w_um / 1000.0) / 2.0
-                            sm = rasterize_geom(
+                            _stamp_owner_bbox(
+                                static[wi, li],
                                 stub_seg.buffer(max(clr_mm, pinfo.clearance_mm) + hw_w + grid_pad_mm, quad_segs=8),
+                                nid,
                                 x0_mm, y0_mm, step_mm, W, H,
+                                xs_all=xs_all, ys_all=ys_all,
                             )
-                            cur_s = static[wi, li, sm]
-                            static[wi, li, sm] = np.where((cur_s == 0) | (cur_s == nid), nid, -1)
-                        static[0, li, iy, ix] = nid
+                        if static[0, li, iy, ix] == 0:
+                            static[0, li, iy, ix] = nid
                         found_pt = (li * N + iy * W + ix, [(px, py), (nx_mm, ny_mm)])
                         break
                     if found_pt is not None:
@@ -671,11 +842,33 @@ def build_extracted_board(
                 break
 
         if best is None:
-            li = pinfo.layers[0]
-            ix = max(1, min(W - 2, gx))
-            iy = max(1, min(H - 2, gy))
-            static[0, li, iy, ix] = nid
-            best = (li * N + iy * W + ix, [(px, py), (x0_mm + ix * step_mm, y0_mm + iy * step_mm)])
+            # Never silently clobber a -1 hard wall or foreign net cell!
+            pin_node_fallbacks.append(key)
+            li_fb = pinfo.layers[0]
+            ix_fb = max(1, min(W - 2, gx))
+            iy_fb = max(1, min(H - 2, gy))
+            found_safe: Optional[Tuple[int, int, int]] = None
+            for li in pinfo.layers:
+                for rad in range(0, 6):
+                    for dy in range(-rad, rad + 1):
+                        for dx in range(-rad, rad + 1):
+                            ix, iy = gx + dx, gy + dy
+                            if 1 <= ix < W - 1 and 1 <= iy < H - 1:
+                                sv = static[0, li, iy, ix]
+                                if sv == 0 or sv == nid:
+                                    found_safe = (li, ix, iy)
+                                    break
+                        if found_safe is not None:
+                            break
+                    if found_safe is not None:
+                        break
+                if found_safe is not None:
+                    break
+            if found_safe is not None:
+                li_fb, ix_fb, iy_fb = found_safe
+                if static[0, li_fb, iy_fb, ix_fb] == 0:
+                    static[0, li_fb, iy_fb, ix_fb] = nid
+            best = (li_fb * N + iy_fb * W + ix_fb, [(px, py), (x0_mm + ix_fb * step_mm, y0_mm + iy_fb * step_mm)])
         pin_nodes[key] = best
 
     return ExtractedBoardCls(
@@ -710,6 +903,8 @@ def build_extracted_board(
         pin_nodes=pin_nodes,
         slot_holes=slot_holes,
         slot_clr_mm=slot_clr_mm,
+        rule_keepouts=rule_keepouts,
+        pin_node_fallbacks=pin_node_fallbacks,
     )
 
 
@@ -719,14 +914,16 @@ def make_internal_drc_report(
     *,
     source_name: str = "board",
 ) -> Dict[str, Any]:
-    """Build a KiCad DRC v1 JSON report offline using Shapely geometry checks."""
+    """Build a KiCad DRC v1 JSON report offline using exact Shapely geometry checks."""
     clr_mm = eb.clearance_um / 1000.0
     edge_clr_mm = eb.edge_clr_um / 1000.0
+    hole_clr_mm = max(eb.hole_clr_um, eb.clearance_um) / 1000.0
+    h2h_mm = eb.hole_to_hole_um / 1000.0
     via_r = result.via_od_mm / 2.0
+    drill_r = result.via_drill_mm / 2.0
     violations: List[Dict[str, Any]] = []
     unconnected_items: List[Dict[str, Any]] = []
 
-    # Check track-to-foreign-track & track-to-foreign-pad clearance per layer
     by_layer: Dict[int, List[Tuple[str, float, sh.Geometry, Tuple[float, float]]]] = defaultdict(list)
     for net, li, w_mm, p0, p1 in result.tracks:
         if math.hypot(p1[0] - p0[0], p1[1] - p0[1]) < 1e-6:
@@ -734,56 +931,132 @@ def make_internal_drc_report(
         seg = sh.LineString([p0, p1])
         by_layer[li].append((net, float(w_mm), seg, ((p0[0] + p1[0]) / 2.0, (p0[1] + p1[1]) / 2.0)))
 
+    pads_by_layer: Dict[int, List[Tuple[str, str, sh.Geometry, float]]] = defaultdict(list)
+    for p in eb.pads.values():
+        p_clr = max(clr_mm, float(p.clearance_mm))
+        for li, pg in p.cu_polys.items():
+            if pg is not None and not pg.is_empty:
+                pads_by_layer[li].append((p.net, p.key, pg, p_clr))
+
+    hole_geoms = [hg for hg in getattr(eb, "holes", ()) if hg is not None and not hg.is_empty]
+    hole_tree = sh.STRtree(hole_geoms) if hole_geoms else None
+
     allowed_edge = eb.board_poly.buffer(-edge_clr_mm) if not eb.board_poly.is_empty else None
+    if allowed_edge is not None and not allowed_edge.is_empty:
+        sh.prepare(allowed_edge)
+
     for li, items in by_layer.items():
         lname = eb.route_layers[li] if li < len(eb.route_layers) else f"L{li}"
-        if items:
-            tree = sh.STRtree([it[2] for it in items])
-            for idx, (net, w_mm, seg, mid) in enumerate(items):
-                hw = w_mm / 2.0
-                if allowed_edge is not None and not allowed_edge.is_empty and not allowed_edge.covers(seg.buffer(hw)):
+        if not items:
+            continue
+        max_w = max(it[1] for it in items)
+        tree = sh.STRtree([it[2] for it in items])
+        lpads = pads_by_layer.get(li, [])
+        ptree = sh.STRtree([it[2] for it in lpads]) if lpads else None
+        max_pclr = max((it[3] for it in lpads), default=clr_mm)
+
+        for idx, (net, w_mm, seg, mid) in enumerate(items):
+            hw = w_mm / 2.0
+            if allowed_edge is not None and not allowed_edge.is_empty and not allowed_edge.covers(seg.buffer(hw)):
+                violations.append(
+                    {
+                        "type": "copper_edge_clearance",
+                        "severity": "error",
+                        "description": f"Track on {net} ({lname}) violates board edge clearance",
+                        "items": [{"description": f"Track [{net}] on {lname}", "pos": {"x": mid[0], "y": mid[1]}}],
+                    }
+                )
+            for j in tree.query(seg, predicate="dwithin", distance=clr_mm + hw + max_w / 2.0 + 0.05):
+                if j <= idx:
+                    continue
+                onet, ow_mm, oseg, _ = items[j]
+                if onet == net:
+                    continue
+                gap = seg.distance(oseg) - hw - ow_mm / 2.0
+                if gap < clr_mm - 1e-3:
                     violations.append(
                         {
-                            "type": "copper_edge_clearance",
+                            "type": "clearance" if gap >= 0 else "shorting_items",
                             "severity": "error",
-                            "description": f"Track on {net} ({lname}) violates board edge clearance",
-                            "items": [{"description": f"Track [{net}] on {lname}", "pos": {"x": mid[0], "y": mid[1]}}],
+                            "description": (
+                                f"Clearance {gap:.4f} mm < {clr_mm:.4f} mm between {net} and {onet} on {lname}"
+                            ),
+                            "items": [
+                                {"description": f"Track [{net}] on {lname}", "pos": {"x": mid[0], "y": mid[1]}},
+                                {"description": f"Track [{onet}] on {lname}", "pos": {"x": mid[0], "y": mid[1]}},
+                            ],
                         }
                     )
-                for j in tree.query(seg, predicate="dwithin", distance=clr_mm + w_mm + 0.5):
-                    if j <= idx:
+            if ptree is not None:
+                for pi in ptree.query(seg, predicate="dwithin", distance=max_pclr + hw + 0.05):
+                    pnet, pkey, pgeom, p_clr = lpads[pi]
+                    if pnet and pnet == net:
                         continue
-                    onet, ow_mm, oseg, _ = items[j]
-                    if onet == net:
-                        continue
-                    gap = seg.distance(oseg) - hw - ow_mm / 2.0
-                    if gap < clr_mm - 1e-3:
+                    gap = seg.distance(pgeom) - hw
+                    if gap < p_clr - 1e-3:
                         violations.append(
                             {
                                 "type": "clearance" if gap >= 0 else "shorting_items",
                                 "severity": "error",
                                 "description": (
-                                    f"Clearance {gap:.4f} mm < {clr_mm:.4f} mm between {net} and {onet} on {lname}"
+                                    f"Clearance {gap:.4f} mm < {p_clr:.4f} mm between {net} and pad {pkey} on {lname}"
                                 ),
                                 "items": [
                                     {"description": f"Track [{net}] on {lname}", "pos": {"x": mid[0], "y": mid[1]}},
-                                    {"description": f"Track [{onet}] on {lname}", "pos": {"x": mid[0], "y": mid[1]}},
+                                    {"description": f"Pad {pkey} [{pnet}] on {lname}", "pos": {"x": mid[0], "y": mid[1]}},
                                 ],
                             }
                         )
+            if hole_tree is not None:
+                for hi in hole_tree.query(seg, predicate="dwithin", distance=hole_clr_mm + hw + 0.05):
+                    gap = seg.distance(hole_geoms[hi]) - hw
+                    if gap < hole_clr_mm - 1e-3:
+                        violations.append(
+                            {
+                                "type": "hole_clearance",
+                                "severity": "error",
+                                "description": f"Track on {net} ({lname}) hole clearance {gap:.4f} mm < {hole_clr_mm:.4f} mm",
+                                "items": [{"description": f"Track [{net}] on {lname}", "pos": {"x": mid[0], "y": mid[1]}}],
+                            }
+                        )
 
-    # Check vias against each other
+    # Check vias against board edge, each other, foreign tracks, foreign pads, and holes
     if result.vias:
+        via_edge_allowed = eb.board_poly.buffer(-(edge_clr_mm + via_r)) if not eb.board_poly.is_empty else None
+        if via_edge_allowed is not None and not via_edge_allowed.is_empty:
+            sh.prepare(via_edge_allowed)
         vpts = [sh.Point(x, y) for _, x, y in result.vias]
         vtree = sh.STRtree(vpts)
+        via_pair_req = max(result.via_od_mm + clr_mm, result.via_drill_mm + h2h_mm)
+        track_trees_by_layer = {
+            li: (items, sh.STRtree([it[2] for it in items]), max(it[1] for it in items))
+            for li, items in by_layer.items()
+            if items
+        }
+        pad_trees_by_layer = {
+            li: (lpads, sh.STRtree([it[2] for it in lpads]), max(it[3] for it in lpads))
+            for li, lpads in pads_by_layer.items()
+            if lpads
+        }
         for i, (net, vx, vy) in enumerate(result.vias):
-            for j in vtree.query(vpts[i], predicate="dwithin", distance=result.via_od_mm + clr_mm + 0.05):
+            vpt = vpts[i]
+            if via_edge_allowed is not None and not via_edge_allowed.is_empty and not via_edge_allowed.covers(vpt):
+                violations.append(
+                    {
+                        "type": "copper_edge_clearance",
+                        "severity": "error",
+                        "description": f"Via on {net} violates board edge clearance",
+                        "items": [{"description": f"Via [{net}]", "pos": {"x": vx, "y": vy}}],
+                    }
+                )
+            for j in vtree.query(vpt, predicate="dwithin", distance=via_pair_req + 0.05):
                 if j <= i:
                     continue
                 onet, ox, oy = result.vias[j]
                 if onet == net:
                     continue
-                gap = math.hypot(vx - ox, vy - oy) - 2.0 * via_r
+                dist = math.hypot(vx - ox, vy - oy)
+                gap = dist - 2.0 * via_r
                 if gap < clr_mm - 1e-3:
                     violations.append(
                         {
@@ -796,6 +1069,60 @@ def make_internal_drc_report(
                             ],
                         }
                     )
+            for li, (items, ttree, max_w) in track_trees_by_layer.items():
+                lname = eb.route_layers[li] if li < len(eb.route_layers) else f"L{li}"
+                for ti in ttree.query(vpt, predicate="dwithin", distance=via_r + max_w / 2.0 + clr_mm + 0.05):
+                    onet, ow_mm, oseg, _ = items[ti]
+                    if onet == net:
+                        continue
+                    gap = vpt.distance(oseg) - via_r - ow_mm / 2.0
+                    if gap < clr_mm - 1e-3:
+                        violations.append(
+                            {
+                                "type": "clearance" if gap >= 0 else "shorting_items",
+                                "severity": "error",
+                                "description": (
+                                    f"Via [{net}] to Track [{onet}] clearance {gap:.4f} mm < {clr_mm:.4f} mm on {lname}"
+                                ),
+                                "items": [
+                                    {"description": f"Via [{net}]", "pos": {"x": vx, "y": vy}},
+                                    {"description": f"Track [{onet}] on {lname}", "pos": {"x": vx, "y": vy}},
+                                ],
+                            }
+                        )
+            for li, (lpads, ptree, max_pclr) in pad_trees_by_layer.items():
+                lname = eb.route_layers[li] if li < len(eb.route_layers) else f"L{li}"
+                for pi in ptree.query(vpt, predicate="dwithin", distance=via_r + max_pclr + 0.05):
+                    pnet, pkey, pgeom, p_clr = lpads[pi]
+                    if pnet and pnet == net:
+                        continue
+                    gap = vpt.distance(pgeom) - via_r
+                    if gap < p_clr - 1e-3:
+                        violations.append(
+                            {
+                                "type": "clearance" if gap >= 0 else "shorting_items",
+                                "severity": "error",
+                                "description": (
+                                    f"Via [{net}] to Pad {pkey} clearance {gap:.4f} mm < {p_clr:.4f} mm on {lname}"
+                                ),
+                                "items": [
+                                    {"description": f"Via [{net}]", "pos": {"x": vx, "y": vy}},
+                                    {"description": f"Pad {pkey} [{pnet}] on {lname}", "pos": {"x": vx, "y": vy}},
+                                ],
+                            }
+                        )
+            if hole_tree is not None:
+                v_hole_req = max(hole_clr_mm + via_r, h2h_mm + drill_r)
+                for hi in hole_tree.query(vpt, predicate="dwithin", distance=v_hole_req + 0.05):
+                    if vpt.distance(hole_geoms[hi]) < v_hole_req - 1e-3:
+                        violations.append(
+                            {
+                                "type": "hole_clearance",
+                                "severity": "error",
+                                "description": f"Via [{net}] violates hole clearance",
+                                "items": [{"description": f"Via [{net}]", "pos": {"x": vx, "y": vy}}],
+                            }
+                        )
 
     for fail in result.unrouted_net_failures:
         unconnected_items.append(
@@ -878,6 +1205,7 @@ def stitch_gnd_vias(
     allowed_edge = eb.board_poly.buffer(-(edge_clr_mm + via_r + margin_mm))
     if allowed_edge.is_empty:
         return []
+    sh.prepare(allowed_edge)
 
     # Build exact Shapely obstacle STRtree with per-item required center-to-geometry distance.
     obs: List[Tuple[sh.Geometry, float]] = []
@@ -904,7 +1232,7 @@ def stitch_gnd_vias(
             obs.append((hg, hole_lim))
 
     if slot_clr_mm > hole_clr_mm:
-        slot_lim = slot_clr_mm + via_r + margin_mm
+        slot_lim = max(slot_clr_mm + via_r, h2h_mm + drill_r) + margin_mm
         for sg in getattr(eb, "slot_holes", ()):
             if sg is not None and not sg.is_empty:
                 obs.append((sg, slot_lim))
@@ -928,7 +1256,8 @@ def stitch_gnd_vias(
     max_lim = max((lim for _, lim in obs), default=0.0)
     tree = sh.STRtree([g for g, _ in obs]) if obs else None
 
-    # Pre-filter with KernelHandle.available(gnd_nid, kh.K) when libslime_route.so is loadable.
+    # Pre-filter with KernelHandle.available(gnd_nid, kh.K) when libslime_route.so is loadable,
+    # stamping final tracks & vias in place over their local bboxes (zero full-board mask allocs).
     kh: Any = None
     avail: Optional[np.ndarray] = None
     try:
@@ -936,20 +1265,27 @@ def stitch_gnd_vias(
 
         K = len(eb.width_um)
         static_now = eb.static.copy()
+        xs_all = eb.x0_mm + np.arange(eb.W, dtype=np.float64) * step_mm
+        ys_all = eb.y0_mm + np.arange(eb.H, dtype=np.float64) * step_mm
         for _net, _li, w_mm, p0, p1 in result.tracks:
             if math.hypot(p1[0] - p0[0], p1[1] - p0[1]) < 1e-6:
                 continue
             hw = float(w_mm) / 2.0
             seg = sh.LineString([p0, p1])
             vbuf = max(clr_mm + via_r, hole_clr_mm + drill_r) + hw + margin_mm
-            vm = rasterize_geom(seg.buffer(vbuf, quad_segs=6), eb.x0_mm, eb.y0_mm, step_mm, eb.W, eb.H)
-            static_now[K, 0, vm] = -1
+            _stamp_wall_bbox(
+                static_now[K, 0],
+                seg.buffer(vbuf, quad_segs=6),
+                eb.x0_mm, eb.y0_mm, step_mm, eb.W, eb.H,
+                xs_all=xs_all, ys_all=ys_all,
+            )
         for _net, vx, vy in result.vias:
-            vm = rasterize_geom(
+            _stamp_wall_bbox(
+                static_now[K, 0],
                 sh.Point(vx, vy).buffer(existing_via_lim, quad_segs=8),
                 eb.x0_mm, eb.y0_mm, step_mm, eb.W, eb.H,
+                xs_all=xs_all, ys_all=ys_all,
             )
-            static_now[K, 0, vm] = -1
         kh = KernelHandle(
             eb.W, eb.H, len(eb.route_layers), eb.step_um, eb.clearance_um, eb.width_um,
             max(150, round(via_od_mm * 1000.0)), eb.clearance_um, static_now,
@@ -974,8 +1310,12 @@ def stitch_gnd_vias(
             gnd_refs.append((float(p.xy_mm[0]), float(p.xy_mm[1])))
 
     def _is_clear(vx: float, vy: float, min_ref_sep: float) -> bool:
-        if any(math.hypot(vx - ox, vy - oy) < min_ref_sep for ox, oy in gnd_refs):
-            return False
+        min_sep_sq = min_ref_sep * min_ref_sep
+        for ox, oy in gnd_refs:
+            dx = vx - ox
+            dy = vy - oy
+            if dx * dx + dy * dy < min_sep_sq:
+                return False
         pt = sh.Point(vx, vy)
         if not allowed_edge.covers(pt):
             return False

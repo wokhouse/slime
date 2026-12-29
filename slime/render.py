@@ -155,7 +155,7 @@ def _copy_sidecars(pcb_path: Path, project_dir: Path, source_dir: Path | None) -
         for sdir in search_dirs:
             cand = sdir / model_dir_name
             if cand.is_dir():
-                shutil.copytree(cand, dst_dir, symlinks=False)
+                shutil.copytree(cand, dst_dir, symlinks=False, ignore_dangling_symlinks=True)
                 break
 
 
@@ -200,7 +200,7 @@ def render_kicad_catalog(
     clean_fab = _validate_fab_options(fab_options)
 
     pcb = Path(pcb_path).resolve(strict=True)
-    if pcb.suffix != ".kicad_pcb":
+    if not pcb.is_file() or pcb.suffix != ".kicad_pcb":
         raise ValueError(f"expected a .kicad_pcb file, got {pcb}")
 
     paths = resolve_render_paths()
@@ -222,6 +222,13 @@ def render_kicad_catalog(
     board_sha_before = _sha256(pcb)
     preset_before = preset_fingerprint()
     t0 = time.monotonic()
+    deadline = t0 + float(timeout_s)
+
+    def _remaining_timeout(stage: str) -> float:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError(f"render timed out after {timeout_s}s before {stage}")
+        return rem
 
     scratch_root = Path(os.environ.get("TMPDIR") or str(dest.parent))
     scratch_root.mkdir(parents=True, exist_ok=True)
@@ -234,7 +241,7 @@ def render_kicad_catalog(
         extra_binds.extend(["--ro-bind", kicad_cli_parent, kicad_cli_parent])
         box_path = f"{kicad_cli_parent}:{box_path}"
 
-    with tempfile.TemporaryDirectory(prefix="rf-sexyrendr-", dir=scratch_root) as tmp_str:
+    with tempfile.TemporaryDirectory(prefix="slime-sexyrendr-", dir=scratch_root) as tmp_str:
         work = Path(tmp_str).resolve()
         (work / "home").mkdir(mode=0o700)
         (work / "run").mkdir(mode=0o700)
@@ -285,7 +292,7 @@ def render_kicad_catalog(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout_s,
+            timeout=_remaining_timeout("kicad-cli glb init"),
         )
         if init_proc.returncode != 0:
             raise RuntimeError(f"kicad-cli glb init failed: {init_proc.stderr.strip() or init_proc.stdout.strip()}")
@@ -297,7 +304,7 @@ def render_kicad_catalog(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout_s,
+            timeout=_remaining_timeout("SexyRendr prepare"),
         )
         if prep_proc.returncode != 0:
             raise RuntimeError(f"SexyRendr prepare failed: {prep_proc.stderr.strip() or prep_proc.stdout.strip()}")
@@ -306,6 +313,8 @@ def render_kicad_catalog(
             scene_info = json.loads(prep_proc.stdout)
         except json.JSONDecodeError as exc:
             raise RuntimeError(f"SexyRendr prepare emitted non-JSON output: {prep_proc.stdout[:400]!r}") from exc
+        if not isinstance(scene_info, dict) or not isinstance(scene_info.get("scene_json"), str):
+            raise RuntimeError(f"SexyRendr prepare emitted unexpected JSON payload: {prep_proc.stdout[:400]!r}")
 
         scene_json = Path(scene_info["scene_json"]).resolve()
         try:
@@ -334,7 +343,7 @@ def render_kicad_catalog(
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
-                timeout=timeout_s,
+                timeout=_remaining_timeout("catalog renderer"),
             )
             combined_log = "\n".join(filter(None, (cat_proc.stdout, cat_proc.stderr)))
             if cat_proc.returncode != 0:

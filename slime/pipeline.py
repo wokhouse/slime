@@ -62,12 +62,15 @@ def plan_board(source: str | Path | BoardSpec, *, out_dir: str | Path | None = N
         spec, board = source, None
     else:
         board = Path(source)
+        if not board.is_file():
+            raise FileNotFoundError(f'board file not found: {board}')
         spec = None
     directory = Path(out_dir) if out_dir is not None else None
     if render and (board is None or directory is None):
         raise ValueError('render=True requires a .kicad_pcb source and out_dir')
     if spec is None:
-        assert board is not None
+        if board is None:
+            raise ValueError('a .kicad_pcb path or BoardSpec is required')
         spec = kicad_io.load_kicad_board(board, face=face)
     if directory is not None:
         directory.mkdir(parents=True, exist_ok=True)

@@ -8,7 +8,7 @@ from typing import Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
 import shapely as sh
-from shapely.affinity import rotate, translate
+from shapely.affinity import affine_transform, translate
 
 from slime.config import DEFAULT_GRID_NM, NM
 from slime.nets import is_ground_net
@@ -132,15 +132,52 @@ def transformed_point(
     return int(x1 + rx), int(y1 + ry)
 
 
+def transformed_bounds(
+    bounds: Tuple[float, float, float, float],
+    x0: int,
+    y0: int,
+    a0: float,
+    x1: int,
+    y1: int,
+    a1: float,
+) -> Optional[Tuple[float, float, float, float]]:
+    """Exact O(1) AABB transform for cardinal rotations; returns None for arbitrary angles."""
+    bx0, by0, bx1, by1 = bounds
+    da = norm_angle(a0 - a1)
+    if da == 0.0:
+        dx = x1 - x0
+        dy = y1 - y0
+        return (bx0 + dx, by0 + dy, bx1 + dx, by1 + dy)
+    if da == 90.0:
+        return (x1 - (by1 - y0), y1 + (bx0 - x0), x1 - (by0 - y0), y1 + (bx1 - x0))
+    if da == 180.0:
+        return (x1 - (bx1 - x0), y1 - (by1 - y0), x1 - (bx0 - x0), y1 - (by0 - y0))
+    if da == 270.0:
+        return (x1 + (by0 - y0), y1 - (bx1 - x0), x1 + (by1 - y0), y1 - (bx0 - x0))
+    return None
+
+
 def transformed_poly(
     poly: sh.Geometry, x0: int, y0: int, a0: float, x1: int, y1: int, a1: float
 ) -> sh.Geometry:
-    """Exact KiCad 10 polygon transform in integer nm."""
+    """Exact KiCad 10 polygon transform in integer nm (single-pass affine)."""
     da = norm_angle(a0 - a1)
-    g = poly if da == 0.0 else rotate(poly, da, origin=(x0, y0))
-    if x1 != x0 or y1 != y0:
-        g = translate(g, x1 - x0, y1 - y0)
-    return g
+    if da == 0.0:
+        if x1 == x0 and y1 == y0:
+            return poly
+        return translate(poly, x1 - x0, y1 - y0)
+    if da == 90.0:
+        c, s = 0.0, 1.0
+    elif da == 180.0:
+        c, s = -1.0, 0.0
+    elif da == 270.0:
+        c, s = 0.0, -1.0
+    else:
+        rad = math.radians(da)
+        c, s = math.cos(rad), math.sin(rad)
+    xoff = x1 - c * x0 + s * y0
+    yoff = y1 - s * x0 - c * y0
+    return affine_transform(poly, (c, -s, s, c, xoff, yoff))
 
 
 def part_court_at(part: PartSpec, pose: Pose) -> sh.Geometry:
@@ -210,7 +247,11 @@ def _mst_edges(pts: List[Tuple[int, int]]) -> List[Tuple[Tuple[int, int], Tuple[
 
 
 def count_ratsnest_crossings(
-    spec: BoardSpec, poses: Dict[str, Pose], exclude_nets: Optional[Iterable[str]] = None
+    spec: BoardSpec,
+    poses: Dict[str, Pose],
+    exclude_nets: Optional[Iterable[str]] = None,
+    *,
+    pad_lookup: Optional[Dict[Tuple[str, str], PadSpec]] = None,
 ) -> int:
     """Exact count of proper crossings among MST edges of signal/local nets.
 
@@ -220,10 +261,11 @@ def count_ratsnest_crossings(
     """
     skip = set(exclude_nets) if exclude_nets is not None else None
     ax_l, ay_l, bx_l, by_l, nid_l = [], [], [], [], []
-    pad_lookup: Dict[Tuple[str, str], PadSpec] = {}
-    for r, p in spec.parts.items():
-        for pd in p.pads:
-            pad_lookup.setdefault((r, pd.num), pd)
+    if pad_lookup is None:
+        pad_lookup = {}
+        for r, p in spec.parts.items():
+            for pd in p.pads:
+                pad_lookup.setdefault((r, pd.num), pd)
     net_idx = 0
     for net in spec.nets:
         if len(net.pins) < 2 or len(net.pins) > 16:
@@ -336,6 +378,10 @@ def verify_hard_geometry(spec: BoardSpec, poses: Dict[str, Pose]) -> List[str]:
     moved_refs = set()
     for r, part in spec.parts.items():
         pose = poses[r]
+        if not math.isfinite(pose.ang_deg):
+            issues.append(f"invalid_angle:{r}")
+            courts[r] = sh.Polygon()
+            continue
         if part.fixed:
             if pose.x_nm != part.x0_nm or pose.y_nm != part.y0_nm or norm_angle(pose.ang_deg) != norm_angle(part.ang0_deg):
                 issues.append(f"fixed_moved:{r}")
@@ -355,9 +401,13 @@ def verify_hard_geometry(spec: BoardSpec, poses: Dict[str, Pose]) -> List[str]:
         if part.fixed:
             continue
         c = courts[r]
+        if c.is_empty:
+            continue
         if not spec.allowed_poly.covers(c):
             issues.append(f"outside_allowed:{r}")
         for ob in spec.obstacles:
+            if ob.poly.is_empty:
+                continue
             d = c.distance(ob.poly)
             if d < ob.gap_nm - 1 or (ob.gap_nm == 0 and sh.relate_pattern(c, ob.poly, "T********")):
                 issues.append(f"obstacle:{r}:{ob.id}:{d/NM:.4f}")
@@ -391,11 +441,11 @@ def verify_hard_geometry(spec: BoardSpec, poses: Dict[str, Pose]) -> List[str]:
         if not spec.edge_poly.covers(poly):
             issues.append(f"moving_rule_outside_edge:{mr.id}")
         for ob in spec.obstacles:
-            if ob.kind in ("drill", "rule", "service"):
+            if ob.kind in ("drill", "rule", "service") and not ob.poly.is_empty:
                 if poly.distance(ob.poly) < mr.gap_nm - 1:
                     issues.append(f"moving_rule_obstacle:{mr.id}:{ob.id}")
         for r, c in courts.items():
-            if r not in mr.owners and spec.parts[r].face == spec.face:
+            if r not in mr.owners and spec.parts[r].face == spec.face and not c.is_empty:
                 if poly.distance(c) < mr.gap_nm - 1:
                     issues.append(f"moving_rule_court:{mr.id}:{r}")
 
@@ -415,11 +465,13 @@ def verify_hard_geometry(spec: BoardSpec, poses: Dict[str, Pose]) -> List[str]:
         checked.add(key)
         if spec.parts[a].fixed and spec.parts[b].fixed:
             continue
+        if geoms[i].is_empty or geoms[j].is_empty:
+            continue
         floor = spec.gap_nm
         if a not in moved_refs and b not in moved_refs and key in spec.fixed_pair_exceptions:
             floor = spec.fixed_pair_exceptions[key]
         d = geoms[i].distance(geoms[j])
-        if d < floor - 1:
+        if d < floor - 1 or (floor == 0 and sh.relate_pattern(geoms[i], geoms[j], "T********")):
             issues.append(f"court_gap:{a}:{b}:{d/NM:.4f}")
 
     # Check foreign-net copper pad clearances for movable parts
@@ -507,7 +559,7 @@ def architectural_metrics(
         if len(pts) <= 16:
             total_mst_mm += mst
 
-    crossings = count_ratsnest_crossings(spec, poses)
+    crossings = count_ratsnest_crossings(spec, poses, pad_lookup=pad_lookup)
 
     # Orientation coherence: within each role/module, fraction of 2-pin passives sharing dominant axis (H vs V)
     by_group: Dict[str, List[int]] = defaultdict(list)
@@ -559,15 +611,36 @@ def architectural_metrics(
     # Inter-module breathing avenue (median gap between distinct movable module bounding boxes)
     avenue_mm = 0.0
     if module_map:
-        mod_polys: Dict[str, List[sh.Geometry]] = defaultdict(list)
+        mod_bounds: Dict[str, List[float]] = {}
         for r, p in spec.parts.items():
-            if not p.fixed and r in module_map:
-                mod_polys[module_map[r]].append(part_court_at(p, poses[r]))
-        mboxes = [sh.union_all(ps).envelope for ps in mod_polys.values() if ps]
+            if not p.fixed and r in module_map and not p.court0.is_empty:
+                cb = part_court_at(p, poses[r]).bounds
+                mid = module_map[r]
+                cur_b = mod_bounds.get(mid)
+                if cur_b is None:
+                    mod_bounds[mid] = [cb[0], cb[1], cb[2], cb[3]]
+                else:
+                    if cb[0] < cur_b[0]:
+                        cur_b[0] = cb[0]
+                    if cb[1] < cur_b[1]:
+                        cur_b[1] = cb[1]
+                    if cb[2] > cur_b[2]:
+                        cur_b[2] = cb[2]
+                    if cb[3] > cur_b[3]:
+                        cur_b[3] = cb[3]
+        mboxes = [tuple(b) for b in mod_bounds.values()]
         if len(mboxes) >= 2:
             nearest = []
             for i, a in enumerate(mboxes):
-                dmin = min(a.distance(b) for j, b in enumerate(mboxes) if j != i)
+                dmin = math.inf
+                for j, b in enumerate(mboxes):
+                    if j == i:
+                        continue
+                    dx = max(0.0, max(a[0] - b[2], b[0] - a[2]))
+                    dy = max(0.0, max(a[1] - b[3], b[1] - a[3]))
+                    d = math.hypot(dx, dy)
+                    if d < dmin:
+                        dmin = d
                 nearest.append(dmin / NM)
             avenue_mm = float(np.median(nearest))
 

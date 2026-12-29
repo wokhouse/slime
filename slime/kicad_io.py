@@ -52,16 +52,28 @@ def save_poses_json(path: str | Path, poses: Mapping[str, Pose]) -> Path:
 
 
 def load_poses_json(path: str | Path) -> dict[str, Pose]:
-    def coord(record, axis):
+    def coord(ref, record, axis):
         if axis + "_nm" in record:
             return record[axis + "_nm"]
-        return round(record[axis + "_mm"] * NM)
+        if axis + "_mm" in record:
+            val = record[axis + "_mm"]
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+                raise ValueError(f"{ref}: {axis}_mm must be a finite number")
+            return round(val * NM)
+        raise ValueError(f"{ref}: missing {axis}_nm / {axis}_mm")
 
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
-    return {
-        ref: _check_pose(ref, Pose(coord(q, "x"), coord(q, "y"), float(q["ang_deg"])))
-        for ref, q in data.items()
-    }
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"{path}: expected a JSON object mapping references to poses")
+    out: dict[str, Pose] = {}
+    for ref, q in raw.items():
+        if not isinstance(q, Mapping) or "ang_deg" not in q:
+            raise ValueError(f"{ref}: pose must be an object containing ang_deg")
+        ang = q["ang_deg"]
+        if isinstance(ang, bool) or not isinstance(ang, (int, float)) or not math.isfinite(ang):
+            raise ValueError(f"{ref}: ang_deg must be a finite number")
+        out[ref] = _check_pose(ref, Pose(coord(ref, q, "x"), coord(ref, q, "y"), float(ang)))
+    return out
 
 
 def _pcbnew():
@@ -154,6 +166,32 @@ def _locked(fp):
     return bool(fp.IsLocked() or fp.GetParentGroup() or any(p.IsLocked() for p in fp.Pads()))
 
 
+def _clip_to_edge(poly: sh.Geometry, edge: sh.Geometry) -> sh.Geometry:
+    """Clip a keepout/rule polygon to the board outline, dropping degenerate boundary artifacts."""
+    if poly.is_empty:
+        return sh.Polygon()
+    clipped = poly.intersection(edge)
+    if clipped.is_empty:
+        return sh.Polygon()
+    if isinstance(clipped, sh.GeometryCollection):
+        polys = [g for g in clipped.geoms if isinstance(g, (sh.Polygon, sh.MultiPolygon)) and not g.is_empty]
+        if not polys:
+            return sh.Polygon()
+        clipped = sh.unary_union(polys)
+    if not isinstance(clipped, (sh.Polygon, sh.MultiPolygon)) or clipped.is_empty or clipped.area <= 0:
+        return sh.Polygon()
+    return clipped
+
+
+def _is_placement_rule_area(zone, cu_layer: int) -> bool:
+    """Return True when a KiCad 10 RULE_AREA blocks pads or footprints on `cu_layer`."""
+    if not zone.GetIsRuleArea():
+        return False
+    if not zone.IsOnLayer(cu_layer):
+        return False
+    return bool(zone.GetDoNotAllowPads() or zone.GetDoNotAllowFootprints())
+
+
 def _drills(k, fp, face, gap_nm):
     for i, d in enumerate(fp.Pads()):
         sz = d.GetDrillSize()
@@ -161,10 +199,13 @@ def _drills(k, fp, face, gap_nm):
             hole = k.SHAPE_POLY_SET()
             if not d.TransformHoleToPolygon(hole, 0, 250, k.ERROR_OUTSIDE):
                 raise ValueError(f"{fp.GetReference()}: cannot extract drill {i}")
+            poly = shape_poly_set_to_shapely(hole, unit="nm", fix_invalid=True, allow_empty=True)
+            if poly.is_empty:
+                raise ValueError(f"{fp.GetReference()}: empty drill geometry for pad {i}")
             yield ObstacleSpec(
                 f"drill:{fp.GetReference()}:{i}",
                 face,
-                shape_poly_set_to_shapely(hole, unit="nm", fix_invalid=True),
+                poly,
                 gap_nm,
                 "drill",
             )
@@ -188,8 +229,10 @@ def load_kicad_board(
         raise ValueError("face must be F or B")
     if any(not math.isfinite(v) or v < 0 for v in (edge_inset_mm, gap_mm, copper_gap_mm)):
         raise ValueError("inset and gaps must be nonnegative and finite")
-    k = _pcbnew()
     path = Path(pcb_path).resolve(strict=True)
+    if not path.is_file() or path.suffix != ".kicad_pcb":
+        raise ValueError(f"expected a .kicad_pcb file, got {path}")
+    k = _pcbnew()
     board = k.LoadBoard(str(path))
     try:
         has_tracks = bool(board.GetTracks())
@@ -198,7 +241,7 @@ def load_kicad_board(
             raise ValueError("routed, via-bearing, or zone-filled board; pass allow_routed=True to inspect")
         outlines = k.SHAPE_POLY_SET()
         if not board.GetBoardPolygonOutlines(outlines, False):
-            raise ValueError("invalid Edge.Cuts")
+            raise ValueError(f"invalid or unclosed Edge.Cuts in {path.name}")
         edge = shape_poly_set_to_shapely(outlines, unit="nm", fix_invalid=True)
         allowed = edge.buffer(-edge_inset_mm * NM, join_style="mitre")
         if allowed.is_empty:
@@ -210,20 +253,19 @@ def load_kicad_board(
         parts = {}
         obstacles = []
         for i, zone in enumerate(board.Zones()):
-            if (
-                zone.GetIsRuleArea()
-                and zone.IsOnLayer(cu)
-                and (zone.GetDoNotAllowPads() or zone.GetDoNotAllowFootprints())
-            ):
-                obstacles.append(
-                    ObstacleSpec(
-                        f"zone{i}:{zone.GetZoneName()}",
-                        face,
-                        shape_poly_set_to_shapely(zone.Outline(), unit="nm", fix_invalid=True),
-                        0,
-                        "rule",
+            if _is_placement_rule_area(zone, cu):
+                raw_poly = shape_poly_set_to_shapely(zone.Outline(), unit="nm", fix_invalid=True, allow_empty=True)
+                clipped = _clip_to_edge(raw_poly, edge)
+                if not clipped.is_empty:
+                    obstacles.append(
+                        ObstacleSpec(
+                            f"zone{i}:{zone.GetZoneName()}",
+                            face,
+                            clipped,
+                            0,
+                            "rule",
+                        )
                     )
-                )
         pins = defaultdict(list)
         for ref, fp in sorted(_footprints(board).items()):
             side = "B" if fp.IsFlipped() else "F"
@@ -241,6 +283,24 @@ def load_kicad_board(
             if fixed:
                 # Drills pass through the board even when their owner isn't an anchor.
                 obstacles.extend(_drills(k, fp, face, round(copper_gap_mm * NM)))
+                # Fixed footprints (e.g. RF modules) may own embedded placement keepouts.
+                if hasattr(fp, "Zones"):
+                    for zi, zone in enumerate(fp.Zones()):
+                        if _is_placement_rule_area(zone, cu):
+                            raw_poly = shape_poly_set_to_shapely(
+                                zone.Outline(), unit="nm", fix_invalid=True, allow_empty=True
+                            )
+                            clipped = _clip_to_edge(raw_poly, edge)
+                            if not clipped.is_empty:
+                                obstacles.append(
+                                    ObstacleSpec(
+                                        f"fpzone:{ref}:{zi}:{zone.GetZoneName()}",
+                                        face,
+                                        clipped,
+                                        0,
+                                        "rule",
+                                    )
+                                )
             if opposite and (not include_opposite_anchors or pad_count < 3):
                 continue
             pos = fp.GetPosition()
@@ -294,6 +354,8 @@ def apply_poses_to_kicad(
 ) -> Path:
     """Write a separate board, publishing it only after a native KiCad round trip."""
     src = Path(src_pcb_path).resolve(strict=True)
+    if not src.is_file() or src.suffix != ".kicad_pcb":
+        raise ValueError(f"expected a .kicad_pcb file, got {src}")
     dst = Path(dst_pcb_path)
     if src == dst.resolve() or (dst.exists() and src.samefile(dst)):
         raise ValueError("destination must not be the source board")
@@ -305,23 +367,26 @@ def apply_poses_to_kicad(
         work = Path(tmp) / dst.name
         shutil.copyfile(src, work)
         board = k.LoadBoard(str(work))
-        fps = _footprints(board)
-        expected = {}
-        for ref, fp in fps.items():
-            p = fp.GetPosition()
-            expected[ref] = Pose(p.x, p.y, fp.GetOrientationDegrees())
-        for ref, q in poses.items():
-            if ref.startswith("OPP_"):
-                continue
-            if ref not in fps:
-                raise ValueError(f"unknown footprint: {ref}")
-            expected[ref] = _check_pose(ref, q)
-            fps[ref].SetPosition(k.VECTOR2I(q.x_nm, q.y_nm))
-            fps[ref].SetOrientationDegrees(q.ang_deg)
-        if not k.SaveBoard(str(work), board, True):
-            raise RuntimeError(f"KiCad could not save {dst}")
-        # Release the writer SWIG BOARD before loading the verification instance.
-        del fps, board
+        try:
+            fps = _footprints(board)
+            expected = {}
+            for ref, fp in fps.items():
+                p = fp.GetPosition()
+                expected[ref] = Pose(p.x, p.y, fp.GetOrientationDegrees())
+            for ref, q in poses.items():
+                if ref.startswith("OPP_"):
+                    continue
+                if ref not in fps:
+                    raise ValueError(f"unknown footprint: {ref}")
+                expected[ref] = _check_pose(ref, q)
+                fps[ref].SetPosition(k.VECTOR2I(q.x_nm, q.y_nm))
+                fps[ref].SetOrientationDegrees(q.ang_deg)
+            if not k.SaveBoard(str(work), board, True):
+                raise RuntimeError(f"KiCad could not save {dst}")
+            del fps
+        finally:
+            # Release the writer SWIG BOARD before loading the verification instance.
+            del board
 
         reloaded = k.LoadBoard(str(work))
         try:

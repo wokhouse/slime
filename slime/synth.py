@@ -7,7 +7,7 @@ assignments, monotone zero-crossing passive orderings, and 180-degree passive fl
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import combinations
 import math
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -28,6 +28,7 @@ from slime.model import (
     transformed_poly,
 )
 from slime.nets import is_ground_net
+from slime.spatial import PartLocalCache, fine_pitch_escape_standoff_nm
 
 
 @dataclass(frozen=True)
@@ -64,10 +65,19 @@ class MacroTemplate:
     # Non-convex tight sub-rectangles (IC core + each wrapped edge rank) so empty slime corners stay open!
     sub_boxes_nm: Tuple[Tuple[int, int, int, int], ...] = ()
     wrap_score: float = 0.0
+    # Cached relative bounds & pad centers for O(1) legality/energy queries in architect.py & spatial.py
+    rel_court_bounds: Dict[str, Tuple[float, float, float, float]] = field(default_factory=dict)
+    rel_pad_bounds: Tuple[Tuple[float, float, float, float], ...] = ()
+    rel_pad_xy: Dict[Tuple[str, str], Tuple[int, int]] = field(default_factory=dict)
 
 
-def _local_bbox_at_angle(part: PartSpec, ang_deg: float) -> Tuple[int, int, int, int]:
+def _local_bbox_at_angle(
+    part: PartSpec, ang_deg: float, local_cache: Optional[PartLocalCache] = None
+) -> Tuple[int, int, int, int]:
     """Courtyard bounding box centered around origin (0,0) when footprint is at (0,0,ang_deg)."""
+    if local_cache is not None:
+        cb = local_cache.get(part.ref, ang_deg).court_bounds
+        return round(cb[0]), round(cb[1]), round(cb[2]), round(cb[3])
     c = part_court_at(part, Pose(0, 0, ang_deg))
     x0, y0, x1, y1 = c.bounds
     return round(x0), round(y0), round(x1), round(y1)
@@ -79,20 +89,22 @@ def _best_two_pin_polarity(
     cy_nm: int,
     axis: str,  # 'H' (0 or 180) or 'V' (90 or 270)
     net_targets: Dict[str, Tuple[float, float]],
+    local_cache: Optional[PartLocalCache] = None,
 ) -> float:
     """Choose 0 vs 180 (for H) or 90 vs 270 (for V) to face each pad toward its electrical target."""
+    if not part.can_rotate:
+        return norm_angle(part.ang0_deg)
     # First detect which cardinal angle actually makes the part wide (H) vs tall (V)
-    b0 = _local_bbox_at_angle(part, 0.0)
+    b0 = _local_bbox_at_angle(part, 0.0, local_cache)
     w0, h0 = b0[2] - b0[0], b0[3] - b0[1]
     if w0 >= h0:
         cand_angles = (0.0, 180.0) if axis == "H" else (90.0, 270.0)
     else:
         cand_angles = (90.0, 270.0) if axis == "H" else (0.0, 180.0)
 
-    cand_angles = tuple(a for a in cand_angles if norm_angle(a) in {norm_angle(x) for x in part.allowed_angles})
+    allowed_set = {norm_angle(x) for x in part.allowed_angles}
+    cand_angles = tuple(a for a in cand_angles if norm_angle(a) in allowed_set)
     if not cand_angles:
-        return norm_angle(part.ang0_deg)
-    if not part.can_rotate:
         return norm_angle(part.ang0_deg)
 
     best_ang = cand_angles[0]
@@ -122,10 +134,32 @@ def _validate_and_pack_template(
     sub_groups: Optional[List[List[str]]] = None,
     wrap_score: float = 0.0,
     per_edge_coherent: bool = False,
+    local_cache: Optional[PartLocalCache] = None,
 ) -> Optional[MacroTemplate]:
     """Verify internal courtyard & copper clearance, normalize to (0,0) bbox origin, score."""
     members = mod.members
-    courts = {r: part_court_at(spec.parts[r], abs_poses[r]) for r in members}
+    member_set = set(members)
+    courts: Dict[str, sh.Geometry] = {}
+    court_bnds: Dict[str, Tuple[float, float, float, float]] = {}
+    for r in members:
+        part = spec.parts[r]
+        q = abs_poses[r]
+        ang_n = norm_angle(q.ang_deg)
+        if not part.can_rotate and ang_n != norm_angle(part.ang0_deg):
+            return None
+        if part.allowed_angles and ang_n not in {norm_angle(a) for a in part.allowed_angles}:
+            return None
+        if local_cache is not None:
+            loc = local_cache.get(r, ang_n)
+            c = translate(loc.court, q.x_nm, q.y_nm)
+            lcb = loc.court_bounds
+            cb = (lcb[0] + q.x_nm, lcb[1] + q.y_nm, lcb[2] + q.x_nm, lcb[3] + q.y_nm)
+        else:
+            c = part_court_at(part, q)
+            cb = c.bounds
+        courts[r] = c
+        court_bnds[r] = cb
+
     # Check rigid couples
     for grp in mod.rigid_couples:
         if len(grp) < 2:
@@ -139,16 +173,34 @@ def _validate_and_pack_template(
             if (qr.x_nm - pr.x0_nm, qr.y_nm - pr.y0_nm, norm_angle(qr.ang_deg - pr.ang0_deg)) != (dx0, dy0, da0):
                 return None
 
-    # Check any moving rule zones owned by this module don't collide with non-owner members of the same module!
+    # Check moving rule zones owned by this module don't shear, illegally rotate, or collide with non-owner members
     for mr in spec.moving_rules:
-        if set(mr.owners) <= set(members):
+        if mr.owners and set(mr.owners) <= member_set:
+            deltas = []
+            for owner in mr.owners:
+                po = spec.parts[owner]
+                qo = abs_poses[owner]
+                deltas.append((qo.x_nm - po.x0_nm, qo.y_nm - po.y0_nm, norm_angle(qo.ang_deg - po.ang0_deg)))
+            if len(set(deltas)) != 1:
+                return None
+            dx, dy, da = deltas[0]
+            if mr.keep_angle_fixed and da != 0.0:
+                return None
             o0 = mr.owners[0]
-            dx = abs_poses[o0].x_nm - spec.parts[o0].x0_nm
-            dy = abs_poses[o0].y_nm - spec.parts[o0].y0_nm
-            mpoly = translate(mr.poly0, dx, dy)
+            p0 = spec.parts[o0]
+            q0 = abs_poses[o0]
+            if mr.keep_angle_fixed or da == 0.0:
+                mpoly = translate(mr.poly0, dx, dy)
+            else:
+                mpoly = transformed_poly(mr.poly0, p0.x0_nm, p0.y0_nm, p0.ang0_deg, q0.x_nm, q0.y_nm, q0.ang_deg)
+            mpb = mpoly.bounds
             for r in members:
-                if r not in mr.owners and mpoly.distance(courts[r]) < mr.gap_nm - 1:
-                    return None
+                if r not in mr.owners:
+                    rb = court_bnds[r]
+                    if mpb[2] + mr.gap_nm < rb[0] or mpb[0] - mr.gap_nm > rb[2] or mpb[3] + mr.gap_nm < rb[1] or mpb[1] - mr.gap_nm > rb[3]:
+                        continue
+                    if mpoly.distance(courts[r]) < mr.gap_nm - 1:
+                        return None
 
     # Internal courtyard minimum gap
     min_gap = 10**12
@@ -161,40 +213,64 @@ def _validate_and_pack_template(
     if len(members) == 1:
         min_gap = spec.gap_nm
 
-    # Internal foreign-net copper clearance
-    pads_all: List[Tuple[str, str, sh.Geometry]] = []
+    # Internal foreign-net copper clearance (bbox-filtered before Shapely distance!)
+    cg = spec.copper_gap_nm
+    pads_all: List[Tuple[str, str, sh.Geometry, Tuple[float, float, float, float]]] = []
     for r in members:
-        for pd, _, _, pg in part_pads_at(spec.parts[r], abs_poses[r]):
-            if not pg.is_empty:
-                pads_all.append((r, pd.net, pg))
-    for i in range(len(pads_all)):
-        ra, na, ga = pads_all[i]
-        for j in range(i + 1, len(pads_all)):
-            rb, nb, gb = pads_all[j]
+        q = abs_poses[r]
+        if local_cache is not None:
+            loc = local_cache.get(r, q.ang_deg)
+            for _pnum, pnet, _px, _py, lpg, lpb in loc.pads:
+                pb = (lpb[0] + q.x_nm, lpb[1] + q.y_nm, lpb[2] + q.x_nm, lpb[3] + q.y_nm)
+                pads_all.append((r, pnet, translate(lpg, q.x_nm, q.y_nm), pb))
+        else:
+            for pd, _, _, pg in part_pads_at(spec.parts[r], q):
+                if not pg.is_empty:
+                    pads_all.append((r, pd.net, pg, pg.bounds))
+    n_pads = len(pads_all)
+    for i in range(n_pads):
+        ra, na, ga, ba = pads_all[i]
+        ba0, ba1, ba2, ba3 = ba
+        for j in range(i + 1, n_pads):
+            rb, nb, gb, bb = pads_all[j]
             if ra == rb or (na and na == nb):
                 continue
-            if ga.distance(gb) < spec.copper_gap_nm - 1:
+            if ba2 + cg < bb[0] or ba0 - cg > bb[2] or ba3 + cg < bb[1] or ba1 - cg > bb[3]:
+                continue
+            if ga.distance(gb) < cg - 1:
                 return None
 
     # Normalize to origin (0, 0) at tight AABB min corner
-    ub = sh.union_all(list(courts.values())).bounds
-    ox, oy = math.floor(ub[0]), math.floor(ub[1])
-    width_nm = math.ceil(ub[2]) - ox
-    height_nm = math.ceil(ub[3]) - oy
+    ub0 = min(b[0] for b in court_bnds.values())
+    ub1 = min(b[1] for b in court_bnds.values())
+    ub2 = max(b[2] for b in court_bnds.values())
+    ub3 = max(b[3] for b in court_bnds.values())
+    ox, oy = math.floor(ub0), math.floor(ub1)
+    width_nm = math.ceil(ub2) - ox
+    height_nm = math.ceil(ub3) - oy
 
     rel_poses = {
         r: Pose(abs_poses[r].x_nm - ox, abs_poses[r].y_nm - oy, norm_angle(abs_poses[r].ang_deg))
         for r in members
     }
     rel_courts = {r: translate(courts[r], -ox, -oy) for r in members}
-    rel_pads = [(r, net, translate(pg, -ox, -oy)) for r, net, pg in pads_all]
+    rel_court_bounds = {
+        r: (b[0] - ox, b[1] - oy, b[2] - ox, b[3] - oy) for r, b in court_bnds.items()
+    }
+    rel_pads = [(r, net, translate(pg, -ox, -oy)) for r, net, pg, _ in pads_all]
+    rel_pad_bounds = tuple((b[0] - ox, b[1] - oy, b[2] - ox, b[3] - oy) for _, _, _, b in pads_all)
     rel_fabs = {}
     for r in members:
         p = spec.parts[r]
         if p.fab0 is not None and not p.fab0.is_empty:
-            fb = part_fab_at(p, abs_poses[r])
-            if fb is not None:
-                rel_fabs[r] = translate(fb, -ox, -oy)
+            if local_cache is not None:
+                lfb = local_cache.fab(r, abs_poses[r].ang_deg)
+                if lfb is not None and not lfb.is_empty:
+                    rel_fabs[r] = translate(lfb, abs_poses[r].x_nm - ox, abs_poses[r].y_nm - oy)
+            else:
+                fb = part_fab_at(p, abs_poses[r])
+                if fb is not None:
+                    rel_fabs[r] = translate(fb, -ox, -oy)
 
     # Tight non-convex sub-rectangles for slime/L/U packing (frees empty corners!)
     if sub_groups:
@@ -202,26 +278,31 @@ def _validate_and_pack_template(
         for sg in sub_groups:
             if not sg:
                 continue
-            sb = sh.union_all([rel_courts[r] for r in sg]).bounds
-            sboxes.append((math.floor(sb[0]), math.floor(sb[1]), math.ceil(sb[2]), math.ceil(sb[3])))
+            sx0 = min(rel_court_bounds[r][0] for r in sg)
+            sy0 = min(rel_court_bounds[r][1] for r in sg)
+            sx1 = max(rel_court_bounds[r][2] for r in sg)
+            sy1 = max(rel_court_bounds[r][3] for r in sg)
+            sboxes.append((math.floor(sx0), math.floor(sy0), math.ceil(sx1), math.ceil(sy1)))
         sub_boxes_nm = tuple(sboxes) if sboxes else ((0, 0, width_nm, height_nm),)
     else:
         sub_boxes_nm = ((0, 0, width_nm, height_nm),)
 
     # Seed origin: where would origin sit at native seed?
-    seed_courts = [spec.parts[r].court0 for r in members]
-    sb = sh.union_all(seed_courts).bounds
-    seed_origin = (math.floor(sb[0]), math.floor(sb[1]))
+    sb0 = min(spec.parts[r].court0.bounds[0] for r in members)
+    sb1 = min(spec.parts[r].court0.bounds[1] for r in members)
+    seed_origin = (math.floor(sb0), math.floor(sb1))
 
-    # Internal weighted wirelength (weighted by net importance so critical local loops stay ultra-short!)
-    mset = set(members)
-    pad_lookup = {(r, pd.num): pd for r in members for pd in spec.parts[r].pads}
+    # Precompute relative pad centers & internal weighted wirelength
+    rel_pad_xy: Dict[Tuple[str, str], Tuple[int, int]] = {}
+    for r in members:
+        part = spec.parts[r]
+        rp = rel_poses[r]
+        for pd in part.pads:
+            rel_pad_xy.setdefault((r, pd.num), part_pad_xy_at(part, pd, rp))
+
     internal_wire = 0.0
     for net in spec.nets:
-        pts = []
-        for r, pnum in net.pins:
-            if r in mset and (r, pnum) in pad_lookup:
-                pts.append(part_pad_xy_at(spec.parts[r], pad_lookup[(r, pnum)], rel_poses[r]))
+        pts = [rel_pad_xy[(r, pnum)] for r, pnum in net.pins if (r, pnum) in rel_pad_xy]
         if len(pts) >= 2:
             xs = [p[0] for p in pts]
             ys = [p[1] for p in pts]
@@ -259,6 +340,9 @@ def _validate_and_pack_template(
         rel_fabs=rel_fabs,
         sub_boxes_nm=sub_boxes_nm,
         wrap_score=wrap_score,
+        rel_court_bounds=rel_court_bounds,
+        rel_pad_bounds=rel_pad_bounds,
+        rel_pad_xy=rel_pad_xy,
     )
 
 
@@ -270,6 +354,7 @@ def _pack_rank_line(
     gap_nm: int,
     net_targets: Dict[str, Tuple[float, float]],
     max_span_nm: Optional[int] = None,
+    local_cache: Optional[PartLocalCache] = None,
 ) -> Dict[str, Pose]:
     """Place a list of parts in 1 or 2 crisp flush-aligned soldier ranks with uniform spacing."""
     if not refs:
@@ -278,10 +363,12 @@ def _pack_rank_line(
     items = []
     for r in refs:
         part = spec.parts[r]
-        ang = _best_two_pin_polarity(part, 0, 0, orientation_axis, net_targets) if part.is_two_pin else (
-            norm_angle(part.ang0_deg)
+        ang = (
+            _best_two_pin_polarity(part, 0, 0, orientation_axis, net_targets, local_cache)
+            if part.is_two_pin
+            else norm_angle(part.ang0_deg)
         )
-        x0, y0, x1, y1 = _local_bbox_at_angle(part, ang)
+        x0, y0, x1, y1 = _local_bbox_at_angle(part, ang, local_cache)
         items.append((r, ang, x0, y0, x1, y1, x1 - x0, y1 - y0))
 
     # Split into rows/cols if exceeding max_span_nm
@@ -322,7 +409,7 @@ def _pack_rank_line(
                 cy = along_cursor + step // 2 - (y0 + y1) // 2
             # Re-check 180-deg polarity at exact placed coordinates
             if spec.parts[r].is_two_pin:
-                ang = _best_two_pin_polarity(spec.parts[r], cx, cy, orientation_axis, net_targets)
+                ang = _best_two_pin_polarity(spec.parts[r], cx, cy, orientation_axis, net_targets, local_cache)
             poses[r] = Pose(cx, cy, ang)
             along_cursor += step + eff_gap
         perp_cursor += max_perp + eff_gap
@@ -395,29 +482,44 @@ def _nudge_rank_outward(
     *,
     placed_polys: Optional[Sequence[Tuple[sh.Geometry, int]]] = None,
     max_iters: int = 6,
+    local_cache: Optional[PartLocalCache] = None,
+    per_part_targets: Optional[Dict[str, Dict[str, Tuple[float, float]]]] = None,
 ) -> Tuple[Dict[str, Pose], int, int]:
     """Re-check 180-deg polarity and nudge a ranked strip outward to satisfy courtyard/rule/copper gaps."""
     cand_poses: Dict[str, Pose] = {}
+    cg = spec.copper_gap_nm
+    core_pad_items = [(cnet, cpg, cpg.bounds) for _, cnet, cpg in core_pads]
+    placed_poly_items = [(pp, req_gap, pp.bounds) for pp, req_gap in (placed_polys or ())]
     for _ in range(max_iters):
         cand_poses = {}
         for r in ranked_refs:
             p = sub[r]
             fx, fy = p.x_nm + tx, p.y_nm + ty
+            nt = per_part_targets.get(r, net_targets) if per_part_targets else net_targets
             ang = (
-                _best_two_pin_polarity(spec.parts[r], fx, fy, orient, net_targets)
+                _best_two_pin_polarity(spec.parts[r], fx, fy, orient, nt, local_cache)
                 if spec.parts[r].is_two_pin
                 else p.ang_deg
             )
             cand_poses[r] = Pose(fx, fy, ang)
         shortfall = 0
         for r, rp in cand_poses.items():
-            if placed_polys:
-                rc = part_court_at(spec.parts[r], rp)
-                rb = rc.bounds
-                for pp, req_gap in placed_polys:
+            loc = local_cache.get(r, rp.ang_deg) if local_cache is not None else None
+            if placed_poly_items:
+                if loc is not None:
+                    lcb = loc.court_bounds
+                    rb = (lcb[0] + rp.x_nm, lcb[1] + rp.y_nm, lcb[2] + rp.x_nm, lcb[3] + rp.y_nm)
+                    rc = None
+                else:
+                    rc = part_court_at(spec.parts[r], rp)
+                    rb = rc.bounds
+                for pp, req_gap, pb in placed_poly_items:
+                    if rb[2] + req_gap < pb[0] or rb[0] - req_gap > pb[2] or rb[3] + req_gap < pb[1] or rb[1] - req_gap > pb[3]:
+                        continue
+                    if rc is None:
+                        rc = translate(loc.court, rp.x_nm, rp.y_nm) if loc is not None else part_court_at(spec.parts[r], rp)
                     d = rc.distance(pp)
                     if d < req_gap - 1:
-                        pb = pp.bounds
                         if side == "N":
                             shortfall = max(shortfall, math.ceil(rb[3] - pb[1]) + req_gap + 10_000)
                         elif side == "S":
@@ -426,15 +528,34 @@ def _nudge_rank_outward(
                             shortfall = max(shortfall, math.ceil(rb[2] - pb[0]) + req_gap + 10_000)
                         else:
                             shortfall = max(shortfall, math.ceil(pb[2] - rb[0]) + req_gap + 10_000)
-            for pd, _, _, pg in part_pads_at(spec.parts[r], rp):
-                if pg.is_empty:
-                    continue
-                for _, cnet, cpg in core_pads:
-                    if pd.net and cnet == pd.net:
-                        continue
-                    d = pg.distance(cpg)
-                    if d < spec.copper_gap_nm:
-                        shortfall = max(shortfall, math.ceil(spec.copper_gap_nm - d) + 20_000)
+            if core_pad_items:
+                if loc is not None:
+                    for _pnum, pnet, _px, _py, lpg, lpb in loc.pads:
+                        pgb0, pgb1, pgb2, pgb3 = lpb[0] + rp.x_nm, lpb[1] + rp.y_nm, lpb[2] + rp.x_nm, lpb[3] + rp.y_nm
+                        pg = None
+                        for cnet, cpg, cb in core_pad_items:
+                            if pnet and cnet == pnet:
+                                continue
+                            if pgb2 + cg < cb[0] or pgb0 - cg > cb[2] or pgb3 + cg < cb[1] or pgb1 - cg > cb[3]:
+                                continue
+                            if pg is None:
+                                pg = translate(lpg, rp.x_nm, rp.y_nm)
+                            d = pg.distance(cpg)
+                            if d < cg:
+                                shortfall = max(shortfall, math.ceil(cg - d) + 20_000)
+                else:
+                    for pd, _, _, pg in part_pads_at(spec.parts[r], rp):
+                        if pg.is_empty:
+                            continue
+                        pgb0, pgb1, pgb2, pgb3 = pg.bounds
+                        for cnet, cpg, cb in core_pad_items:
+                            if pd.net and cnet == pd.net:
+                                continue
+                            if pgb2 + cg < cb[0] or pgb0 - cg > cb[2] or pgb3 + cg < cb[1] or pgb1 - cg > cb[3]:
+                                continue
+                            d = pg.distance(cpg)
+                            if d < cg:
+                                shortfall = max(shortfall, math.ceil(cg - d) + 20_000)
         if shortfall == 0:
             break
         if side == "N":
@@ -456,6 +577,7 @@ def _synthesize_ic_anchored(
     gap_nm: int,
     layout_mode: str,  # 'pin_halo', 'flank_E', 'flank_W', 'flank_N', 'flank_S', 'straddle_NS'
     ext_targets: Dict[str, Tuple[float, float]],
+    local_cache: Optional[PartLocalCache] = None,
 ) -> Optional[MacroTemplate]:
     """Lay out an IC (plus any rigid partners) at (0,0,ic_ang) with pin-aligned soldier ranks."""
     setup = _setup_ic_core(spec, mod, ic_ref, ic_ang)
@@ -474,7 +596,14 @@ def _synthesize_ic_anchored(
 
     satellites = [r for r in mod.members if r not in coupled_refs]
     if not satellites:
-        return _validate_and_pack_template(spec, mod, f"{mod.id}_{layout_mode}_{int(ic_ang)}_{gap_nm//1000}", layout_mode, abs_poses)
+        return _validate_and_pack_template(
+            spec,
+            mod,
+            f"{mod.id}_{layout_mode}_{int(ic_ang)}_{gap_nm//1000}",
+            layout_mode,
+            abs_poses,
+            local_cache=local_cache,
+        )
 
     # Sort secondary ICs first if any, and assign each satellite to an IC edge (N, S, E, W)
     sides: Dict[str, List[Tuple[float, str]]] = {"N": [], "S": [], "E": [], "W": []}
@@ -543,14 +672,14 @@ def _synthesize_ic_anchored(
                 span_cap = max(round(ic_w + 500_000), round(5.5 * NM))
             else:
                 span_cap = max(round(ic_w + 2.5 * NM), round(7.0 * NM))
-            sub = _pack_rank_line(spec, ranked_refs, orient, "X", gap_nm, net_targets, max_span_nm=span_cap)
+            sub = _pack_rank_line(spec, ranked_refs, orient, "X", gap_nm, net_targets, max_span_nm=span_cap, local_cache=local_cache)
         else:
             orient = "H"
             if layout_mode.startswith("block_"):
                 span_cap = max(round(ic_h + 500_000), round(5.5 * NM))
             else:
                 span_cap = max(round(ic_h + 2.5 * NM), round(7.0 * NM))
-            sub = _pack_rank_line(spec, ranked_refs, orient, "Y", gap_nm, net_targets, max_span_nm=span_cap)
+            sub = _pack_rank_line(spec, ranked_refs, orient, "Y", gap_nm, net_targets, max_span_nm=span_cap, local_cache=local_cache)
         sub_courts = [part_court_at(spec.parts[r], sub[r]) for r in ranked_refs]
         sx0, sy0, sx1, sy1 = sh.union_all(sub_courts).bounds
         # Center along the IC edge
@@ -591,7 +720,7 @@ def _synthesize_ic_anchored(
         orient = ("H" if layout_mode == "straddle_NS" else "V") if side in ("N", "S") else "H"
         core_pads = [(r, pd.net, pg) for r in coupled_refs for pd, _, _, pg in part_pads_at(spec.parts[r], abs_poses[r]) if not pg.is_empty]
         cand_poses, tx, ty = _nudge_rank_outward(
-            spec, ranked_refs, sub, tx, ty, side, orient, net_targets, core_pads, max_iters=6
+            spec, ranked_refs, sub, tx, ty, side, orient, net_targets, core_pads, max_iters=6, local_cache=local_cache
         )
         abs_poses.update(cand_poses)
         placed_boxes.append(sh.box(sx0 + tx, sy0 + ty, sx1 + tx, sy1 + ty))
@@ -602,7 +731,7 @@ def _synthesize_ic_anchored(
         place_side(s, ranked)
 
     tid = f"{mod.id}_{layout_mode}_{int(ic_ang)}_{gap_nm // 1000}"
-    return _validate_and_pack_template(spec, mod, tid, layout_mode, abs_poses)
+    return _validate_and_pack_template(spec, mod, tid, layout_mode, abs_poses, local_cache=local_cache)
 
 
 def _synthesize_ic_square_grid(
@@ -613,6 +742,7 @@ def _synthesize_ic_square_grid(
     gap_nm: int,
     flank_side: str,  # 'E', 'W', 'N', 'S'
     ext_targets: Dict[str, Tuple[float, float]],
+    local_cache: Optional[PartLocalCache] = None,
 ) -> Optional[MacroTemplate]:
     """Synthesize a compact, near-square architectural macro: IC flush alongside a balanced 2D soldier matrix!
 
@@ -652,7 +782,7 @@ def _synthesize_ic_square_grid(
     target_span = round(max(ic_w if flank_side in ("N", "S") else ic_h, math.sqrt(sat_area * 1.65)))
     orient = "V" if flank_side in ("N", "S") else "H"
     stack = "X" if flank_side in ("N", "S") else "Y"
-    sub = _pack_rank_line(spec, sats, orient, stack, gap_nm, net_targets, max_span_nm=target_span)
+    sub = _pack_rank_line(spec, sats, orient, stack, gap_nm, net_targets, max_span_nm=target_span, local_cache=local_cache)
     sub_courts = [part_court_at(spec.parts[r], sub[r]) for r in sats]
     sx0, sy0, sx1, sy1 = sh.union_all(sub_courts).bounds
 
@@ -668,11 +798,13 @@ def _synthesize_ic_square_grid(
     # Copper-safe outward nudge if core IC pads sit near courtyard edge
     core_pads = [(r, pd.net, pg) for r in coupled_refs for pd, _, _, pg in part_pads_at(spec.parts[r], abs_poses[r]) if not pg.is_empty]
     cand, tx, ty = _nudge_rank_outward(
-        spec, sats, sub, tx, ty, flank_side, orient, net_targets, core_pads, max_iters=5
+        spec, sats, sub, tx, ty, flank_side, orient, net_targets, core_pads, max_iters=5, local_cache=local_cache
     )
     abs_poses.update(cand)
 
-    return _validate_and_pack_template(spec, mod, f"{mod.id}_sq_{flank_side}_{int(ic_ang)}_{gap_nm//1000}", f"sq_{flank_side}", abs_poses)
+    return _validate_and_pack_template(
+        spec, mod, f"{mod.id}_sq_{flank_side}_{int(ic_ang)}_{gap_nm//1000}", f"sq_{flank_side}", abs_poses, local_cache=local_cache
+    )
 
 
 def _synthesize_ic_slime(
@@ -684,6 +816,7 @@ def _synthesize_ic_slime(
     allowed_edges: Tuple[str, ...],
     style_name: str,
     ext_targets: Dict[str, Tuple[float, float]],
+    local_cache: Optional[PartLocalCache] = None,
 ) -> Optional[MacroTemplate]:
     """Synthesize a true architectural Pin-Colonnade / Slime wrapping around an IC's edges!
 
@@ -700,7 +833,7 @@ def _synthesize_ic_slime(
     ic_pose = abs_poses[ic_ref]
     coupled_set = set(coupled_refs)
     # Use the anchor IC's own body box for tight edge hugging (and check coupled partners separately!)
-    ic_court = part_court_at(ic_part, ic_pose)
+    ic_court = local_cache.get(ic_ref, ic_ang).court if local_cache is not None else part_court_at(ic_part, ic_pose)
     ux0, uy0, ux1, uy1 = ic_court.bounds
     ic_cx, ic_cy = (ux0 + ux1) / 2.0, (uy0 + uy1) / 2.0
     ic_w, ic_h = ux1 - ux0, uy1 - uy0
@@ -718,12 +851,50 @@ def _synthesize_ic_slime(
     if not sats:
         return None
     sat_set = set(sats)
+
+    # Identify 2-pin decoupling caps bridging GND + a supply rail of this IC and assign each to a
+    # specific supply pin on `ic_ref` (spreading caps across pins instead of averaging opposite edges!).
+    decoup_refs: set[str] = set()
+    per_part_targets: Dict[str, Dict[str, Tuple[float, float]]] = {}
+    rail_pin_load: Dict[Tuple[str, str], int] = defaultdict(int)
+    ic_pad_by_net: Dict[str, List[Tuple[str, Tuple[int, int]]]] = defaultdict(list)
+    for pd in ic_part.pads:
+        if pd.net and pd.num in ic_pad_xy:
+            ic_pad_by_net[pd.net].append((pd.num, ic_pad_xy[pd.num]))
+    ic_native_pad_xy = {pd.num: (pd.x0_nm, pd.y0_nm) for pd in ic_part.pads}
+    for r in sorted(sats):
+        part = spec.parts[r]
+        if not part.is_two_pin or len(part.pads) != 2 or not r.upper().startswith("C"):
+            continue
+        p0, p1 = part.pads[0], part.pads[1]
+        g0, g1 = is_ground_net(p0.net), is_ground_net(p1.net)
+        if g0 == g1:
+            continue
+        rail = p1.net if g0 else p0.net
+        cands = ic_pad_by_net.get(rail)
+        if not cands:
+            continue
+        decoup_refs.add(r)
+        best_pn, best_xy = min(
+            cands,
+            key=lambda item: (
+                rail_pin_load[(rail, item[0])],
+                math.hypot(part.x0_nm - ic_native_pad_xy[item[0]][0], part.y0_nm - ic_native_pad_xy[item[0]][1]),
+                item[0],
+            ),
+        )
+        rail_pin_load[(rail, best_pn)] += 1
+        sat_pin_targets[r].extend([best_xy] * 4)
+        nt_r = dict(net_targets)
+        nt_r[rail] = (float(best_xy[0]), float(best_xy[1]))
+        per_part_targets[r] = nt_r
+
     for net in spec.nets:
         ic_hits = [ic_pad_xy[pnum] for r, pnum in net.pins if r == ic_ref and pnum in ic_pad_xy]
         if not ic_hits:
             continue
         for r, _ in net.pins:
-            if r in sat_set:
+            if r in sat_set and r not in decoup_refs:
                 # Explicit local pairs (2-pin nets!) have exact 1-to-1 pin assignment — weight 3x!
                 if len(net.pins) <= 3:
                     sat_pin_targets[r].extend(ic_hits * 3)
@@ -754,7 +925,7 @@ def _synthesize_ic_slime(
 
     def sat_along_width(r: str, side: str) -> int:
         p = spec.parts[r]
-        b0 = _local_bbox_at_angle(p, 0.0)
+        b0 = _local_bbox_at_angle(p, 0.0, local_cache)
         w0, h0 = b0[2] - b0[0], b0[3] - b0[1]
         if p.is_two_pin and p.can_rotate:
             # Perpendicular to edge -> narrow dimension runs along edge!
@@ -763,9 +934,9 @@ def _synthesize_ic_slime(
 
     # Assign each satellite to its best allowed edge considering both pin affinity AND balanced perimeter capacity!
     sides: Dict[str, List[Tuple[float, str]]] = {s: [] for s in allowed_edges}
-    # Order satellites with strongest explicit pin targets first so they claim their exact pin edge!
-    def pin_specificity(r: str) -> Tuple[int, str]:
-        return (-len(sat_pin_targets[r]), r)
+    # Order decoupling caps and strongest explicit pin targets first so they claim their exact pin edge!
+    def pin_specificity(r: str) -> Tuple[int, int, str]:
+        return (0 if r in decoup_refs else 1, -len(sat_pin_targets[r]), r)
 
     for r in sorted(sats, key=pin_specificity):
         pts = sat_pin_targets[r]
@@ -831,7 +1002,7 @@ def _synthesize_ic_slime(
             continue
         orient = "V" if side in ("N", "S") else "H"
         stack = "X" if side in ("N", "S") else "Y"
-        sub = _pack_rank_line(spec, ranked, orient, stack, gap_nm, net_targets, max_span_nm=edge_cap[side])
+        sub = _pack_rank_line(spec, ranked, orient, stack, gap_nm, net_targets, max_span_nm=edge_cap[side], local_cache=local_cache)
         sub_courts = [part_court_at(spec.parts[r], sub[r]) for r in ranked]
         sx0, sy0, sx1, sy1 = sh.union_all(sub_courts).bounds
 
@@ -848,7 +1019,7 @@ def _synthesize_ic_slime(
         # Nudge outward cleanly if touching coupled partners, moving rules (no double-buffer!), or copper pads!
         cand, tx, ty = _nudge_rank_outward(
             spec, ranked, sub, tx, ty, side, orient, net_targets, core_pads,
-            placed_polys=placed_polys, max_iters=8,
+            placed_polys=placed_polys, max_iters=8, local_cache=local_cache, per_part_targets=per_part_targets,
         )
         abs_poses.update(cand)
         placed_polys.extend((part_court_at(spec.parts[r], abs_poses[r]), gap_nm) for r in ranked)
@@ -858,7 +1029,7 @@ def _synthesize_ic_slime(
     tid = f"{mod.id}_{style_name}_{int(ic_ang)}_{gap_nm // 1000}"
     return _validate_and_pack_template(
         spec, mod, tid, style_name, abs_poses,
-        sub_groups=sub_groups, wrap_score=w_score, per_edge_coherent=True,
+        sub_groups=sub_groups, wrap_score=w_score, per_edge_coherent=True, local_cache=local_cache,
     )
 
 
@@ -869,6 +1040,7 @@ def synthesize_macro_templates(
 ) -> List[MacroTemplate]:
     """Generate a rich family of crisp architectural templates for any functional module."""
     ext_targets = ext_targets or {}
+    local_cache = PartLocalCache(spec)
     templates: List[MacroTemplate] = []
     seen_sigs = set()
 
@@ -882,7 +1054,7 @@ def synthesize_macro_templates(
 
     # 1. Always include exact native/seed relative layout (if internally legal!)
     seed_poses = {r: Pose(spec.parts[r].x0_nm, spec.parts[r].y0_nm, spec.parts[r].ang0_deg) for r in mod.members}
-    add_if_valid(_validate_and_pack_template(spec, mod, f"{mod.id}_native", "native", seed_poses))
+    add_if_valid(_validate_and_pack_template(spec, mod, f"{mod.id}_native", "native", seed_poses, local_cache=local_cache))
 
     # 2. Single-member module: cardinal rotations
     if len(mod.members) == 1:
@@ -890,7 +1062,9 @@ def synthesize_macro_templates(
         p = spec.parts[r]
         angs = p.allowed_angles if p.can_rotate else (norm_angle(p.ang0_deg),)
         for a in angs:
-            add_if_valid(_validate_and_pack_template(spec, mod, f"{mod.id}_rot_{int(a)}", "single", {r: Pose(0, 0, a)}))
+            add_if_valid(
+                _validate_and_pack_template(spec, mod, f"{mod.id}_rot_{int(a)}", "single", {r: Pose(0, 0, a)}, local_cache=local_cache)
+            )
         return templates
 
     # 3. IC-anchored module
@@ -899,20 +1073,21 @@ def synthesize_macro_templates(
         in_rigid = any(mod.anchor_ic in g and len(g) > 1 for g in mod.rigid_couples)
         ic_angles = (norm_angle(ic.ang0_deg),) if (not ic.can_rotate or in_rigid) else tuple(dict.fromkeys(norm_angle(a) for a in ic.allowed_angles))
 
-        # Derive gap trials from spec.gap_nm so templates are never silently rejected on default boards.
-        gap_trials = tuple(dict.fromkeys((spec.gap_nm, max(spec.gap_nm, round(spec.gap_nm * 1.5)))))
+        # Derive gap trials from spec.gap_nm + fine-pitch pin-escape breathing standoff when appropriate.
+        escape_gap = fine_pitch_escape_standoff_nm(ic, spec.gap_nm)
+        gap_trials = tuple(dict.fromkeys((spec.gap_nm, max(spec.gap_nm, round(spec.gap_nm * 1.5)), escape_gap)))
 
         for ang in ic_angles:
             for gap_nm in gap_trials:
                 # True multi-edge architectural slimes (4-side peristyle, 3-side U-wraps, 2-side L-wraps!)
-                add_if_valid(_synthesize_ic_slime(spec, mod, mod.anchor_ic, ang, gap_nm, ("N", "S", "E", "W"), "slime_4", ext_targets))
+                add_if_valid(_synthesize_ic_slime(spec, mod, mod.anchor_ic, ang, gap_nm, ("N", "S", "E", "W"), "slime_4", ext_targets, local_cache))
                 for open_s, edges in (
                     ("slime_3noW", ("N", "S", "E")),
                     ("slime_3noE", ("N", "S", "W")),
                     ("slime_3noN", ("S", "E", "W")),
                     ("slime_3noS", ("N", "E", "W")),
                 ):
-                    add_if_valid(_synthesize_ic_slime(spec, mod, mod.anchor_ic, ang, gap_nm, edges, open_s, ext_targets))
+                    add_if_valid(_synthesize_ic_slime(spec, mod, mod.anchor_ic, ang, gap_nm, edges, open_s, ext_targets, local_cache))
                 for name2, edges in (
                     ("slime_2NE", ("N", "E")),
                     ("slime_2NW", ("N", "W")),
@@ -921,11 +1096,11 @@ def synthesize_macro_templates(
                     ("slime_2NS", ("N", "S")),
                     ("slime_2EW", ("E", "W")),
                 ):
-                    add_if_valid(_synthesize_ic_slime(spec, mod, mod.anchor_ic, ang, gap_nm, edges, name2, ext_targets))
+                    add_if_valid(_synthesize_ic_slime(spec, mod, mod.anchor_ic, ang, gap_nm, edges, name2, ext_targets, local_cache))
                 for fs in ("E", "W", "N", "S"):
-                    add_if_valid(_synthesize_ic_square_grid(spec, mod, mod.anchor_ic, ang, gap_nm, fs, ext_targets))
+                    add_if_valid(_synthesize_ic_square_grid(spec, mod, mod.anchor_ic, ang, gap_nm, fs, ext_targets, local_cache))
                 for mode in ("straddle_NS", "pin_halo"):
-                    add_if_valid(_synthesize_ic_anchored(spec, mod, mod.anchor_ic, ang, gap_nm, mode, ext_targets))
+                    add_if_valid(_synthesize_ic_anchored(spec, mod, mod.anchor_ic, ang, gap_nm, mode, ext_targets, local_cache))
 
         # Also try clean 180-deg polarity-fixed native template (keeps native relative positions, flips backwards 2-pin passives)
         ic_pose = seed_poses[mod.anchor_ic]
@@ -935,11 +1110,11 @@ def synthesize_macro_templates(
         for r in mod.members:
             if r != mod.anchor_ic and spec.parts[r].is_two_pin and spec.parts[r].can_rotate:
                 p = spec.parts[r]
-                b = _local_bbox_at_angle(p, p.ang0_deg)
+                b = _local_bbox_at_angle(p, p.ang0_deg, local_cache)
                 axis = "H" if (b[2] - b[0]) >= (b[3] - b[1]) else "V"
-                new_a = _best_two_pin_polarity(p, p.x0_nm, p.y0_nm, axis, nt)
+                new_a = _best_two_pin_polarity(p, p.x0_nm, p.y0_nm, axis, nt, local_cache)
                 pol_poses[r] = Pose(p.x0_nm, p.y0_nm, new_a)
-        add_if_valid(_validate_and_pack_template(spec, mod, f"{mod.id}_native_pol", "native_pol", pol_poses))
+        add_if_valid(_validate_and_pack_template(spec, mod, f"{mod.id}_native_pol", "native_pol", pol_poses, local_cache=local_cache))
         return templates
 
     # 4. Standalone passive / satellite bank module (e.g. ESD clamps, RGB ballasts, mic support, bulk cap column)
@@ -965,37 +1140,43 @@ def synthesize_macro_templates(
         # Horizontal soldier row (vertical parts || || ||) — iconic architectural rank!
         add_if_valid(_validate_and_pack_template(
             spec, mod, f"{mod.id}_rowV_{gap_nm//1000}", "row_soldier",
-            _pack_rank_line(spec, by_x, "V", "X", gap_nm, local_ext_targets),
+            _pack_rank_line(spec, by_x, "V", "X", gap_nm, local_ext_targets, local_cache=local_cache),
+            local_cache=local_cache,
         ))
         # Vertical soldier column (horizontal parts = = = stacked vertically!)
         add_if_valid(_validate_and_pack_template(
             spec, mod, f"{mod.id}_colH_{gap_nm//1000}", "col_soldier",
-            _pack_rank_line(spec, by_y, "H", "Y", gap_nm, local_ext_targets),
+            _pack_rank_line(spec, by_y, "H", "Y", gap_nm, local_ext_targets, local_cache=local_cache),
+            local_cache=local_cache,
         ))
         # 2-row / 2-col crisp rectangular matrices for banks >= 4 parts (compact & geometric!)
         if len(mod.members) >= 4:
             half = max(2, (len(mod.members) + 1) // 2)
             # Compute actual narrow-side width of each part for crisp 2-row/2-col wrap
-            narrow_v = sorted(_local_bbox_at_angle(spec.parts[r], 90.0) for r in by_x)
+            narrow_v = sorted(_local_bbox_at_angle(spec.parts[r], 90.0, local_cache) for r in by_x)
             w_avg_v = sum(min(b[2] - b[0], b[3] - b[1]) for b in narrow_v) / len(narrow_v)
             cap = round(half * w_avg_v + (half - 1) * gap_nm + 150_000)
             add_if_valid(_validate_and_pack_template(
                 spec, mod, f"{mod.id}_mat2V_{gap_nm//1000}", "matrix_2row",
-                _pack_rank_line(spec, by_x, "V", "X", gap_nm, local_ext_targets, max_span_nm=cap),
+                _pack_rank_line(spec, by_x, "V", "X", gap_nm, local_ext_targets, max_span_nm=cap, local_cache=local_cache),
+                local_cache=local_cache,
             ))
             add_if_valid(_validate_and_pack_template(
                 spec, mod, f"{mod.id}_mat2H_{gap_nm//1000}", "matrix_2col",
-                _pack_rank_line(spec, by_y, "H", "Y", gap_nm, local_ext_targets, max_span_nm=cap),
+                _pack_rank_line(spec, by_y, "H", "Y", gap_nm, local_ext_targets, max_span_nm=cap, local_cache=local_cache),
+                local_cache=local_cache,
             ))
         # For tiny banks (<= 3 parts), also include clean compact inline bar as an option
         if len(mod.members) <= 3:
             add_if_valid(_validate_and_pack_template(
                 spec, mod, f"{mod.id}_rowH_{gap_nm//1000}", "row_flat",
-                _pack_rank_line(spec, by_x, "H", "X", gap_nm, local_ext_targets),
+                _pack_rank_line(spec, by_x, "H", "X", gap_nm, local_ext_targets, local_cache=local_cache),
+                local_cache=local_cache,
             ))
             add_if_valid(_validate_and_pack_template(
                 spec, mod, f"{mod.id}_colV_{gap_nm//1000}", "col_tall",
-                _pack_rank_line(spec, by_y, "V", "Y", gap_nm, local_ext_targets),
+                _pack_rank_line(spec, by_y, "V", "Y", gap_nm, local_ext_targets, local_cache=local_cache),
+                local_cache=local_cache,
             ))
 
     return templates

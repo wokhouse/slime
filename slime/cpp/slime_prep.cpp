@@ -39,24 +39,40 @@ int edge_of(const PartSpec& p, const PadSpec& pad) {
     return std::min_element(d,d+4) - d;
 }
 
-bool ic(const PartSpec& p) {
-    return p.ref.starts_with('U') || p.ref.starts_with("IC") || p.role=="ic" ||
-           p.role=="pmic" || p.role=="mcu" || p.role=="regulator";
-}
-
-bool port(const PartSpec& p) {
-    return p.ref.starts_with('J') || p.ref.starts_with("CN") || p.role=="conn" ||
-           p.role=="connector" || (anchor(p) && p.pads.size() >= 2);
-}
-
 std::string upper(std::string s) {
     for (char& c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
     return s;
 }
 
+// Extract exact leading alphabetic reference prefix (e.g. "OPP_LDO1" -> "LDO", "HP1" -> "HP").
+std::string ref_prefix(std::string_view ref) {
+    if (ref.starts_with("OPP_")) ref.remove_prefix(4);
+    std::string out;
+    for (char c : ref) {
+        if (!std::isalpha(static_cast<unsigned char>(c))) break;
+        out.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+    }
+    return out;
+}
+
+bool ic(const PartSpec& p) {
+    const auto pref = ref_prefix(p.ref);
+    return pref == "U" || pref == "IC" || pref == "VR" || pref == "PMIC" ||
+           pref == "MCU" || pref == "MPU" || pref == "REG" || pref == "LDO" ||
+           pref == "AMP" || pref == "DAC" || pref == "ADC" ||
+           p.role == "ic" || p.role == "pmic" || p.role == "mcu" || p.role == "regulator";
+}
+
+bool port(const PartSpec& p) {
+    const auto pref = ref_prefix(p.ref);
+    return pref == "J" || pref == "CN" || pref == "CON" || pref == "CONN" ||
+           pref == "USB" || p.role == "conn" || p.role == "connector" ||
+           (anchor(p) && p.pads.size() >= 2);
+}
+
 // Match pin tokens in hierarchical names and Net-(U1-SW1), not SWDIO, PHONE, etc.
 bool hot_loop(std::string_view name) {
-    name.remove_prefix(name.rfind('/')+1);
+    if (const auto slash = name.rfind('/'); slash != name.npos) name.remove_prefix(slash + 1);
     while (!name.empty()) {
         auto i = name.find_first_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ");
         if (i == name.npos) break;
@@ -142,9 +158,10 @@ AutoConditioning auto_condition_board(const BoardData& board, const SolverConfig
                 const int i = pin.first;
                 const auto& p = parts[i];
                 if (anchor(p) || ic(p) || port(p)) continue;
-                const bool boot_cap = p.ref.starts_with('C') &&
+                const auto pref = ref_prefix(p.ref);
+                const bool boot_cap = (pref == "C" || pref == "CBOOT") &&
                     (upper(p.role).find("BOOT") != std::string::npos || upper(p.ref).starts_with("CBOOT"));
-                const bool loop_device = p.ref.starts_with('L') || p.ref.starts_with('D') || boot_cap;
+                const bool loop_device = pref == "L" || pref == "D" || pref == "FB" || boot_cap;
                 if (!loop_device && !(hot && (p.is_two_pin || p.pads.size()==2))) continue;
                 if (leader>=0) parent[root(i)] = root(leader);
                 else if (hot) leader = i;
@@ -253,14 +270,17 @@ OnionWeb peel_circuit_web(const BoardData& board, const std::vector<int>& explic
         const auto& p = parts[i];
         const auto& r = p.ref;
         const int np = p.pads.size();
+        const auto pref = ref_prefix(r);
         if (opposite(p)) {
             if (np>=3 && degree[i]>0) opp.push_back(i);
         } else if (p.fixed) {
-            if (np>=2 && !r.starts_with('H') && !r.starts_with("TP")) web.fixed_nuclei.push_back(i);
+            const bool mounting = pref=="H" || pref=="MH" || pref=="TP" ||
+                                  pref=="FID" || pref=="MP" || pref=="NT";
+            if (np>=2 && !mounting) web.fixed_nuclei.push_back(i);
         } else if (explicit_nuclei.empty() && !p.is_two_pin) {
             if (np>=3) tiny.push_back(i);
-            if (r.starts_with("RN") || r.starts_with('Y') || r.starts_with('L') ||
-                r.starts_with('D') || r.starts_with('Q')) continue;
+            if (pref=="RN" || pref=="Y" || pref=="L" ||
+                pref=="D" || pref=="Q" || pref=="LED" || pref=="FB") continue;
             const double area = p.court0.area_mm2;
             if (np>=min_nucleus_pads && area>=min_nucleus_area_mm2 && degree[i]>0)
                 candidates.emplace_back(degree[i]*std::sqrt(area),i);
@@ -539,7 +559,7 @@ PowerDiagramResult equilibrate_power_diagram_ot(const BoardData& board, const St
         r.weight_mm2=w;
         return r;
     };
-    const int budget=std::clamp(max_iters,0,12);
+    const int budget=std::clamp(max_iters,0,64);
     if (!budget || env.sat_step<=0) return result();
     const int stride=std::max(1,int(std::lround(500000.0/env.sat_step)));
     const auto pixels=free_pixels(env,stride);
@@ -702,15 +722,39 @@ double score_nucleus_dps_pose(const BoardData& board, const OnionWeb& web,
                     b=relative(q.x,q.y);
                     w*=anchor(other) ? 1.8 : 1.2;
                 } else {
+                    // Direct unplaced nucleus peer, or follow a series passive/bridge to its owning nucleus.
                     const auto& mov=web.movable_nuclei;
-                    auto it=std::find(mov.begin(),mov.end(),j);
-                    if (it==mov.end()) continue;
-                    const int k=vor_xy_nm.size()==mov.size() ? int(it-mov.begin()) : j;
-                    if (!valid(vor_xy_nm,k)) continue;
-                    auto [x,y]=vor_xy_nm[k];
-                    if (!std::isfinite(x) || !std::isfinite(y)) continue;
-                    b=relative(x,y);
-                    w*=0.65;
+                    int target_nuc=j;
+                    double mult=0.65;
+                    bool resolved=false;
+                    auto it=std::find(mov.begin(),mov.end(),target_nuc);
+                    if (it==mov.end()) {
+                        int o=valid(web.owner1,j) ? web.owner1[j] : -1;
+                        if (o==nuc_id && valid(web.owner2,j)) o=web.owner2[j];
+                        if (!valid(board.parts,o) || o==nuc_id) continue;
+                        target_nuc=o;
+                        mult=0.45;
+                        const auto& op=board.parts[target_nuc];
+                        const bool o_placed=valid(poses,target_nuc) && valid(is_placed,target_nuc) && is_placed[target_nuc];
+                        if (o_placed || anchor(op)) {
+                            const Pt q=o_placed ? Pt{poses[target_nuc].x_nm,poses[target_nuc].y_nm}
+                                                : Pt{op.x0_nm,op.y0_nm};
+                            b=relative(q.x,q.y);
+                            w*=anchor(op) ? 0.85 : 0.55;
+                            resolved=true;
+                        } else {
+                            it=std::find(mov.begin(),mov.end(),target_nuc);
+                            if (it==mov.end()) continue;
+                        }
+                    }
+                    if (!resolved) {
+                        const int k=vor_xy_nm.size()==mov.size() ? int(it-mov.begin()) : target_nuc;
+                        if (!valid(vor_xy_nm,k)) continue;
+                        auto [x,y]=vor_xy_nm[k];
+                        if (!std::isfinite(x) || !std::isfinite(y)) continue;
+                        b=relative(x,y);
+                        w*=mult;
+                    }
                 }
                 // Cyclic order alone cannot distinguish a rigid quarter turn.
                 // Retain its absolute phase and the directed pad-to-pad length.

@@ -469,9 +469,10 @@ def straighten_octilinear_chains(
             nn, li, w = ch.net, ch.layer, ch.width
             pts = collapse_collinear(ch.pts)
             if len(pts) < 3:
-                ch.pts = pts
-                chain_geoms[ch_idx] = sh.LineString(pts)
-                chain_tree_dirty[li] = True
+                if pts != ch.pts:
+                    ch.pts = pts
+                    chain_geoms[ch_idx] = sh.LineString(pts)
+                    chain_tree_dirty[li] = True
                 continue
 
             # Phase A: Longest-span canonical 1- or 2-segment endpoint-miter replacement

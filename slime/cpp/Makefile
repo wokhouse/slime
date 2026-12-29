@@ -45,7 +45,7 @@ libslime_route.so: $(ROUTE_SRC)
 	mv -f $@.new $@
 
 physarum_cuda.o: physarum_cuda.cu slime_capi.h slime_proto.h Makefile
-	$(NVCC) -std=c++20 -O3 -arch=$(CUDA_ARCH) -Xcompiler -fPIC -c physarum_cuda.cu -o $@.new
+	$(NVCC) -std=c++20 -O3 -arch=$(CUDA_ARCH) -Xcompiler -Wall,-Wextra,-fPIC -c physarum_cuda.cu -o $@.new
 	mv -f $@.new $@
 
 slime_server.o: slime_server.cpp $(HEADERS)
@@ -55,15 +55,15 @@ slime_server: slime_server.o $(NAT_OBJS) $(CUDA_OBJ)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(COMMON) -march=native -fopenmp -pthread $(CUDA_DEFS) slime_server.o $(NAT_OBJS) $(CUDA_OBJ) $(LDFLAGS) $(LDLIBS) $(CUDA_LIBS) -o $@.new
 	mv -f $@.new $@
 
-test_geom_router: test_geom_router.cpp slime_geom.pic.o slime_router.pic.o
+test_geom_router: test_geom_router.cpp slime_geom.pic.o slime_router.pic.o $(HEADERS)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(COMMON) -march=x86-64-v3 -fopenmp test_geom_router.cpp slime_geom.pic.o slime_router.pic.o $(LDFLAGS) $(LDLIBS) -o $@.new
 	mv -f $@.new $@
 
-test_prep: test_prep.cpp slime_geom.pic.o slime_prep.pic.o
+test_prep: test_prep.cpp slime_geom.pic.o slime_prep.pic.o $(HEADERS)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(COMMON) -march=x86-64-v3 -fopenmp test_prep.cpp slime_geom.pic.o slime_prep.pic.o $(LDFLAGS) $(LDLIBS) -o $@.new
 	mv -f $@.new $@
 
-test_solver: test_solver.cpp $(PIC_OBJS)
+test_solver: test_solver.cpp $(PIC_OBJS) $(HEADERS)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(COMMON) -march=x86-64-v3 -fopenmp test_solver.cpp $(PIC_OBJS) $(LDFLAGS) $(LDLIBS) -o $@.new
 	mv -f $@.new $@
 

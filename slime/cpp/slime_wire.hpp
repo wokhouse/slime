@@ -57,6 +57,7 @@
 #include "slime_proto.h"
 #include "slime_types.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cstdint>
 #include <cstring>
@@ -190,6 +191,7 @@ inline bool decode_solve_request_with_mode(
     b = BoardData{};
     b.name = r.str();
     b.face = static_cast<char>(r.u8());
+    if (!r.ok || (b.face != 'F' && b.face != 'B')) return fail("invalid board face in SL01 request");
     b.gap_nm = r.i64();
     b.copper_gap_nm = r.i64();
     b.ink_pad_gap_nm = r.i64();
@@ -421,7 +423,8 @@ inline std::vector<uint8_t> encode_solve_response(const SolveResult& res) {
     w.u32(wire::Writer::checked_u32(res.is_bridge.size()));
     for (uint8_t v : res.is_bridge) w.u8(v);
 
-    size_t nv = res.voronoi_nuclei.size();
+    size_t nv = std::min({res.voronoi_nuclei.size(), res.voronoi_cx_mm.size(),
+                          res.voronoi_cy_mm.size(), res.voronoi_weight_mm2.size()});
     w.u32(wire::Writer::checked_u32(nv));
     for (size_t i = 0; i < nv; ++i) {
         w.i32(res.voronoi_nuclei[i]);

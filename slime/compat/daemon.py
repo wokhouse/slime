@@ -2,18 +2,21 @@
 from __future__ import annotations
 
 import base64
+import inspect
 import json
 import logging
 from pathlib import Path
+import re
 import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Dict, IO, Optional
+from typing import Any, Callable, Dict, IO, Optional, Tuple
 
 from slime.compat._board_builder import (
     call_route_inmem,
     make_internal_drc_report,
+    stitch_gnd_vias,
     summarize_drc_report,
 )
 from slime.compat.specctra import dsn_to_extracted_board, load_dsn, write_ses
@@ -34,6 +37,8 @@ CAPABILITIES = [
     "schema",
 ]
 
+_READ_CHUNK_CHARS = 65536
+
 
 def _decode_inline_blob(blob: Any, *, binary: bool = False) -> bytes | str:
     if isinstance(blob, str):
@@ -44,9 +49,27 @@ def _decode_inline_blob(blob: Any, *, binary: bool = False) -> bytes | str:
         txt = str(blob["content_utf8"])
         return txt.encode("utf-8") if binary else txt
     if "content_base64" in blob and blob["content_base64"] is not None:
-        raw = base64.b64decode(blob["content_base64"])
+        compact = re.sub(r"\s+", "", str(blob["content_base64"]))
+        raw = base64.b64decode(compact, validate=True)
         return raw if binary else raw.decode("utf-8", errors="replace")
     raise ValueError("Inline payload object must contain content_utf8 or content_base64")
+
+
+def _readline_supports_limit(stream: IO[str]) -> bool:
+    """Return True when `stream.readline(limit)` accepts a max-character limit parameter."""
+    fn = getattr(stream, "readline", None)
+    if fn is None:
+        return False
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        # Built-in C methods (e.g. TextIOWrapper.readline, StringIO.readline) accept a limit arg.
+        return True
+    params = list(sig.parameters.values())
+    return any(
+        p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.VAR_POSITIONAL)
+        for p in params
+    )
 
 
 def _configure_stderr_logging() -> None:
@@ -73,14 +96,57 @@ class StdioDaemon:
         self._stdin = stdin
         self._stdout = stdout
         self._route_fn = route_fn or call_route_inmem
-        self._max_frame_bytes = int(max_frame_bytes)
+        self._max_frame_bytes = max(256, int(max_frame_bytes))
+        self._bounded_readline = _readline_supports_limit(stdin)
         self._write_lock = threading.Lock()
         self._job_lock = threading.Lock()
         self._active_cancel: Optional[threading.Event] = None
-        self._active_hard_cancel = False
+        self._active_hard_cancel: Optional[threading.Event] = None
         self._active_thread: Optional[threading.Thread] = None
         self._active_id: Optional[Any] = None
-        self._paused = False
+        self._not_paused = threading.Event()
+        self._not_paused.set()
+
+    def _read_bounded_line(self) -> Tuple[Optional[str], bool]:
+        """Read one line enforcing `self._max_frame_bytes` incrementally to prevent OOM.
+
+        Returns `(line, oversized)` where `line is None` signals EOF.
+        """
+        if not self._bounded_readline:
+            raw_line = self._stdin.readline()
+            if not raw_line:
+                return None, False
+            if len(raw_line.encode("utf-8")) > self._max_frame_bytes:
+                return "", True
+            return raw_line, False
+
+        parts: list[str] = []
+        total_bytes = 0
+        oversized = False
+        while True:
+            if oversized:
+                # Drain and discard the remainder of an oversized line in bounded chunks.
+                chunk = self._stdin.readline(_READ_CHUNK_CHARS)
+                if not chunk or chunk.endswith("\n"):
+                    return "", True
+                continue
+            rem_bytes = self._max_frame_bytes - total_bytes + 1
+            chunk_cap = min(_READ_CHUNK_CHARS, max(1, rem_bytes))
+            chunk = self._stdin.readline(chunk_cap)
+            if not chunk:
+                if not parts:
+                    return None, False
+                return "".join(parts), False
+            total_bytes += len(chunk.encode("utf-8"))
+            if total_bytes > self._max_frame_bytes:
+                parts.clear()
+                oversized = True
+                if chunk.endswith("\n"):
+                    return "", True
+                continue
+            parts.append(chunk)
+            if chunk.endswith("\n"):
+                return "".join(parts), False
 
     def _send(self, frame: Dict[str, Any]) -> None:
         line = json.dumps(frame, separators=(",", ":"), allow_nan=False) + "\n"
@@ -95,8 +161,11 @@ class StdioDaemon:
                 separators=(",", ":"),
             ) + "\n"
         with self._write_lock:
-            self._stdout.write(line)
-            self._stdout.flush()
+            try:
+                self._stdout.write(line)
+                self._stdout.flush()
+            except (BrokenPipeError, ValueError, OSError):
+                pass
 
     def _build_ready_frame(self) -> Dict[str, Any]:
         return {
@@ -140,12 +209,20 @@ class StdioDaemon:
             data["lock_existing_copper"] = True
         return RouteConfig.from_dict(data)
 
-    def _execute_route(self, req: Dict[str, Any], cancel_event: threading.Event) -> None:
+    def _execute_route(
+        self,
+        req: Dict[str, Any],
+        cancel_event: threading.Event,
+        hard_cancel_event: threading.Event,
+    ) -> None:
         req_id = req.get("id")
-        options = req.get("options") if isinstance(req.get("options"), dict) else {}
+        raw_options = req.get("options")
+        options: Dict[str, Any] = raw_options if isinstance(raw_options, dict) else {}
         emit_progress = bool(options.get("emit_progress", True))
         emit_checkpoints = bool(options.get("emit_checkpoints", True))
         run_drc = bool(options.get("run_drc", False))
+        stitch_gnd = bool(options.get("stitch_gnd", False))
+        flip_y = bool(options.get("flip_y", True))
         out_fmt = str(options.get("output_format") or "auto").lower()
 
         raw_settings = req.get("settings") or req.get("router_settings")
@@ -156,6 +233,7 @@ class StdioDaemon:
         try:
             dsn = None
             srj = None
+            from_kicad_board = False
             sidecar_paths = []
             with tempfile.TemporaryDirectory(prefix="slime-daemon-") as tmpdir:
                 tmp = Path(tmpdir)
@@ -174,7 +252,7 @@ class StdioDaemon:
 
                 if req.get("design") is not None:
                     dsn_text = str(_decode_inline_blob(req["design"], binary=False))
-                    dsn = load_dsn(dsn_text, sidecars=sidecar_paths)
+                    dsn = load_dsn(dsn_text, flip_y=flip_y, sidecars=sidecar_paths)
                     eb = dsn_to_extracted_board(dsn, cfg)
                 elif req.get("srj") is not None:
                     raw_srj = req["srj"]
@@ -184,6 +262,7 @@ class StdioDaemon:
                         srj = json.loads(str(_decode_inline_blob(raw_srj, binary=False)))
                     eb = srj_to_extracted_board(srj, cfg)
                 elif req.get("kicad_board") is not None:
+                    from_kicad_board = True
                     kb_bytes = _decode_inline_blob(req["kicad_board"], binary=True)
                     bp = tmp / "input.kicad_pcb"
                     bp.write_bytes(kb_bytes if isinstance(kb_bytes, bytes) else kb_bytes.encode("utf-8"))
@@ -194,6 +273,8 @@ class StdioDaemon:
                     raise ValueError("route request requires one of: design, srj, or kicad_board")
 
                 def on_progress(ev: Dict[str, Any]) -> None:
+                    while not self._not_paused.is_set() and not cancel_event.is_set():
+                        self._not_paused.wait(timeout=0.1)
                     if emit_progress:
                         self._send({"type": "progress", "id": req_id, **ev})
                     if emit_checkpoints and ev.get("checkpoint"):
@@ -201,13 +282,16 @@ class StdioDaemon:
 
                 result = self._route_fn(eb, cfg, on_progress=on_progress, cancel_event=cancel_event)
 
-            with self._job_lock:
-                hard_cancelled = self._active_hard_cancel
+            hard_cancelled = hard_cancel_event.is_set()
+            if stitch_gnd and not hard_cancelled and not result.cancelled:
+                stitched = stitch_gnd_vias(eb, result)
+                if stitched:
+                    result.vias.extend(stitched)
 
             outputs: Dict[str, Any] = {}
             if not hard_cancelled and out_fmt != "none":
                 if dsn is not None and out_fmt in ("auto", "ses", "both"):
-                    outputs["ses_utf8"] = write_ses(dsn, result)
+                    outputs["ses_utf8"] = write_ses(dsn, result, flip_y=flip_y)
                 if (srj is not None and out_fmt in ("auto", "srj", "both")) or out_fmt == "srj":
                     traces = result_to_srj_traces(result)
                     outputs["srj_traces"] = traces
@@ -215,6 +299,18 @@ class StdioDaemon:
                         out_srj = dict(srj)
                         out_srj["traces"] = traces
                         outputs["simple_route_json"] = out_srj
+                if (from_kicad_board and out_fmt in ("auto", "json")) or out_fmt == "json":
+                    outputs["tracks"] = [
+                        {
+                            "net": net,
+                            "layer": result.route_layers[li] if li < len(result.route_layers) else f"L{li}",
+                            "width_mm": w_mm,
+                            "start_mm": list(p0),
+                            "end_mm": list(p1),
+                        }
+                        for net, li, w_mm, p0, p1 in result.tracks
+                    ]
+                    outputs["vias"] = [{"net": net, "x_mm": vx, "y_mm": vy} for net, vx, vy in result.vias]
 
             drc_report = None
             drc_summary = None
@@ -222,9 +318,7 @@ class StdioDaemon:
                 drc_report = make_internal_drc_report(eb, result, source_name=dsn.name if dsn else "board")
                 drc_summary = summarize_drc_report(drc_report)
 
-            if hard_cancelled:
-                status = "cancelled"
-            elif result.cancelled:
+            if hard_cancelled or result.cancelled:
                 status = "cancelled"
             elif result.converged and not result.unrouted_net_failures:
                 status = "completed"
@@ -264,120 +358,149 @@ class StdioDaemon:
             )
         finally:
             with self._job_lock:
-                self._active_cancel = None
-                self._active_hard_cancel = False
-                self._active_thread = None
-                self._active_id = None
+                if self._active_cancel is cancel_event:
+                    self._active_cancel = None
+                    self._active_hard_cancel = None
+                    self._active_thread = None
+                    self._active_id = None
 
     def _execute_drc(self, req: Dict[str, Any]) -> None:
         req_id = req.get("id")
         try:
-            if req.get("design") is not None:
-                dsn = load_dsn(str(_decode_inline_blob(req["design"], binary=False)))
-                eb = dsn_to_extracted_board(dsn)
-                empty_res = InMemRouteResult(
-                    tracks=[],
-                    vias=[],
-                    route_layers=list(eb.route_layers),
-                    via_od_mm=eb.via_od_um / 1000.0,
-                    via_drill_mm=eb.via_drill_um / 1000.0,
-                    converged=True,
-                    cancelled=False,
-                    iterations=0,
-                    remaining_conflicts=0,
-                )
-                drc = make_internal_drc_report(eb, empty_res, source_name=dsn.name)
-            elif req.get("srj") is not None:
-                raw_srj = req["srj"]
-                srj = raw_srj if isinstance(raw_srj, dict) else json.loads(str(_decode_inline_blob(raw_srj, binary=False)))
-                eb = srj_to_extracted_board(srj)
-                empty_res = InMemRouteResult(
-                    tracks=[],
-                    vias=[],
-                    route_layers=list(eb.route_layers),
-                    via_od_mm=eb.via_od_um / 1000.0,
-                    via_drill_mm=eb.via_drill_um / 1000.0,
-                    converged=True,
-                    cancelled=False,
-                    iterations=0,
-                    remaining_conflicts=0,
-                )
-                drc = make_internal_drc_report(eb, empty_res, source_name="inline.srj.json")
-            else:
-                raise ValueError("drc request requires design or srj payload")
+            with tempfile.TemporaryDirectory(prefix="slime-daemon-drc-") as tmpdir:
+                tmp = Path(tmpdir)
+                sidecars = []
+                for key, fname in (
+                    ("rules", "input.rules"),
+                    ("kicad_design_rules", "input.kicad_dru"),
+                    ("kicad_project", "input.kicad_pro"),
+                ):
+                    if req.get(key) is not None:
+                        sp = tmp / fname
+                        sp.write_text(str(_decode_inline_blob(req[key], binary=False)), encoding="utf-8")
+                        sidecars.append(sp)
+                if req.get("design") is not None:
+                    dsn = load_dsn(str(_decode_inline_blob(req["design"], binary=False)), sidecars=sidecars)
+                    eb = dsn_to_extracted_board(dsn)
+                    empty_res = InMemRouteResult(
+                        tracks=[],
+                        vias=[],
+                        route_layers=list(eb.route_layers),
+                        via_od_mm=eb.via_od_um / 1000.0,
+                        via_drill_mm=eb.via_drill_um / 1000.0,
+                        converged=True,
+                        cancelled=False,
+                        iterations=0,
+                        remaining_conflicts=0,
+                    )
+                    drc = make_internal_drc_report(eb, empty_res, source_name=dsn.name)
+                elif req.get("srj") is not None:
+                    raw_srj = req["srj"]
+                    srj = raw_srj if isinstance(raw_srj, dict) else json.loads(str(_decode_inline_blob(raw_srj, binary=False)))
+                    eb = srj_to_extracted_board(srj)
+                    empty_res = InMemRouteResult(
+                        tracks=[],
+                        vias=[],
+                        route_layers=list(eb.route_layers),
+                        via_od_mm=eb.via_od_um / 1000.0,
+                        via_drill_mm=eb.via_drill_um / 1000.0,
+                        converged=True,
+                        cancelled=False,
+                        iterations=0,
+                        remaining_conflicts=0,
+                    )
+                    drc = make_internal_drc_report(eb, empty_res, source_name="inline.srj.json")
+                elif req.get("kicad_board") is not None:
+                    kb_bytes = _decode_inline_blob(req["kicad_board"], binary=True)
+                    bp = tmp / "input.kicad_pcb"
+                    bp.write_bytes(kb_bytes if isinstance(kb_bytes, bytes) else kb_bytes.encode("utf-8"))
+                    from slime._kicad import run_kicad_drc
+
+                    drc = run_kicad_drc(bp, tmp / "drc.json", refill_zones=False, readonly_verify=True)
+                else:
+                    raise ValueError("drc request requires design, srj, or kicad_board payload")
             self._send({"type": "drc_result", "id": req_id, "drc": drc, "summary": summarize_drc_report(drc)})
         except Exception as exc:
             self._send({"type": "error", "id": req_id, "error": str(exc)})
 
+    def _stop_active_job(self, *, timeout_s: float = 5.0) -> None:
+        self._not_paused.set()
+        with self._job_lock:
+            if self._active_cancel is not None:
+                self._active_cancel.set()
+            t = self._active_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=timeout_s)
+
     def run(self) -> int:
         self._send(self._build_ready_frame())
-        while True:
-            raw_line = self._stdin.readline()
-            if not raw_line:
-                break
-            if len(raw_line.encode("utf-8")) > self._max_frame_bytes:
-                self._send({"type": "error", "error": f"Request frame exceeds max_frame_bytes={self._max_frame_bytes}"})
-                continue
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                req = json.loads(line)
-            except json.JSONDecodeError as exc:
-                self._send({"type": "error", "error": f"Invalid JSON frame: {exc}"})
-                continue
-            if not isinstance(req, dict):
-                self._send({"type": "error", "error": "Frame must be a JSON object"})
-                continue
+        try:
+            while True:
+                raw_line, oversized = self._read_bounded_line()
+                if raw_line is None:
+                    break
+                if oversized:
+                    self._send({"type": "error", "error": f"Request frame exceeds max_frame_bytes={self._max_frame_bytes}"})
+                    continue
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    req = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    self._send({"type": "error", "error": f"Invalid JSON frame: {exc}"})
+                    continue
+                if not isinstance(req, dict):
+                    self._send({"type": "error", "error": "Frame must be a JSON object"})
+                    continue
 
-            cmd = str(req.get("type") or req.get("cmd") or "").lower()
-            req_id = req.get("id")
+                cmd = str(req.get("type") or req.get("cmd") or "").lower()
+                req_id = req.get("id")
 
-            if cmd == "ping":
-                self._send({"type": "pong", "id": req_id, "timestamp": time.time()})
-            elif cmd == "get_schema":
-                self._send(self._build_schema_frame(req_id))
-            elif cmd == "pause":
-                self._paused = True
-                self._send({"type": "ack", "id": req_id, "command": "pause", "paused": True})
-            elif cmd == "resume":
-                self._paused = False
-                self._send({"type": "ack", "id": req_id, "command": "resume", "paused": False})
-            elif cmd in ("soft_cancel", "hard_cancel"):
-                with self._job_lock:
-                    if self._active_cancel is not None:
-                        if cmd == "hard_cancel":
-                            self._active_hard_cancel = True
-                        self._active_cancel.set()
-                        active_id = self._active_id
-                    else:
-                        active_id = None
-                self._send({"type": "ack", "id": req_id, "command": cmd, "target_id": active_id})
-            elif cmd == "drc":
-                self._execute_drc(req)
-            elif cmd == "route":
-                with self._job_lock:
-                    if self._active_thread is not None and self._active_thread.is_alive():
-                        self._send({"type": "error", "id": req_id, "error": "A route job is already active"})
-                        continue
-                    ev = threading.Event()
-                    self._active_cancel = ev
-                    self._active_hard_cancel = False
-                    self._active_id = req_id
-                    t = threading.Thread(target=self._execute_route, args=(req, ev), daemon=True)
-                    self._active_thread = t
-                    t.start()
-            elif cmd == "shutdown":
-                with self._job_lock:
-                    if self._active_cancel is not None:
-                        self._active_cancel.set()
-                    t = self._active_thread
-                if t is not None and t.is_alive():
-                    t.join(timeout=2.0)
-                self._send({"type": "shutdown_ack", "id": req_id})
-                break
-            else:
-                self._send({"type": "error", "id": req_id, "error": f"Unknown daemon command: {cmd!r}"})
+                if cmd == "ping":
+                    self._send({"type": "pong", "id": req_id, "timestamp": time.time()})
+                elif cmd == "get_schema":
+                    self._send(self._build_schema_frame(req_id))
+                elif cmd == "pause":
+                    self._not_paused.clear()
+                    self._send({"type": "ack", "id": req_id, "command": "pause", "paused": True})
+                elif cmd == "resume":
+                    self._not_paused.set()
+                    self._send({"type": "ack", "id": req_id, "command": "resume", "paused": False})
+                elif cmd in ("soft_cancel", "hard_cancel"):
+                    self._not_paused.set()
+                    with self._job_lock:
+                        if self._active_cancel is not None:
+                            if cmd == "hard_cancel" and self._active_hard_cancel is not None:
+                                self._active_hard_cancel.set()
+                            self._active_cancel.set()
+                            active_id = self._active_id
+                        else:
+                            active_id = None
+                    self._send({"type": "ack", "id": req_id, "command": cmd, "target_id": active_id})
+                elif cmd == "drc":
+                    self._execute_drc(req)
+                elif cmd == "route":
+                    with self._job_lock:
+                        if self._active_thread is not None and self._active_thread.is_alive():
+                            self._send({"type": "error", "id": req_id, "error": "A route job is already active"})
+                            continue
+                        ev = threading.Event()
+                        hard_ev = threading.Event()
+                        self._active_cancel = ev
+                        self._active_hard_cancel = hard_ev
+                        self._active_id = req_id
+                        t = threading.Thread(target=self._execute_route, args=(req, ev, hard_ev), daemon=True)
+                        self._active_thread = t
+                        t.start()
+                elif cmd == "shutdown":
+                    self._stop_active_job(timeout_s=5.0)
+                    self._send({"type": "shutdown_ack", "id": req_id})
+                    break
+                else:
+                    self._send({"type": "error", "id": req_id, "error": f"Unknown daemon command: {cmd!r}"})
+        finally:
+            self._stop_active_job(timeout_s=2.0)
         return 0
 
 
