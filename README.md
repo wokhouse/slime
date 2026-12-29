@@ -6,17 +6,81 @@
   </picture>
 </h1>
 
-Physarum (slime-mold) multi-commodity vascular PCB floorplanner, C++20/CUDA multi-layer KiCad 10 router, and exact `0°/45°/90°` octilinear straightener.
+**Biomimetic PCB floorplanning and trace routing.**
 
-## What's inside
+`slime` places components and routes multi-layer KiCad 10 boards. Prior sequential routers rely on tracing one net at a time, which allows early tracks to block later ones. However, `slime` solves a *Physarum* (slime-mold) flow field across every net together. A C router traces copper paths from that field. A Shapely straightener snaps every segment to `0°/45°/90°`, and `kicad-cli pcb drc` checks the board. You can fabricate the boards `slime` outputs without manual trace cleanup.
 
-- **Placement (`slime plan`, `slime.engine`, `slime.onion`):** Onion-Skin concentric Power-Diagram floorplanner + C++20/OpenMP route-aware solver (`libslime.so`) with Anderson-accelerated optimal transport, CRISP pin-escape porosity, 1-layer *Physarum* vascular guidance, wide-rail decoupling parent binding, `45°` octilinear rim alignment, and pluggable Python hooks (`slime/plugins/`).
-- **Routing (`slime route`, `slime.route`):** 2-layer multi-commodity *Physarum* global flow guide (local SciPy sparse LU or optional CUDA offload) biasing a C negotiated multi-layer KiCad 10 router (`slime/route/kernel.c`), followed by exact Shapely `0°/45°/90°` pad-escape mitering, mid-line jog pushing (`slime/route/straighten.py`), copper-pour refill, and `kicad-cli pcb drc`.
-- **Optional 3D rendering (`slime render`, `slime.render`):** Sandboxed KiCad/SexyRendr scene preparation dispatching to an external local or SSH-networked GPU Blender/Cycles launcher when installed.
+<p align="center">
+  <img src="assets/hero-arteries-to-copper-dark.png" alt="Dark-mode ggplot2 plot of CUDA 2-layer Physarum flow field, emitted 0/45/90 F.Cu copper, and B.Cu ground plane on a 54 mm circular 2-layer PCB" width="100%">
+</p>
+
+> We tested a circular 54 mm 2-layer board with 75 SMT parts, 62 nets, four M3 holes, and an antenna keepout. The CUDA *Physarum* guide ran in **99.5 ms**, and the `80 µm` C router reached **0 conflicts in 6.26 s** across 22 iterations. The board holds **1,709** pure `0°/45°/90°` segments with `0.000°` angle error. KiCad 10 DRC reports **0 violations, 0 unconnected nets, and 0 schematic parity errors**. The copper pours refill identically on every run.
+
+## How `slime` routes boards you can fabricate
+
+Prior maze routers rely on ordering nets one by one, so early routes claim shared channels before later nets run. However, `slime` solves Kirchhoff's Laplacian across all $K$ nets together (`L(D)P = S`) and updates edge conductance `D` from total flux. Because the solver runs on the active copper grid, circular outlines, mounting holes, and antenna keepouts shape the flow before routing starts.
+
+`slime plan` groups the netlist into rings of components around each IC. It balances each IC's territory with Power Diagrams sized by optimal transport. It then checks room for traces to leave IC pins and adds *Physarum* guidance so parts land with space to route.
+
+The *Physarum* field guides the router, and discrete rules keep the board within fab limits. The C router (`slime/route/kernel.c`) enforces clearances, via rules, and per-pad overrides. `slime/route/straighten.py` miters pad escapes to exact `0°/45°/90°` and moves small trace jogs out of tight corners. The pipeline then stitches ground islands with vias and runs `kicad-cli pcb drc`.
+
+<p align="center">
+  <img src="assets/physarum-evolution.png" alt="Physarum conductance adapting from diffuse foam to converged arteries over 14 iterations" width="100%">
+</p>
+
+## Pipeline steps
+
+1. `slime plan` groups parts around each IC, balances Power Diagrams, checks room around IC pins, and refines placement with C++20 local search (`slime.engine`, `slime.onion`, pluggable hooks in `slime/plugins/`).
+2. `slime.route.physarum` solves the 2-layer *Physarum* conductance field locally with SciPy sparse LU, or remotely on CUDA over TCP.
+3. `slime route` runs the `80 µm` C router with the *Physarum* cost map, straightens tracks to `0°/45°/90°`, stitches ground planes, and runs KiCad 10 DRC.
+
+## Shrinking board size benchmark
+
+We tested a 27-part circuit (PMIC, MCU, and audio amp with a central keepout) across five board sizes and two random seeds. Placing and routing together with *Physarum* kept **0 overlaps and 0 nets left unrouted** down to **29.5 × 21.0 mm**. That shrinks the board area by 53 percent. At the baseline `44 × 30 mm` board size, *Physarum* guidance cut copper area by 49 percent (`108.3 → 55.6 mm²`). It also shortened the critical loop by 55 percent (`151.3 → 67.5 mm`).
+
+<p align="center">
+  <img src="assets/ggplot-envelope-benchmark.png" alt="Dark-mode ggplot2 plot of routed copper area and critical loop length across smaller boards over 40 trials" width="100%">
+</p>
+
+<p align="center">
+  <img src="assets/shrinking-envelopes.png" alt="Dark-mode ggplot2 plot of the same 27-part circuit placed and routed from 44x30 mm down to 29.5x21.0 mm with zero overlaps" width="100%">
+</p>
+
+At the tightest `29.5 × 21.0 mm` board size, the uniform baseline stalled at 1,327 to 2,707 ms with 323 to 349 overlaps. Balanced *Physarum* finished with 0 overlaps in 319 to 352 ms.
+
+<p align="center">
+  <img src="assets/ggplot-route-speed.png" alt="Dark-mode ggplot2 plot of routing wall time across smaller boards over 40 trials" width="100%">
+</p>
+
+## Speed and measured results
+
+You run `slime` locally on CPU by default through `libslime.so` (C++20/OpenMP), `libslime_route.so` (`-O3` C), and SciPy sparse LU. You can point `SLIME_SOLVER_REMOTE` at `slime_server` on a LAN or VPN host to offload *Physarum* solves to CUDA.
+
+<p align="center">
+  <img src="assets/ggplot-gpu-scaling.png" alt="Dark-mode ggplot2 plot of RTX 4090 batched CUDA Physarum solve time per board across batch sizes" width="100%">
+</p>
+
+On an RTX 4090 (`sm_89`, 72 MB L2), batched CUDA solves dropped from 0.952 ms per board at `B = 16` to 0.296 ms at `B = 64`. Peak throughput reached **0.282 ms per board** at `B = 128` (36.04 ms total, ~60 MB working set inside L2). At `B = 256`, the working set spilled past L2 into GDDR6X, and per-board time rose to 0.554 ms (141.73 ms total).
+
+| Stage | Board / Workload | Measured Time | Backend |
+|---|---|---:|---|
+| `slime plan` | 27-part circuit (`44×30 mm`) | **174–278 ms** | C++20/OpenMP (`libslime.so`) |
+| 2-layer *Physarum* (single) | 54 mm PCB, 5,796 nodes × 62 nets | **99.5 ms** | RTX 4090 CUDA (incl. LAN RPC) |
+| 2-layer *Physarum* (`B = 128`) | 128 boards in parallel (~60 MB) | **0.282 ms / board** | RTX 4090 CUDA (in L2 cache) |
+| `80 µm` C route + DRC | 54 mm 75-SMT 2L board (22 iters) | **6.26 s** | Single-threaded C kernel |
+| `straighten.py` audit | 1,709 routed segments (54 mm board) | **0 non-oct (0.000°)** | Shapely `0°/45°/90°` pass |
+
+## Hardware example
+
+<p align="center">
+  <img src="assets/showcase-54mm-3d.png" alt="Populated 54 mm circular 2-layer PCB routed end to end by slime" width="100%">
+</p>
+
+We placed and routed a 54 mm 2-layer audio and ESP32 pendant end to end with `slime`. The board carries 75 SMT parts, four M3 mounting holes, and bare ENIG wire pads. KiCad 10 DRC reported 0 violations, 0 unconnected nets, and 0 schematic parity errors across 1,578.0 mm of copper. The final layout uses 103 ground return vias and 1,709 pure `0°/45°/90°` segments.
 
 ## Quick start (local)
 
-Requires Python 3.11+, KiCad 10 (`kicad-cli` and `pcbnew`), `numpy`, `scipy`, `shapely`, and a C/C++20 compiler (`g++`, `clang`, or `zig cc`).
+You need Python 3.11 or later, KiCad 10 (`kicad-cli` and `pcbnew`), `numpy`, `scipy`, `shapely`, and a C/C++20 compiler (`g++`, `clang`, or `zig cc`).
 
 ```bash
 # Create venv inheriting system KiCad pcbnew bindings
@@ -39,17 +103,17 @@ make -C slime/cpp all
 
 ## Optional network offload (compute & 3D rendering)
 
-Everything in `slime` runs locally on CPU by default. If you have a faster multi-core or CUDA GPU workstation on your LAN/VPN, you can optionally offload heavy steps over the network:
+`slime` runs locally on CPU by default. If you have a faster multi-core or CUDA GPU workstation on your LAN or VPN, you can offload heavy steps over the network:
 
-1. **Remote C++20 / CUDA `slime_server`:**
+1. Remote C++20 / CUDA `slime_server`:
    - Build and start the TCP server on the remote machine (`make -C slime/cpp all && ./slime/cpp/slime_server 0.0.0.0 8741`), or sync, build, deploy, and smoke-test from your client with:
      ```bash
      SLIME_REMOTE_HOST=<gpu-host> bash slime/cpp/build_and_deploy.sh
      ```
-   - Point any client invocation at the worker via `SLIME_SOLVER_REMOTE=<gpu-host>:8741` (or `--remote <gpu-host>:8741`). If the server is unreachable, `slime` automatically falls back to local `libslime.so` / SciPy.
-2. **Optional networked 3D catalog rendering (`slime render`):**
-   - 3D rendering is optional and not needed for placement, routing, or DRC.
-   - When invoked, `slime render` prepares the board geometry locally inside a `bwrap` sandbox (using `kicad-cli` and the bundle at `SLIME_SEXYRENDR_BUNDLE`) and invokes the launcher at `SLIME_CATALOG_LAUNCHER` (default `~/bin/pcb-catalog`). That launcher can either run local GPU Blender/Cycles directly or copy the prepared scene over SSH to a networked GPU box and pull the rendered PNGs back.
+   - Point your client at the worker via `SLIME_SOLVER_REMOTE=<gpu-host>:8741` (or `--remote <gpu-host>:8741`). If the worker does not respond, `slime` falls back to local `libslime.so` and SciPy.
+2. Optional networked 3D catalog rendering (`slime render`):
+   - 3D rendering is optional and is not needed for placement, routing, or DRC.
+   - When invoked, `slime render` prepares the board geometry locally inside a `bwrap` sandbox (using `kicad-cli` and the bundle at `SLIME_SEXYRENDR_BUNDLE`) and invokes the launcher at `SLIME_CATALOG_LAUNCHER` (default `~/bin/pcb-catalog`). That launcher runs local GPU Blender/Cycles directly or copies the prepared scene over SSH to a networked GPU box and pulls the rendered PNGs back.
 
 ## Fieldplace (legacy placement benchmark)
 
