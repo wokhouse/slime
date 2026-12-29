@@ -5,6 +5,7 @@ import base64
 import inspect
 import json
 import logging
+import math
 from pathlib import Path
 import re
 import sys
@@ -19,8 +20,20 @@ from slime.compat._board_builder import (
     stitch_gnd_vias,
     summarize_drc_report,
 )
-from slime.compat.specctra import dsn_to_extracted_board, load_dsn, write_ses
-from slime.compat.srj import result_to_srj_traces, srj_to_extracted_board
+from slime.compat.specctra import (
+    apply_sidecar_texts,
+    dsn_existing_copper_result,
+    dsn_to_extracted_board,
+    parse_dsn_text,
+    resolve_dsn_route_config,
+    write_ses,
+)
+from slime.compat.srj import (
+    resolve_srj_route_config,
+    result_to_srj_traces,
+    srj_to_extracted_board,
+    srj_traces_to_inmem_result,
+)
 from slime.config import MAX_WIRE_FRAME_BYTES, VERSION
 from slime.route.config import InMemRouteResult, RouteConfig
 
@@ -30,7 +43,6 @@ CAPABILITIES = [
     "drc",
     "soft_cancel",
     "hard_cancel",
-    "checkpoints",
     "routing_scope",
     "ses",
     "srj",
@@ -38,6 +50,25 @@ CAPABILITIES = [
 ]
 
 _READ_CHUNK_CHARS = 65536
+
+
+def _reject_non_finite_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token!r}")
+
+
+def _validate_req_id(req_id: Any) -> Tuple[bool, Any]:
+    """Validate JSON request id is None, str, int (not bool), or finite float."""
+    if req_id is None:
+        return True, None
+    if isinstance(req_id, bool):
+        return False, None
+    if isinstance(req_id, (str, int)):
+        return True, req_id
+    if isinstance(req_id, float):
+        if math.isfinite(req_id):
+            return True, req_id
+        return False, None
+    return False, None
 
 
 def _decode_inline_blob(blob: Any, *, binary: bool = False) -> bytes | str:
@@ -83,7 +114,7 @@ def _configure_stderr_logging() -> None:
 
 
 class StdioDaemon:
-    """Thread-safe NDJSON stdio worker supporting cooperative cancel and streaming progress/checkpoints."""
+    """Thread-safe NDJSON stdio worker supporting cooperative cancel and streaming progress."""
 
     def __init__(
         self,
@@ -148,18 +179,32 @@ class StdioDaemon:
             if chunk.endswith("\n"):
                 return "".join(parts), False
 
+    def _serialize_bounded_error(self, req_id: Any, message: str) -> str:
+        ok_id, safe_id = _validate_req_id(req_id)
+        candidates = []
+        if ok_id and safe_id is not None:
+            candidates.append({"type": "error", "id": safe_id, "error": message})
+            candidates.append({"type": "error", "id": safe_id, "error": "Response exceeds max_frame_bytes"})
+        candidates.append({"type": "error", "error": message})
+        candidates.append({"type": "error", "error": "Response exceeds max_frame_bytes"})
+        candidates.append({"type": "error"})
+        for payload in candidates:
+            line = json.dumps(payload, separators=(",", ":"), allow_nan=False) + "\n"
+            if len(line.encode("utf-8")) <= self._max_frame_bytes:
+                return line
+        return '{"type":"error"}\n'
+
     def _send(self, frame: Dict[str, Any]) -> None:
-        line = json.dumps(frame, separators=(",", ":"), allow_nan=False) + "\n"
+        try:
+            line = json.dumps(frame, separators=(",", ":"), allow_nan=False) + "\n"
+        except (TypeError, ValueError) as exc:
+            line = self._serialize_bounded_error(frame.get("id"), f"Failed to serialize response: {exc}")
         encoded_len = len(line.encode("utf-8"))
         if encoded_len > self._max_frame_bytes:
-            line = json.dumps(
-                {
-                    "type": "error",
-                    "id": frame.get("id"),
-                    "error": f"Response frame size {encoded_len} exceeds max_frame_bytes={self._max_frame_bytes}",
-                },
-                separators=(",", ":"),
-            ) + "\n"
+            line = self._serialize_bounded_error(
+                frame.get("id"),
+                f"Response frame size {encoded_len} exceeds max_frame_bytes={self._max_frame_bytes}",
+            )
         with self._write_lock:
             try:
                 self._stdout.write(line)
@@ -198,15 +243,28 @@ class StdioDaemon:
         }
 
     def _apply_scope(self, cfg: RouteConfig, scope: Any) -> RouteConfig:
-        if not isinstance(scope, dict):
+        if scope is None:
             return cfg
+        if not isinstance(scope, dict):
+            raise ValueError("routing_scope must be a JSON object")
         data = cfg.to_dict()
-        if scope.get("include_net_names"):
-            data["include_nets"] = list(scope["include_net_names"])
-        if scope.get("ignore_net_names"):
-            data["ignore_nets"] = list(set(data.get("ignore_nets") or []) | set(scope["ignore_net_names"]))
-        if scope.get("lock_unscoped_traces"):
-            data["lock_existing_copper"] = True
+        if "include_net_names" in scope and scope["include_net_names"] is not None:
+            inc = scope["include_net_names"]
+            if not isinstance(inc, list) or not all(isinstance(x, str) for x in inc):
+                raise ValueError("routing_scope.include_net_names must be a list of strings")
+            if inc:
+                data["include_nets"] = list(inc)
+        if "ignore_net_names" in scope and scope["ignore_net_names"] is not None:
+            ign = scope["ignore_net_names"]
+            if not isinstance(ign, list) or not all(isinstance(x, str) for x in ign):
+                raise ValueError("routing_scope.ignore_net_names must be a list of strings")
+            if ign:
+                data["ignore_nets"] = list(set(data.get("ignore_nets") or []) | set(ign))
+        if "lock_unscoped_traces" in scope and scope["lock_unscoped_traces"] is not None:
+            if not isinstance(scope["lock_unscoped_traces"], bool):
+                raise ValueError("routing_scope.lock_unscoped_traces must be a boolean")
+            if scope["lock_unscoped_traces"]:
+                data["lock_existing_copper"] = True
         return RouteConfig.from_dict(data)
 
     def _execute_route(
@@ -216,71 +274,82 @@ class StdioDaemon:
         hard_cancel_event: threading.Event,
     ) -> None:
         req_id = req.get("id")
-        raw_options = req.get("options")
-        options: Dict[str, Any] = raw_options if isinstance(raw_options, dict) else {}
-        emit_progress = bool(options.get("emit_progress", True))
-        emit_checkpoints = bool(options.get("emit_checkpoints", True))
-        run_drc = bool(options.get("run_drc", False))
-        stitch_gnd = bool(options.get("stitch_gnd", False))
-        flip_y = bool(options.get("flip_y", True))
-        out_fmt = str(options.get("output_format") or "auto").lower()
-
-        raw_settings = req.get("settings") or req.get("router_settings")
-        cfg = RouteConfig.from_dict(raw_settings) if isinstance(raw_settings, dict) else RouteConfig()
-        cfg = self._apply_scope(cfg, req.get("routing_scope"))
-
         t0 = time.monotonic()
         try:
+            raw_options = req.get("options")
+            if raw_options is not None and not isinstance(raw_options, dict):
+                raise ValueError("options must be a JSON object")
+            options: Dict[str, Any] = raw_options if isinstance(raw_options, dict) else {}
+            emit_progress = bool(options.get("emit_progress", True))
+            emit_checkpoints = bool(options.get("emit_checkpoints", True))
+            run_drc = bool(options.get("run_drc", False))
+            stitch_gnd = bool(options.get("stitch_gnd", False))
+            flip_y = bool(options.get("flip_y", True))
+            out_fmt = str(options.get("output_format") or "auto").lower()
+
+            raw_settings = req.get("settings")
+            if raw_settings is None:
+                raw_settings = req.get("router_settings")
+            if raw_settings is not None and not isinstance(raw_settings, dict):
+                raise ValueError("settings must be a JSON object")
+            cfg = RouteConfig.from_dict(raw_settings) if isinstance(raw_settings, dict) else RouteConfig()
+            cfg = self._apply_scope(cfg, req.get("routing_scope"))
+
             dsn = None
             srj = None
             from_kicad_board = False
-            sidecar_paths = []
-            with tempfile.TemporaryDirectory(prefix="slime-daemon-") as tmpdir:
-                tmp = Path(tmpdir)
-                if req.get("rules") is not None:
-                    rp = tmp / "input.rules"
-                    rp.write_text(str(_decode_inline_blob(req["rules"], binary=False)), encoding="utf-8")
-                    sidecar_paths.append(rp)
-                if req.get("kicad_design_rules") is not None:
-                    dp = tmp / "input.kicad_dru"
-                    dp.write_text(str(_decode_inline_blob(req["kicad_design_rules"], binary=False)), encoding="utf-8")
-                    sidecar_paths.append(dp)
-                if req.get("kicad_project") is not None:
-                    pp = tmp / "input.kicad_pro"
-                    pp.write_text(str(_decode_inline_blob(req["kicad_project"], binary=False)), encoding="utf-8")
-                    sidecar_paths.append(pp)
 
-                if req.get("design") is not None:
-                    dsn_text = str(_decode_inline_blob(req["design"], binary=False))
-                    dsn = load_dsn(dsn_text, flip_y=flip_y, sidecars=sidecar_paths)
-                    eb = dsn_to_extracted_board(dsn, cfg)
-                elif req.get("srj") is not None:
-                    raw_srj = req["srj"]
-                    if isinstance(raw_srj, dict) and ("bounds" in raw_srj or "connections" in raw_srj):
-                        srj = raw_srj
-                    else:
-                        srj = json.loads(str(_decode_inline_blob(raw_srj, binary=False)))
-                    eb = srj_to_extracted_board(srj, cfg)
-                elif req.get("kicad_board") is not None:
-                    from_kicad_board = True
-                    kb_bytes = _decode_inline_blob(req["kicad_board"], binary=True)
-                    bp = tmp / "input.kicad_pcb"
+            rules_text = str(_decode_inline_blob(req["rules"], binary=False)) if req.get("rules") is not None else None
+            dru_text = (
+                str(_decode_inline_blob(req["kicad_design_rules"], binary=False))
+                if req.get("kicad_design_rules") is not None
+                else None
+            )
+            pro_text = (
+                str(_decode_inline_blob(req["kicad_project"], binary=False))
+                if req.get("kicad_project") is not None
+                else None
+            )
+
+            eff_cfg = cfg
+            if req.get("design") is not None:
+                dsn_text = str(_decode_inline_blob(req["design"], binary=False))
+                dsn = parse_dsn_text(dsn_text, flip_y=flip_y)
+                apply_sidecar_texts(dsn, kicad_pro_text=pro_text, kicad_dru_text=dru_text, rules_text=rules_text)
+                eff_cfg = resolve_dsn_route_config(dsn, cfg)
+                eb = dsn_to_extracted_board(dsn, eff_cfg)
+            elif req.get("srj") is not None:
+                raw_srj = req["srj"]
+                if isinstance(raw_srj, dict) and ("bounds" in raw_srj or "connections" in raw_srj):
+                    srj = raw_srj
+                else:
+                    srj = json.loads(
+                        str(_decode_inline_blob(raw_srj, binary=False)),
+                        parse_constant=_reject_non_finite_constant,
+                    )
+                eff_cfg = resolve_srj_route_config(srj, cfg)
+                eb = srj_to_extracted_board(srj, eff_cfg)
+            elif req.get("kicad_board") is not None:
+                from_kicad_board = True
+                kb_bytes = _decode_inline_blob(req["kicad_board"], binary=True)
+                with tempfile.TemporaryDirectory(prefix="slime-daemon-") as tmpdir:
+                    bp = Path(tmpdir) / "input.kicad_pcb"
                     bp.write_bytes(kb_bytes if isinstance(kb_bytes, bytes) else kb_bytes.encode("utf-8"))
                     from slime.route.extract import extract_board
 
-                    eb = extract_board(bp, step_um=cfg.step_um)
-                else:
-                    raise ValueError("route request requires one of: design, srj, or kicad_board")
+                    eb = extract_board(bp, step_um=eff_cfg.step_um)
+            else:
+                raise ValueError("route request requires one of: design, srj, or kicad_board")
 
-                def on_progress(ev: Dict[str, Any]) -> None:
-                    while not self._not_paused.is_set() and not cancel_event.is_set():
-                        self._not_paused.wait(timeout=0.1)
-                    if emit_progress:
-                        self._send({"type": "progress", "id": req_id, **ev})
-                    if emit_checkpoints and ev.get("checkpoint"):
-                        self._send({"type": "checkpoint", "id": req_id, **ev})
+            def on_progress(ev: Dict[str, Any]) -> None:
+                while not self._not_paused.is_set() and not cancel_event.is_set():
+                    self._not_paused.wait(timeout=0.1)
+                if emit_progress:
+                    self._send({"type": "progress", "id": req_id, **ev})
+                if emit_checkpoints and ev.get("checkpoint"):
+                    self._send({"type": "checkpoint", "id": req_id, **ev})
 
-                result = self._route_fn(eb, cfg, on_progress=on_progress, cancel_event=cancel_event)
+            result = self._route_fn(eb, eff_cfg, on_progress=on_progress, cancel_event=cancel_event)
 
             hard_cancelled = hard_cancel_event.is_set()
             if stitch_gnd and not hard_cancelled and not result.cancelled:
@@ -318,44 +387,65 @@ class StdioDaemon:
                 drc_report = make_internal_drc_report(eb, result, source_name=dsn.name if dsn else "board")
                 drc_summary = summarize_drc_report(drc_report)
 
-            if hard_cancelled or result.cancelled:
-                status = "cancelled"
-            elif result.converged and not result.unrouted_net_failures:
-                status = "completed"
-            else:
-                status = "incomplete"
+            # Atomically sample hard_cancel_event and clear active state right before publishing output
+            # so an acknowledged hard_cancel NEVER coexists with published copper output.
+            with self._job_lock:
+                hard_cancelled = hard_cancel_event.is_set()
+                if hard_cancelled:
+                    outputs = {}
+                    drc_report = None
+                    drc_summary = None
 
-            self._send(
-                {
-                    "type": "result",
-                    "id": req_id,
-                    "status": status,
-                    "duration_seconds": round(time.monotonic() - t0, 4),
-                    "outputs": outputs,
-                    "drc": drc_report,
-                    "drc_summary": drc_summary,
-                    "statistics": {
-                        "converged": result.converged,
-                        "cancelled": result.cancelled or hard_cancelled,
-                        "iterations": result.iterations,
-                        "remaining_conflicts": result.remaining_conflicts,
-                        "track_count": 0 if hard_cancelled else len(result.tracks),
-                        "via_count": 0 if hard_cancelled else len(result.vias),
-                        "unrouted_net_failures": [f.to_dict() for f in result.unrouted_net_failures],
-                    },
-                }
-            )
+                if hard_cancelled or result.cancelled:
+                    status = "cancelled"
+                elif result.converged and not result.unrouted_net_failures:
+                    status = "completed"
+                else:
+                    status = "incomplete"
+
+                if self._active_cancel is cancel_event:
+                    self._active_cancel = None
+                    self._active_hard_cancel = None
+                    self._active_thread = None
+                    self._active_id = None
+
+                self._send(
+                    {
+                        "type": "result",
+                        "id": req_id,
+                        "status": status,
+                        "duration_seconds": round(time.monotonic() - t0, 4),
+                        "outputs": outputs,
+                        "drc": drc_report,
+                        "drc_summary": drc_summary,
+                        "statistics": {
+                            "converged": False if hard_cancelled else result.converged,
+                            "cancelled": result.cancelled or hard_cancelled,
+                            "iterations": result.iterations,
+                            "remaining_conflicts": result.remaining_conflicts,
+                            "track_count": 0 if hard_cancelled else len(result.tracks),
+                            "via_count": 0 if hard_cancelled else len(result.vias),
+                            "unrouted_net_failures": [f.to_dict() for f in result.unrouted_net_failures],
+                        },
+                    }
+                )
         except Exception as exc:
-            self._send(
-                {
-                    "type": "result",
-                    "id": req_id,
-                    "status": "failed",
-                    "duration_seconds": round(time.monotonic() - t0, 4),
-                    "error": str(exc),
-                    "outputs": {},
-                }
-            )
+            with self._job_lock:
+                if self._active_cancel is cancel_event:
+                    self._active_cancel = None
+                    self._active_hard_cancel = None
+                    self._active_thread = None
+                    self._active_id = None
+                self._send(
+                    {
+                        "type": "result",
+                        "id": req_id,
+                        "status": "failed",
+                        "duration_seconds": round(time.monotonic() - t0, 4),
+                        "error": str(exc),
+                        "outputs": {},
+                    }
+                )
         finally:
             with self._job_lock:
                 if self._active_cancel is cancel_event:
@@ -367,59 +457,58 @@ class StdioDaemon:
     def _execute_drc(self, req: Dict[str, Any]) -> None:
         req_id = req.get("id")
         try:
-            with tempfile.TemporaryDirectory(prefix="slime-daemon-drc-") as tmpdir:
-                tmp = Path(tmpdir)
-                sidecars = []
-                for key, fname in (
-                    ("rules", "input.rules"),
-                    ("kicad_design_rules", "input.kicad_dru"),
-                    ("kicad_project", "input.kicad_pro"),
-                ):
-                    if req.get(key) is not None:
-                        sp = tmp / fname
-                        sp.write_text(str(_decode_inline_blob(req[key], binary=False)), encoding="utf-8")
-                        sidecars.append(sp)
-                if req.get("design") is not None:
-                    dsn = load_dsn(str(_decode_inline_blob(req["design"], binary=False)), sidecars=sidecars)
-                    eb = dsn_to_extracted_board(dsn)
-                    empty_res = InMemRouteResult(
-                        tracks=[],
-                        vias=[],
-                        route_layers=list(eb.route_layers),
-                        via_od_mm=eb.via_od_um / 1000.0,
-                        via_drill_mm=eb.via_drill_um / 1000.0,
-                        converged=True,
-                        cancelled=False,
-                        iterations=0,
-                        remaining_conflicts=0,
+            rules_text = str(_decode_inline_blob(req["rules"], binary=False)) if req.get("rules") is not None else None
+            dru_text = (
+                str(_decode_inline_blob(req["kicad_design_rules"], binary=False))
+                if req.get("kicad_design_rules") is not None
+                else None
+            )
+            pro_text = (
+                str(_decode_inline_blob(req["kicad_project"], binary=False))
+                if req.get("kicad_project") is not None
+                else None
+            )
+            if req.get("design") is not None:
+                dsn = parse_dsn_text(str(_decode_inline_blob(req["design"], binary=False)))
+                apply_sidecar_texts(dsn, kicad_pro_text=pro_text, kicad_dru_text=dru_text, rules_text=rules_text)
+                eb = dsn_to_extracted_board(dsn)
+                existing_res = dsn_existing_copper_result(dsn, eb)
+                drc = make_internal_drc_report(eb, existing_res, source_name=dsn.name)
+                if not existing_res.tracks and not existing_res.vias:
+                    drc["checked_copper"] = False
+                    drc["status"] = "unrouted" if drc.get("unconnected_items") else "unsupported"
+            elif req.get("srj") is not None:
+                raw_srj = req["srj"]
+                srj = (
+                    raw_srj
+                    if isinstance(raw_srj, dict)
+                    else json.loads(
+                        str(_decode_inline_blob(raw_srj, binary=False)),
+                        parse_constant=_reject_non_finite_constant,
                     )
-                    drc = make_internal_drc_report(eb, empty_res, source_name=dsn.name)
-                elif req.get("srj") is not None:
-                    raw_srj = req["srj"]
-                    srj = raw_srj if isinstance(raw_srj, dict) else json.loads(str(_decode_inline_blob(raw_srj, binary=False)))
-                    eb = srj_to_extracted_board(srj)
-                    empty_res = InMemRouteResult(
-                        tracks=[],
-                        vias=[],
-                        route_layers=list(eb.route_layers),
-                        via_od_mm=eb.via_od_um / 1000.0,
-                        via_drill_mm=eb.via_drill_um / 1000.0,
-                        converged=True,
-                        cancelled=False,
-                        iterations=0,
-                        remaining_conflicts=0,
-                    )
-                    drc = make_internal_drc_report(eb, empty_res, source_name="inline.srj.json")
-                elif req.get("kicad_board") is not None:
-                    kb_bytes = _decode_inline_blob(req["kicad_board"], binary=True)
+                )
+                eb = srj_to_extracted_board(srj)
+                existing_res = srj_traces_to_inmem_result(srj, eb)
+                drc = make_internal_drc_report(eb, existing_res, source_name="inline.srj.json")
+                if not existing_res.tracks and not existing_res.vias:
+                    drc["checked_copper"] = False
+                    drc["status"] = "unrouted" if drc.get("unconnected_items") else "unsupported"
+            elif req.get("kicad_board") is not None:
+                kb_bytes = _decode_inline_blob(req["kicad_board"], binary=True)
+                with tempfile.TemporaryDirectory(prefix="slime-daemon-drc-") as tmpdir:
+                    tmp = Path(tmpdir)
                     bp = tmp / "input.kicad_pcb"
                     bp.write_bytes(kb_bytes if isinstance(kb_bytes, bytes) else kb_bytes.encode("utf-8"))
                     from slime._kicad import run_kicad_drc
 
                     drc = run_kicad_drc(bp, tmp / "drc.json", refill_zones=False, readonly_verify=True)
-                else:
-                    raise ValueError("drc request requires design, srj, or kicad_board payload")
-            self._send({"type": "drc_result", "id": req_id, "drc": drc, "summary": summarize_drc_report(drc)})
+            else:
+                raise ValueError("drc request requires design, srj, or kicad_board payload")
+            summary = summarize_drc_report(drc)
+            frame: Dict[str, Any] = {"type": "drc_result", "id": req_id, "drc": drc, "summary": summary}
+            if "status" in drc:
+                frame["status"] = drc["status"]
+            self._send(frame)
         except Exception as exc:
             self._send({"type": "error", "id": req_id, "error": str(exc)})
 
@@ -446,16 +535,20 @@ class StdioDaemon:
                 if not line:
                     continue
                 try:
-                    req = json.loads(line)
-                except json.JSONDecodeError as exc:
+                    req = json.loads(line, parse_constant=_reject_non_finite_constant)
+                except (json.JSONDecodeError, RecursionError, ValueError) as exc:
                     self._send({"type": "error", "error": f"Invalid JSON frame: {exc}"})
                     continue
                 if not isinstance(req, dict):
                     self._send({"type": "error", "error": "Frame must be a JSON object"})
                     continue
 
+                ok_id, req_id = _validate_req_id(req.get("id"))
+                if not ok_id:
+                    self._send({"type": "error", "error": "Request id must be a string, integer, finite number, or null"})
+                    continue
+
                 cmd = str(req.get("type") or req.get("cmd") or "").lower()
-                req_id = req.get("id")
 
                 if cmd == "ping":
                     self._send({"type": "pong", "id": req_id, "timestamp": time.time()})
@@ -477,7 +570,7 @@ class StdioDaemon:
                             active_id = self._active_id
                         else:
                             active_id = None
-                    self._send({"type": "ack", "id": req_id, "command": cmd, "target_id": active_id})
+                        self._send({"type": "ack", "id": req_id, "command": cmd, "target_id": active_id})
                 elif cmd == "drc":
                     self._execute_drc(req)
                 elif cmd == "route":

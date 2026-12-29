@@ -23,11 +23,13 @@
 #include <condition_variable>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -44,11 +46,31 @@ constexpr int kHeaderDeadlineSec = 30;
 constexpr int kPayloadDeadlineSec = 60;
 constexpr int kSendTimeoutSec = 60;
 constexpr int kPollSliceMs = 250;
+constexpr int kDrainTimeoutMs = 10 * 1000;
+constexpr int kDrainStepMs = 25;
 
 std::atomic<unsigned> clients{0};
 std::atomic<bool> g_stop{false};
 static_assert(std::atomic<bool>::is_always_lock_free, "g_stop must be lock-free for signal safety");
 int g_has_cuda = 0;
+
+std::mutex g_peers_mu;
+std::vector<int> g_active_fds;
+
+using WorkerEntry = std::pair<std::thread, std::shared_ptr<std::atomic<bool>>>;
+
+void reap_finished(std::vector<WorkerEntry>& workers) {
+    size_t out = 0;
+    for (size_t i = 0; i < workers.size(); ++i) {
+        if (workers[i].second->load(std::memory_order_acquire)) {
+            if (workers[i].first.joinable()) workers[i].first.join();
+        } else {
+            if (out != i) workers[out] = std::move(workers[i]);
+            ++out;
+        }
+    }
+    workers.resize(out);
+}
 
 int max_omp_threads() {
 #ifdef _OPENMP
@@ -254,18 +276,27 @@ void serve(int fd) {
             std::fprintf(stderr, "slime_server: op=%u returned status rc=%d (payload=%uB, reply=%zuB)\n",
                          op, rc, size, len);
         }
+        if (g_stop.load(std::memory_order_relaxed)) return;
         if (!reply(fd, out, len)) return;
     }
 }
 
-void session(int fd) noexcept {
+void session(int fd, std::shared_ptr<std::atomic<bool>> done) noexcept {
     try {
         serve(fd);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "Slime connection error: %s\n", e.what());
+    } catch (...) {
+        std::fprintf(stderr, "Slime connection error: unknown exception\n");
     }
-    close(fd);
-    --clients;
+    {
+        std::lock_guard lock(g_peers_mu);
+        auto it = std::find(g_active_fds.begin(), g_active_fds.end(), fd);
+        if (it != g_active_fds.end()) g_active_fds.erase(it);
+        close(fd);
+    }
+    clients.fetch_sub(1, std::memory_order_release);
+    done->store(true, std::memory_order_release);
 }
 
 int bind_listener(const char* host, const char* port_str) {
@@ -314,7 +345,9 @@ int main(int argc, char** argv) {
     g_has_cuda = slime_has_cuda();
     std::fprintf(stderr, "%s listening on %s:%u (cuda=%d, cpu_slots=%d, cuda_slots=%d)\n",
                  slime_version_string(), host, unsigned(port), g_has_cuda, kMaxCpuSolves, kMaxCudaSolves);
+    std::vector<WorkerEntry> workers;
     while (!g_stop.load(std::memory_order_relaxed)) {
+        reap_finished(workers);
         pollfd pfd{fd, POLLIN, 0};
         const int rc = poll(&pfd, 1, kPollSliceMs);
         if (rc < 0) {
@@ -330,33 +363,70 @@ int main(int argc, char** argv) {
             std::perror("slime_server: accept");
             break;
         }
-        if (clients.load(std::memory_order_relaxed) >= max_clients) {
+        reap_finished(workers);
+        if (clients.load(std::memory_order_acquire) >= max_clients) {
             std::fprintf(stderr, "slime_server: client cap reached (%u), rejecting peer\n", max_clients);
             close(peer);
             continue;
         }
-        ++clients;
+        std::shared_ptr<std::atomic<bool>> done;
         try {
-            std::thread(session, peer).detach();
-        } catch (const std::system_error& e) {
-            std::fprintf(stderr, "Slime thread error: %s\n", e.what());
-            --clients;
+            done = std::make_shared<std::atomic<bool>>(false);
+            workers.reserve(workers.size() + 1);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "Slime worker alloc error: %s\n", e.what());
             close(peer);
+            continue;
+        }
+        {
+            std::lock_guard lock(g_peers_mu);
+            g_active_fds.push_back(peer);
+        }
+        clients.fetch_add(1, std::memory_order_relaxed);
+        try {
+            std::thread th(session, peer, done);
+            workers.emplace_back(std::move(th), std::move(done));
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "Slime thread error: %s\n", e.what());
+            clients.fetch_sub(1, std::memory_order_release);
+            {
+                std::lock_guard lock(g_peers_mu);
+                auto it = std::find(g_active_fds.begin(), g_active_fds.end(), peer);
+                if (it != g_active_fds.end()) g_active_fds.erase(it);
+                close(peer);
+            }
         }
     }
     close(fd);
+    {
+        std::lock_guard lock(g_peers_mu);
+        for (int peer_fd : g_active_fds) {
+            shutdown(peer_fd, SHUT_RDWR);
+        }
+    }
     cpu_slots.wake_all();
     cuda_slots.wake_all();
-    const unsigned active_at_stop = clients.load(std::memory_order_relaxed);
-    std::fprintf(stderr, "slime_server: shutting down (active_clients=%u)\n", active_at_stop);
-    for (int i = 0; i < 200 && clients.load(std::memory_order_relaxed) > 0; ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    reap_finished(workers);
+    std::fprintf(stderr, "slime_server: shutting down (active_workers=%zu)\n", workers.size());
+    const auto drain_deadline = Clock::now() + std::chrono::milliseconds(kDrainTimeoutMs);
+    while (!workers.empty()) {
+        reap_finished(workers);
+        if (workers.empty()) break;
+        const auto now = Clock::now();
+        if (now >= drain_deadline) break;
+        const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(drain_deadline - now).count();
+        std::this_thread::sleep_for(
+            std::chrono::milliseconds(std::min<int64_t>(kDrainStepMs, std::max<int64_t>(1, rem))));
     }
-    const unsigned remaining = clients.load(std::memory_order_relaxed);
-    if (remaining > 0) {
-        std::fprintf(stderr, "slime_server: drain timed out with %u active client(s)\n", remaining);
-    } else {
-        std::fprintf(stderr, "slime_server: clean drain complete\n");
+    reap_finished(workers);
+    if (!workers.empty()) {
+        std::fprintf(stderr,
+                     "slime_server: drain timed out after %d ms with %zu active worker(s); forcing _Exit(1)\n",
+                     kDrainTimeoutMs, workers.size());
+        std::fflush(stderr);
+        std::_Exit(1);
     }
+    std::fprintf(stderr, "slime_server: clean drain complete\n");
+    std::fflush(stderr);
     return 0;
 }

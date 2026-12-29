@@ -20,6 +20,29 @@ VERSION_RE = re.compile(r"^\d{1,4}(\.\d{1,4}(\.\d{1,6})?)?$")
 _HEAVY_PLUGIN_DEPS = frozenset({"pcbnew", "numpy", "scipy", "shapely"})
 
 
+def _check_confined_regular_file(rel: str, base_dir: Path, label: str) -> Optional[str]:
+    """Verify `rel` is a relative regular non-symlink file resolving strictly inside `base_dir`."""
+    if not isinstance(rel, str) or not rel.strip() or "\x00" in rel:
+        return f"{label} must be a non-empty relative path: {rel!r}"
+    raw = Path(rel)
+    if raw.is_absolute():
+        return f"{label} must be a relative path inside {base_dir.name}/: {rel!r}"
+    if ".." in raw.parts:
+        return f"{label} must not traverse outside {base_dir.name}/: {rel!r}"
+    base_resolved = base_dir.resolve()
+    cur = base_dir
+    for part in raw.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return f"{label} must not be or traverse a symlink: {rel!r}"
+    if not cur.is_file():
+        return f"{label} not found: {rel!r}"
+    resolved = cur.resolve()
+    if not resolved.is_relative_to(base_resolved):
+        return f"{label} escapes {base_dir.name}/: {rel!r}"
+    return None
+
+
 def validate_metadata_v2(meta: Dict[str, Any]) -> List[str]:
     """Validate PCM v2 `metadata.json` invariants for a ZIP archive root manifest."""
     errors: List[str] = []
@@ -79,7 +102,9 @@ def validate_plugin_v1(plugin: Dict[str, Any], plugins_dir: Path, expected_id: O
         errors.append("plugin.json runtime.type must be 'python' or 'exec'")
     elif rt.get("type") == "python":
         req_path = plugins_dir / "requirements.txt"
-        if req_path.is_file():
+        if req_path.is_symlink():
+            errors.append("plugins/requirements.txt must not be a symlink")
+        elif req_path.is_file():
             for line in req_path.read_text(encoding="utf-8", errors="replace").splitlines():
                 pkg = re.split(r"[<>=!~;\s\[]", line.strip(), maxsplit=1)[0].lower()
                 if pkg in _HEAVY_PLUGIN_DEPS:
@@ -105,8 +130,10 @@ def validate_plugin_v1(plugin: Dict[str, Any], plugins_dir: Path, expected_id: O
             elif aid:
                 seen_action_ids.add(aid)
             ep = act.get("entrypoint")
-            if ep and not (plugins_dir / str(ep)).is_file():
-                errors.append(f"plugin.json actions[{idx}] entrypoint not found: {ep!r}")
+            if ep:
+                ep_err = _check_confined_regular_file(str(ep), plugins_dir, f"plugin.json actions[{idx}] entrypoint")
+                if ep_err:
+                    errors.append(ep_err)
             for icon_key in ("icons-light", "icons-dark"):
                 icons = act.get(icon_key)
                 if icons is not None:
@@ -114,8 +141,11 @@ def validate_plugin_v1(plugin: Dict[str, Any], plugins_dir: Path, expected_id: O
                         errors.append(f"plugin.json actions[{idx}].{icon_key} must be a list of file paths")
                     else:
                         for icon_rel in icons:
-                            if not (plugins_dir / icon_rel).is_file():
-                                errors.append(f"plugin.json actions[{idx}].{icon_key} asset not found: {icon_rel!r}")
+                            icon_err = _check_confined_regular_file(
+                                icon_rel, plugins_dir, f"plugin.json actions[{idx}].{icon_key} asset"
+                            )
+                            if icon_err:
+                                errors.append(icon_err)
             raw_args = act.get("args")
             if raw_args is not None and (not isinstance(raw_args, list) or not all(isinstance(a, str) for a in raw_args)):
                 errors.append(f"plugin.json actions[{idx}].args must be a list of strings")
@@ -125,11 +155,45 @@ def validate_plugin_v1(plugin: Dict[str, Any], plugins_dir: Path, expected_id: O
     return errors
 
 
+def _collect_safe_files(root_dir: Path, pkg_root_resolved: Path, *, skip_pyc: bool = False) -> List[Path]:
+    """Walk `root_dir` refusing any symlinked directory or file and verifying confinement inside `pkg_root`."""
+    if root_dir.is_symlink():
+        raise ValueError(f"Refusing symlink directory in PCM package: {root_dir}")
+    collected: List[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root_dir, followlinks=False):
+        cur_dir = Path(dirpath)
+        dirnames[:] = sorted(d for d in dirnames if d != "__pycache__")
+        for d in dirnames:
+            sub = cur_dir / d
+            if sub.is_symlink():
+                raise ValueError(f"Refusing symlink directory in PCM package: {sub}")
+        for fn in sorted(filenames):
+            fp = cur_dir / fn
+            if fp.is_symlink():
+                raise ValueError(f"Refusing symlink file in PCM package: {fp}")
+            if skip_pyc and fp.suffix == ".pyc":
+                continue
+            resolved = fp.resolve()
+            if not resolved.is_relative_to(pkg_root_resolved):
+                raise ValueError(f"PCM package asset escapes pkg_root: {fp}")
+            if fp.is_file():
+                collected.append(fp)
+    return collected
+
+
 def build_pcm_zip(pkg_root: Path, out_zip: Optional[Path] = None) -> Path:
     """Validate manifests & assets and atomically write a PCM v2 compliant ZIP archive."""
+    pkg_root_resolved = pkg_root.resolve()
     meta_path = pkg_root / "metadata.json"
     plugins_dir = pkg_root / "plugins"
     plugin_path = plugins_dir / "plugin.json"
+    resources_dir = pkg_root / "resources"
+
+    for p in (meta_path, plugins_dir, plugin_path):
+        if p.is_symlink():
+            raise ValueError(f"Refusing symlink in PCM package: {p}")
+    if resources_dir.is_symlink():
+        raise ValueError(f"Refusing symlink in PCM package: {resources_dir}")
 
     if not meta_path.is_file():
         raise FileNotFoundError(f"Missing {meta_path}")
@@ -140,12 +204,9 @@ def build_pcm_zip(pkg_root: Path, out_zip: Optional[Path] = None) -> Path:
     plugin = json.loads(plugin_path.read_text(encoding="utf-8"))
 
     errors = validate_metadata_v2(meta) + validate_plugin_v1(plugin, plugins_dir, expected_id=meta.get("identifier"))
-    resources_dir = pkg_root / "resources"
-    icon_candidates = (
-        sorted(p for p in resources_dir.rglob("*") if p.is_file() and p.suffix.lower() in (".png", ".svg"))
-        if resources_dir.is_dir()
-        else []
-    )
+    resource_files = _collect_safe_files(resources_dir, pkg_root_resolved) if resources_dir.is_dir() else []
+    plugin_files = _collect_safe_files(plugins_dir, pkg_root_resolved, skip_pyc=True)
+    icon_candidates = [p for p in resource_files if p.suffix.lower() in (".png", ".svg")]
     if not icon_candidates:
         errors.append("PCM package missing required icon asset under resources/ (*.png or *.svg)")
     if errors:
@@ -161,13 +222,11 @@ def build_pcm_zip(pkg_root: Path, out_zip: Optional[Path] = None) -> Path:
     try:
         with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             zf.write(meta_path, arcname="metadata.json")
-            for fp in sorted(resources_dir.rglob("*")):
-                if fp.is_file() and "__pycache__" not in fp.parts:
-                    zf.write(fp, arcname=str(Path("resources") / fp.relative_to(resources_dir)))
-            for fp in sorted(plugins_dir.rglob("*")):
-                if fp.is_file() and "__pycache__" not in fp.parts and fp.suffix != ".pyc":
-                    arc = Path("plugins") / fp.relative_to(plugins_dir)
-                    zf.write(fp, arcname=str(arc))
+            for fp in resource_files:
+                zf.write(fp, arcname=str(Path("resources") / fp.relative_to(resources_dir)))
+            for fp in plugin_files:
+                arc = Path("plugins") / fp.relative_to(plugins_dir)
+                zf.write(fp, arcname=str(arc))
 
         # Re-open and validate archive layout has NO extra <identifier>/ wrapper under plugins/ and has valid icon.
         with zipfile.ZipFile(tmp_path, "r") as zf:

@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
+import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -10,7 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 NM_PER_MM = 1_000_000
 DEFAULT_TIMEOUT_S = 600.0
@@ -54,9 +57,17 @@ def _connect_kicad() -> Tuple[Any, Optional[str]]:
         )
 
     try:
-        kwargs: Dict[str, Any] = {"socket_path": socket_path}
+        sig = inspect.signature(KiCad.__init__)
+        params = sig.parameters
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        kwargs: Dict[str, Any] = {}
+        if "socket_path" in params or accepts_var_kw:
+            kwargs["socket_path"] = socket_path
         if token:
-            kwargs["token"] = token
+            if "kicad_token" in params:
+                kwargs["kicad_token"] = token
+            elif "token" in params or accepts_var_kw:
+                kwargs["token"] = token
         kicad = KiCad(**kwargs)
         kicad.ping()
         return kicad, None
@@ -69,79 +80,143 @@ def _connect_kicad() -> Tuple[Any, Optional[str]]:
 
 
 def _board_file_path(board: Any) -> Optional[Path]:
-    """Best-effort resolution of the active `.kicad_pcb` path from a `kipy.board.Board`."""
+    """Resolve the exact on-disk `.kicad_pcb` path for `board` (never falls back to another PCB)."""
     try:
         proj = board.get_project()
-        proj_dir = Path(proj.path)
-        name = str(board.name)
-        cand = proj_dir / name if name.endswith(".kicad_pcb") else proj_dir / f"{name}.kicad_pcb"
-        if cand.is_file():
-            return cand
-        pcbs = sorted(proj_dir.glob("*.kicad_pcb"))
-        if len(pcbs) == 1:
-            return pcbs[0]
+        proj_dir = Path(proj.path).resolve()
+        name = str(getattr(board, "name", "") or "").strip()
+        if not name or "/" in name or "\\" in name or ".." in Path(name).parts:
+            return None
+        fname = name if name.endswith(".kicad_pcb") else f"{name}.kicad_pcb"
+        cand = proj_dir / fname
+        if cand.is_symlink() or not cand.is_file():
+            return None
+        resolved = cand.resolve()
+        if resolved.parent != proj_dir:
+            return None
+        return resolved
     except Exception:
-        pass
-    return None
+        return None
 
 
-def _run_daemon_route(
-    cli_cmd: List[str],
-    srj_or_dsn_payload: Dict[str, Any],
-    timeout_s: float = 300.0,
-) -> Dict[str, Any]:
-    """Send a single `route` request over `--cli.daemon=stdio` / `slime daemon` NDJSON protocol v1."""
-    exe_name = Path(cli_cmd[-1]).name.lower() if cli_cmd else ""
-    if exe_name == "slime" or (len(cli_cmd) >= 2 and cli_cmd[-2:] == ["-m", "slime"]):
-        cmd = [*cli_cmd, "daemon"]
-    else:
-        cmd = [*cli_cmd, "--cli.daemon=stdio"]
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-    )
-    if proc.stdin is None or proc.stdout is None:
-        proc.kill()
-        raise RuntimeError("Failed to open stdio pipes for slime daemon")
-    try:
-        ready_line = proc.stdout.readline()
-        if not ready_line:
-            raise RuntimeError("slime daemon closed stdout before sending ready frame")
-        req = {"id": "kicad-ipc-1", "type": "route", **srj_or_dsn_payload}
-        proc.stdin.write(json.dumps(req) + "\n")
-        proc.stdin.flush()
+def _item_uuid_str(item: Any) -> str:
+    raw_id = getattr(item, "id", None)
+    if raw_id is None:
+        return ""
+    val = getattr(raw_id, "value", None)
+    if isinstance(val, str) and val.strip():
+        return val.strip()
+    if isinstance(raw_id, str) and raw_id.strip():
+        return raw_id.strip()
+    return ""
 
-        result_frame: Optional[Dict[str, Any]] = None
-        while True:
-            line = proc.stdout.readline()
-            if not line:
-                break
-            frame = json.loads(line)
-            if frame.get("type") == "progress":
-                stage = frame.get("stage", "route")
-                it = frame.get("iter", "")
-                conf = frame.get("conflicts", "")
-                print(f"slime-kicad-ipc: [{stage}] iter={it} conflicts={conf}", file=sys.stderr, flush=True)
-            elif frame.get("type") == "result" and frame.get("id") == "kicad-ipc-1":
-                result_frame = frame
-                break
-        proc.stdin.write(json.dumps({"id": "kicad-ipc-bye", "type": "shutdown"}) + "\n")
-        proc.stdin.flush()
-        proc.wait(timeout=min(10.0, timeout_s))
-        if result_frame is None:
-            raise RuntimeError("slime daemon exited without returning a result frame")
-        return result_frame
-    finally:
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=3.0)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+
+def _vec_xy_nm(vec: Any) -> Tuple[int, int]:
+    if vec is None:
+        return (0, 0)
+    return (int(getattr(vec, "x", 0)), int(getattr(vec, "y", 0)))
+
+
+def _item_net_name(item: Any) -> str:
+    net = getattr(item, "net", None)
+    if net is None:
+        return ""
+    return str(getattr(net, "name", "") or "")
+
+
+def _live_board_fingerprint(board: Any) -> Tuple[Any, ...]:
+    """Capture a deterministic fingerprint of live board geometry to detect concurrent edits during solve."""
+    fp_rows: List[Tuple[Any, ...]] = []
+    get_fps = getattr(board, "get_footprints", None)
+    if callable(get_fps):
+        for fp in get_fps():
+            ref = getattr(fp.reference_field.text, "value", "") if hasattr(fp, "reference_field") else ""
+            px, py = _vec_xy_nm(getattr(fp, "position", None))
+            ori = getattr(fp, "orientation", None)
+            deg = round(float(getattr(ori, "degrees", 0.0)), 4) if ori is not None else 0.0
+            fp_rows.append((str(ref), px, py, deg))
+        fp_rows.sort()
+
+    tr_rows: List[Tuple[Any, ...]] = []
+    get_trs = getattr(board, "get_tracks", None)
+    if callable(get_trs):
+        for tr in get_trs():
+            sx, sy = _vec_xy_nm(getattr(tr, "start", None))
+            ex, ey = _vec_xy_nm(getattr(tr, "end", None))
+            mid = getattr(tr, "mid", None)
+            mx, my = _vec_xy_nm(mid) if mid is not None else (None, None)
+            tr_rows.append(
+                (
+                    _item_uuid_str(tr),
+                    int(getattr(tr, "layer", 0)),
+                    int(getattr(tr, "width", 0)),
+                    sx,
+                    sy,
+                    mx,
+                    my,
+                    ex,
+                    ey,
+                    _item_net_name(tr),
+                    bool(getattr(tr, "locked", False)),
+                )
+            )
+        tr_rows.sort()
+
+    via_rows: List[Tuple[Any, ...]] = []
+    get_vias = getattr(board, "get_vias", None)
+    if callable(get_vias):
+        for v in get_vias():
+            vx, vy = _vec_xy_nm(getattr(v, "position", None))
+            ps = getattr(v, "padstack", None)
+            dr = getattr(ps, "drill", None) if ps is not None else None
+            sl = int(getattr(dr, "start_layer", 0)) if dr is not None else 0
+            el = int(getattr(dr, "end_layer", 0)) if dr is not None else 0
+            via_rows.append(
+                (
+                    _item_uuid_str(v),
+                    vx,
+                    vy,
+                    int(getattr(v, "diameter", 0)),
+                    int(getattr(v, "drill_diameter", 0)),
+                    sl,
+                    el,
+                    _item_net_name(v),
+                    bool(getattr(v, "locked", False)),
+                )
+            )
+        via_rows.sort()
+
+    doc_digest = ""
+    get_str = getattr(board, "get_as_string", None)
+    if callable(get_str):
+        try:
+            raw_doc = get_str()
+            if isinstance(raw_doc, str) and raw_doc:
+                doc_digest = hashlib.sha256(raw_doc.encode("utf-8")).hexdigest()
+        except Exception:
+            doc_digest = ""
+
+    return (tuple(fp_rows), tuple(tr_rows), tuple(via_rows), doc_digest)
+
+
+def _verify_board_unchanged(
+    board: Any,
+    board_path: Path,
+    pre_sha256: str,
+    pre_live_fp: Tuple[Any, ...],
+) -> None:
+    if not board_path.is_file():
+        raise RuntimeError(f"Board file {board_path} disappeared during solve; aborting commit.")
+    post_sha256 = hashlib.sha256(board_path.read_bytes()).hexdigest()
+    if post_sha256 != pre_sha256:
+        raise RuntimeError(
+            f"Board file {board_path.name} changed on disk during solve; aborting commit to preserve edits."
+        )
+    post_live_fp = _live_board_fingerprint(board)
+    if post_live_fp != pre_live_fp:
+        raise RuntimeError(
+            f"Live KiCad board {board_path.name} was modified during solve; aborting commit to preserve edits."
+        )
 
 
 # --- Zero-dependency quote- and paren-aware S-expression helpers (no slime/pcbnew import) ---
@@ -274,6 +349,22 @@ def _subform(node: List[Any], head: str) -> Optional[List[Any]]:
     return None
 
 
+def _extract_uuid(node: List[Any]) -> str:
+    uf = _subform(node, "uuid") or _subform(node, "tstamp")
+    if uf and len(uf) >= 2:
+        return str(uf[1]).strip()
+    return ""
+
+
+def _extract_locked(node: List[Any]) -> bool:
+    for child in node[1:]:
+        if isinstance(child, str) and child == "locked":
+            return True
+        if isinstance(child, list) and child and child[0] == "locked":
+            return len(child) == 1 or str(child[1]).lower() not in ("no", "false", "0")
+    return False
+
+
 def _parse_routed_copper_sexpr(
     text: str,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
@@ -313,6 +404,8 @@ def _parse_routed_copper_sexpr(
                     "width_mm": float(wi[1]),
                     "layer": str(la[1]),
                     "net": _net_token(node),
+                    "uuid": _extract_uuid(node),
+                    "locked": _extract_locked(node),
                 }
             )
         elif head == "arc":
@@ -335,6 +428,8 @@ def _parse_routed_copper_sexpr(
                     "width_mm": float(wi[1]),
                     "layer": str(la[1]),
                     "net": _net_token(node),
+                    "uuid": _extract_uuid(node),
+                    "locked": _extract_locked(node),
                 }
             )
         elif head == "via":
@@ -352,6 +447,8 @@ def _parse_routed_copper_sexpr(
                     "drill_mm": float(dr[1]),
                     "layers": [str(x) for x in ls[1:]] if ls and len(ls) >= 2 else ["F.Cu", "B.Cu"],
                     "net": _net_token(node),
+                    "uuid": _extract_uuid(node),
+                    "locked": _extract_locked(node),
                 }
             )
     return segs, arcs, vias
@@ -363,22 +460,120 @@ def _parse_routed_segments_vias_sexpr(text: str) -> Tuple[List[Dict[str, Any]], 
     return segs, vias
 
 
+def _is_valid_ipc_layer_id(lid: Any) -> bool:
+    if lid is None:
+        return False
+    try:
+        from kipy.proto.board import board_types_pb2
+
+        invalid = {
+            getattr(board_types_pb2.BoardLayer, name, None)
+            for name in ("BL_UNKNOWN", "BL_UNDEFINED", "BL_UNSELECTED")
+        }
+        if lid in invalid:
+            return False
+    except Exception:
+        pass
+    if isinstance(lid, int) and lid <= 0:
+        return False
+    return True
+
+
 def _resolve_ipc_layer(board: Any, layer_name: str) -> Any:
-    """Resolve a KiCad copper layer name (`F.Cu`, `In1.Cu`, `B.Cu`) to a `kipy` layer ID."""
-    if hasattr(board, "layer_id_from_name"):
-        try:
-            return board.layer_id_from_name(layer_name)
-        except Exception:
-            pass
+    """Strictly resolve a KiCad copper layer name (`F.Cu`, `In1.Cu`, `B.Cu`) to a valid `kipy` layer ID."""
+    for method_name in ("get_layer_by_name", "layer_id_from_name"):
+        fn = getattr(board, method_name, None)
+        if callable(fn):
+            try:
+                lid = fn(layer_name)
+                if _is_valid_ipc_layer_id(lid):
+                    return lid
+            except Exception:
+                pass
     try:
         from kipy.proto.board import board_types_pb2
 
         enum_name = "BL_" + layer_name.replace(".", "_")
         if hasattr(board_types_pb2.BoardLayer, enum_name):
-            return getattr(board_types_pb2.BoardLayer, enum_name)
+            lid = getattr(board_types_pb2.BoardLayer, enum_name)
+            if _is_valid_ipc_layer_id(lid):
+                return lid
     except Exception:
         pass
-    return None
+    raise ValueError(f"Unresolved KiCad IPC layer name: {layer_name!r}")
+
+
+def _seg_geom_key(layer_id: Any, width_nm: int, p0_nm: Tuple[int, int], p1_nm: Tuple[int, int], net_name: str) -> Tuple[Any, ...]:
+    a, b = (p0_nm, p1_nm) if p0_nm <= p1_nm else (p1_nm, p0_nm)
+    return ("seg", int(layer_id), int(width_nm), a, b, net_name)
+
+
+def _arc_geom_key(
+    layer_id: Any,
+    width_nm: int,
+    start_nm: Tuple[int, int],
+    mid_nm: Tuple[int, int],
+    end_nm: Tuple[int, int],
+    net_name: str,
+) -> Tuple[Any, ...]:
+    a, b = (start_nm, end_nm) if start_nm <= end_nm else (end_nm, start_nm)
+    return ("arc", int(layer_id), int(width_nm), a, mid_nm, b, net_name)
+
+
+def _via_geom_key(pos_nm: Tuple[int, int], diam_nm: int, drill_nm: int, net_name: str) -> Tuple[Any, ...]:
+    return ("via", pos_nm, int(diam_nm), int(drill_nm), net_name)
+
+
+def _collect_retained_copper_keys(
+    board: Any,
+    *,
+    replace_existing: bool,
+) -> Tuple[Set[str], Counter[Tuple[Any, ...]]]:
+    """Return `(retained_uuids, retained_geom_counter)` for existing copper that will stay on the live board."""
+    uuids: Set[str] = set()
+    geoms: Counter[Tuple[Any, ...]] = Counter()
+
+    get_tracks = getattr(board, "get_tracks", None)
+    if callable(get_tracks):
+        try:
+            for item in get_tracks():
+                is_retained = (not replace_existing) or bool(getattr(item, "locked", False))
+                if not is_retained:
+                    continue
+                uid = _item_uuid_str(item)
+                if uid:
+                    uuids.add(uid)
+                lid = getattr(item, "layer", 0)
+                w_nm = int(getattr(item, "width", 0))
+                s_nm = _vec_xy_nm(getattr(item, "start", None))
+                e_nm = _vec_xy_nm(getattr(item, "end", None))
+                net_nm = _item_net_name(item)
+                if hasattr(item, "mid") and getattr(item, "mid", None) is not None:
+                    m_nm = _vec_xy_nm(item.mid)
+                    geoms[_arc_geom_key(lid, w_nm, s_nm, m_nm, e_nm, net_nm)] += 1
+                else:
+                    geoms[_seg_geom_key(lid, w_nm, s_nm, e_nm, net_nm)] += 1
+        except Exception:
+            pass
+
+    get_vias = getattr(board, "get_vias", None)
+    if callable(get_vias):
+        try:
+            for item in get_vias():
+                is_retained = (not replace_existing) or bool(getattr(item, "locked", False))
+                if not is_retained:
+                    continue
+                uid = _item_uuid_str(item)
+                if uid:
+                    uuids.add(uid)
+                pos_nm = _vec_xy_nm(getattr(item, "position", None))
+                d_nm = int(getattr(item, "diameter", 0))
+                dr_nm = int(getattr(item, "drill_diameter", 0))
+                geoms[_via_geom_key(pos_nm, d_nm, dr_nm, _item_net_name(item))] += 1
+        except Exception:
+            pass
+
+    return uuids, geoms
 
 
 def _build_copper_items(
@@ -386,6 +581,8 @@ def _build_copper_items(
     segs: List[Dict[str, Any]],
     arcs: List[Dict[str, Any]],
     vias: List[Dict[str, Any]],
+    *,
+    replace_existing: bool = True,
 ) -> List[Any]:
     from kipy import board_types
     from kipy.board_types import Track, Via
@@ -397,49 +594,120 @@ def _build_copper_items(
         nets_by_name[net.name] = net
         nets_by_code[str(net.code)] = net
 
-    def _resolve_net(raw_net: str) -> Any:
+    def _resolve_net_strict(raw_net: str, item_desc: str) -> Any:
+        if not raw_net:
+            return None
         if raw_net in nets_by_name:
             return nets_by_name[raw_net]
-        return nets_by_code.get(raw_net)
+        if raw_net in nets_by_code:
+            return nets_by_code[raw_net]
+        raise ValueError(f"Unresolved net {raw_net!r} for {item_desc} on live KiCad board")
+
+    retained_uuids, retained_geoms = _collect_retained_copper_keys(board, replace_existing=replace_existing)
+
+    def _is_retained_duplicate(uid: str, gkey: Tuple[Any, ...]) -> bool:
+        if uid and uid in retained_uuids:
+            return True
+        if retained_geoms.get(gkey, 0) > 0:
+            retained_geoms[gkey] -= 1
+            return True
+        return False
 
     items: List[Any] = []
     for s in segs:
+        lid = _resolve_ipc_layer(board, str(s["layer"]))
+        raw_net = str(s.get("net", ""))
+        net_obj = _resolve_net_strict(raw_net, f"segment on {s['layer']}")
+        net_name = str(getattr(net_obj, "name", raw_net)) if net_obj is not None else ""
+        p0_nm = (round(s["start_mm"][0] * NM_PER_MM), round(s["start_mm"][1] * NM_PER_MM))
+        p1_nm = (round(s["end_mm"][0] * NM_PER_MM), round(s["end_mm"][1] * NM_PER_MM))
+        w_nm = round(s["width_mm"] * NM_PER_MM)
+        if _is_retained_duplicate(str(s.get("uuid", "")), _seg_geom_key(lid, w_nm, p0_nm, p1_nm, net_name)):
+            continue
         tr = Track()
-        tr.start = Vector2.from_xy(round(s["start_mm"][0] * NM_PER_MM), round(s["start_mm"][1] * NM_PER_MM))
-        tr.end = Vector2.from_xy(round(s["end_mm"][0] * NM_PER_MM), round(s["end_mm"][1] * NM_PER_MM))
-        tr.width = round(s["width_mm"] * NM_PER_MM)
-        net_obj = _resolve_net(str(s.get("net", "")))
+        tr.start = Vector2.from_xy(p0_nm[0], p0_nm[1])
+        tr.end = Vector2.from_xy(p1_nm[0], p1_nm[1])
+        tr.width = w_nm
+        tr.layer = lid
         if net_obj is not None:
             tr.net = net_obj
-        lid = _resolve_ipc_layer(board, str(s["layer"]))
-        if lid is not None:
-            tr.layer = lid
+        if s.get("locked") and hasattr(tr, "locked"):
+            tr.locked = True
         items.append(tr)
 
-    arc_cls = getattr(board_types, "ArcTrack", None)
-    if arc_cls is not None:
+    if arcs:
+        arc_cls = getattr(board_types, "ArcTrack", None)
+        if arc_cls is None:
+            raise RuntimeError("Installed kicad-python does not expose ArcTrack; refusing partial copper writeback")
         for a in arcs:
+            lid = _resolve_ipc_layer(board, str(a["layer"]))
+            raw_net = str(a.get("net", ""))
+            net_obj = _resolve_net_strict(raw_net, f"arc on {a['layer']}")
+            net_name = str(getattr(net_obj, "name", raw_net)) if net_obj is not None else ""
+            s_nm = (round(a["start_mm"][0] * NM_PER_MM), round(a["start_mm"][1] * NM_PER_MM))
+            m_nm = (round(a["mid_mm"][0] * NM_PER_MM), round(a["mid_mm"][1] * NM_PER_MM))
+            e_nm = (round(a["end_mm"][0] * NM_PER_MM), round(a["end_mm"][1] * NM_PER_MM))
+            w_nm = round(a["width_mm"] * NM_PER_MM)
+            if _is_retained_duplicate(str(a.get("uuid", "")), _arc_geom_key(lid, w_nm, s_nm, m_nm, e_nm, net_name)):
+                continue
             arc = arc_cls()
-            arc.start = Vector2.from_xy(round(a["start_mm"][0] * NM_PER_MM), round(a["start_mm"][1] * NM_PER_MM))
-            arc.mid = Vector2.from_xy(round(a["mid_mm"][0] * NM_PER_MM), round(a["mid_mm"][1] * NM_PER_MM))
-            arc.end = Vector2.from_xy(round(a["end_mm"][0] * NM_PER_MM), round(a["end_mm"][1] * NM_PER_MM))
-            arc.width = round(a["width_mm"] * NM_PER_MM)
-            net_obj = _resolve_net(str(a.get("net", "")))
+            arc.start = Vector2.from_xy(s_nm[0], s_nm[1])
+            arc.mid = Vector2.from_xy(m_nm[0], m_nm[1])
+            arc.end = Vector2.from_xy(e_nm[0], e_nm[1])
+            arc.width = w_nm
+            arc.layer = lid
             if net_obj is not None:
                 arc.net = net_obj
-            lid = _resolve_ipc_layer(board, str(a["layer"]))
-            if lid is not None:
-                arc.layer = lid
+            if a.get("locked") and hasattr(arc, "locked"):
+                arc.locked = True
             items.append(arc)
 
+    via_type_enum = None
+    try:
+        from kipy.proto.board import board_types_pb2
+
+        via_type_enum = board_types_pb2.ViaType
+    except Exception:
+        via_type_enum = None
+
     for v in vias:
+        raw_net = str(v.get("net", ""))
+        net_obj = _resolve_net_strict(raw_net, f"via at {v.get('xy_mm')}")
+        net_name = str(getattr(net_obj, "name", raw_net)) if net_obj is not None else ""
+        layers = [str(x) for x in (v.get("layers") or ["F.Cu", "B.Cu"])]
+        if len(layers) != 2:
+            raise ValueError(f"Via must specify exactly 2 span layers, got {layers!r}")
+        start_lid = _resolve_ipc_layer(board, layers[0])
+        end_lid = _resolve_ipc_layer(board, layers[1])
+
+        pos_nm = (round(v["xy_mm"][0] * NM_PER_MM), round(v["xy_mm"][1] * NM_PER_MM))
+        d_nm = round(v["size_mm"] * NM_PER_MM)
+        dr_nm = round(v["drill_mm"] * NM_PER_MM)
+        if _is_retained_duplicate(str(v.get("uuid", "")), _via_geom_key(pos_nm, d_nm, dr_nm, net_name)):
+            continue
+
         via = Via()
-        via.position = Vector2.from_xy(round(v["xy_mm"][0] * NM_PER_MM), round(v["xy_mm"][1] * NM_PER_MM))
-        via.diameter = round(v["size_mm"] * NM_PER_MM)
-        via.drill_diameter = round(v["drill_mm"] * NM_PER_MM)
-        net_obj = _resolve_net(str(v.get("net", "")))
+        via.position = Vector2.from_xy(pos_nm[0], pos_nm[1])
+        via.diameter = d_nm
+        via.drill_diameter = dr_nm
         if net_obj is not None:
             via.net = net_obj
+
+        is_through = {layers[0], layers[1]} == {"F.Cu", "B.Cu"}
+        if not is_through:
+            blind_val = getattr(via_type_enum, "VT_BLIND_BURIED", None) if via_type_enum is not None else None
+            if blind_val is None or not hasattr(via, "padstack") or not hasattr(via.padstack, "drill"):
+                raise ValueError(
+                    f"Unsupported blind/buried via span {layers!r} in installed kicad-python SDK"
+                )
+            via.type = blind_val
+            via.padstack.drill.start_layer = start_lid
+            via.padstack.drill.end_layer = end_lid
+            if via.padstack.drill.start_layer != start_lid or via.padstack.drill.end_layer != end_lid:
+                raise ValueError(f"Failed to preserve blind/buried via layer span {layers!r}")
+
+        if v.get("locked") and hasattr(via, "locked"):
+            via.locked = True
         items.append(via)
 
     return items
@@ -470,16 +738,24 @@ def _apply_route_commit(
     refill_zones: bool = True,
 ) -> int:
     """Create routed tracks/arcs/vias inside a single atomic `begin_commit` / `push_commit` block."""
-    items = _build_copper_items(board, segs, list(arcs or ()), vias)
-    if not items:
+    # Validate and build ALL copper items BEFORE removing existing copper or beginning a commit.
+    items = _build_copper_items(
+        board,
+        segs,
+        list(arcs or ()),
+        vias,
+        replace_existing=replace_existing,
+    )
+    existing = _collect_existing_unlocked_copper(board) if replace_existing else []
+    if not items and not existing:
         return 0
 
-    existing = _collect_existing_unlocked_copper(board) if replace_existing else []
     commit = board.begin_commit()
     try:
         if existing and hasattr(board, "remove_items"):
             board.remove_items(existing)
-        board.create_items(items)
+        if items:
+            board.create_items(items)
         board.push_commit(commit, "Slime autoroute")
     except Exception:
         board.drop_commit(commit)
@@ -551,11 +827,17 @@ def _apply_build_commit(
 ) -> Tuple[int, int]:
     """Apply both floorplan poses AND routed copper inside ONE atomic KiCad undo commit."""
     fp_updates = _prepare_place_updates(board, poses)
-    copper_items = _build_copper_items(board, segs, arcs, vias)
-    if not fp_updates and not copper_items:
+    copper_items = _build_copper_items(
+        board,
+        segs,
+        arcs,
+        vias,
+        replace_existing=replace_existing,
+    )
+    existing = _collect_existing_unlocked_copper(board) if (replace_existing and (copper_items or segs or vias)) else []
+    if not fp_updates and not copper_items and not existing:
         return (0, 0)
 
-    existing = _collect_existing_unlocked_copper(board) if (replace_existing and copper_items) else []
     commit = board.begin_commit()
     try:
         if fp_updates:
@@ -569,7 +851,7 @@ def _apply_build_commit(
         board.drop_commit(commit)
         raise
 
-    if refill_zones and copper_items and hasattr(board, "refill_zones"):
+    if refill_zones and (copper_items or existing) and hasattr(board, "refill_zones"):
         try:
             board.refill_zones()
         except Exception as exc:
@@ -586,6 +868,40 @@ def _parse_json_stdout(raw: str) -> Dict[str, Any]:
         return obj if isinstance(obj, dict) else {}
     except json.JSONDecodeError:
         return {}
+
+
+def _resolve_artifact_inside(raw_path: Any, base_dir: Path) -> Optional[Path]:
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None
+    cand = Path(raw_path)
+    if not cand.is_absolute():
+        cand = base_dir / cand
+    if cand.is_symlink() or not cand.is_file():
+        return None
+    resolved = cand.resolve()
+    if not resolved.is_relative_to(base_dir.resolve()):
+        return None
+    return resolved
+
+
+def _route_report_ok(summary: Dict[str, Any]) -> Tuple[bool, str]:
+    if not summary:
+        return False, "slime route did not emit a structured JSON summary"
+    if summary.get("ok") is False:
+        return False, "slime route reported ok=False"
+    if summary.get("cancelled") is True:
+        return False, "slime route was cancelled"
+    drc = summary.get("drc")
+    if isinstance(drc, dict) and not drc.get("drc_skipped"):
+        v = int(drc.get("violations", 0))
+        u = int(drc.get("unconnected", 0))
+        p = int(drc.get("schematic_parity", 0))
+        if v != 0 or u != 0 or p != 0:
+            return False, f"slime route DRC not clean (violations={v}, unconnected={u}, parity={p})"
+        return True, ""
+    if summary.get("converged") is False or summary.get("grid_solved_clean") is False:
+        return False, "slime route did not converge cleanly"
+    return True, ""
 
 
 def _format_route_report(summary: Dict[str, Any], applied: int) -> str:
@@ -618,13 +934,27 @@ def run_action(
     step_um: Optional[int] = None,
     keep_existing: bool = False,
     self_heal: bool = True,
-    heal_thermals: bool = True,
+    heal_thermals: bool = False,
     fast: bool = False,
     silk: bool = False,
     refill_zones: bool = True,
     timeout_s: float = DEFAULT_TIMEOUT_S,
 ) -> int:
     """Execute `route`, `place`, or `build` against the active KiCad board over pure IPC."""
+    if silk:
+        print(
+            "slime-kicad-ipc: --silk is not supported over KiCad IPC writeback yet (run `slime silk` via CLI).",
+            file=sys.stderr,
+        )
+        return 1
+    if heal_thermals:
+        print(
+            "slime-kicad-ipc: thermal pad overrides cannot be written back over KiCad IPC; "
+            "run without --heal-thermals or use `slime route` directly.",
+            file=sys.stderr,
+        )
+        return 1
+
     kicad, err = _connect_kicad()
     if kicad is None:
         print(f"slime-kicad-ipc: {err}", file=sys.stderr)
@@ -637,21 +967,26 @@ def run_action(
 
     board_path = _board_file_path(board)
     if board_path is None:
-        print("slime-kicad-ipc: Save the PCB to disk before running Slime.", file=sys.stderr)
+        print(
+            "slime-kicad-ipc: Could not match active PCB to an exact saved .kicad_pcb file on disk; "
+            "save the PCB before running Slime.",
+            file=sys.stderr,
+        )
         return 1
 
+    pre_sha256 = hashlib.sha256(board_path.read_bytes()).hexdigest()
+    pre_live_fp = _live_board_fingerprint(board)
     cli_cmd = _resolve_slime_cli(cli_override)
 
     def _build_route_cmd(in_pcb: Path, out_dir: Path) -> List[str]:
-        cmd = [*cli_cmd, "route", str(in_pcb), "-o", str(out_dir), "--json"]
+        # Always pass --no-heal-thermals so CLI DRC validates the exact copper IPC can commit.
+        cmd = [*cli_cmd, "route", str(in_pcb), "-o", str(out_dir), "--no-heal-thermals", "--json"]
         if step_um is not None:
             cmd.extend(["--step-um", str(step_um)])
         if keep_existing:
             cmd.append("--keep-existing-tracks")
         if not self_heal:
             cmd.append("--no-self-heal")
-        if not heal_thermals:
-            cmd.append("--no-heal-thermals")
         if fast:
             cmd.append("--fast")
         return cmd
@@ -663,14 +998,27 @@ def run_action(
                 out_dir = tmp / "route"
                 print(f"slime-kicad-ipc: routing {board_path.name}...", file=sys.stderr, flush=True)
                 proc = _run_subprocess(_build_route_cmd(board_path, out_dir), timeout_s=timeout_s)
-                if proc.returncode not in (0, 2):
-                    print(f"slime-kicad-ipc: route failed ({proc.returncode}): {proc.stderr or proc.stdout}", file=sys.stderr)
+                summary = _parse_json_stdout(proc.stdout)
+                if proc.returncode != 0:
+                    print(
+                        f"slime-kicad-ipc: route did not succeed (exit {proc.returncode}); refusing commit. "
+                        f"{proc.stderr or proc.stdout}",
+                        file=sys.stderr,
+                    )
                     return 1
-                routed_files = sorted(out_dir.glob("*.routed.kicad_pcb")) or sorted(out_dir.rglob("*.kicad_pcb"))
-                if not routed_files:
-                    print("slime-kicad-ipc: slime produced no routed .kicad_pcb output.", file=sys.stderr)
+                ok, reason = _route_report_ok(summary)
+                if not ok:
+                    print(f"slime-kicad-ipc: refusing commit: {reason}.", file=sys.stderr)
                     return 1
-                segs, arcs, vias = _parse_routed_copper_sexpr(routed_files[0].read_text(encoding="utf-8", errors="replace"))
+                routed_pcb = _resolve_artifact_inside(summary.get("routed_pcb"), out_dir)
+                if routed_pcb is None:
+                    cands = sorted(out_dir.glob("*.routed.kicad_pcb"))
+                    routed_pcb = cands[0] if len(cands) == 1 else None
+                if routed_pcb is None:
+                    print("slime-kicad-ipc: slime produced no verified routed .kicad_pcb artifact.", file=sys.stderr)
+                    return 1
+                segs, arcs, vias = _parse_routed_copper_sexpr(routed_pcb.read_text(encoding="utf-8", errors="replace"))
+                _verify_board_unchanged(board, board_path, pre_sha256, pre_live_fp)
                 applied = _apply_route_commit(
                     board,
                     segs,
@@ -679,7 +1027,6 @@ def run_action(
                     replace_existing=not keep_existing,
                     refill_zones=refill_zones,
                 )
-                summary = _parse_json_stdout(proc.stdout)
                 print(_format_route_report(summary, applied))
                 return 0
 
@@ -688,85 +1035,65 @@ def run_action(
                 print(f"slime-kicad-ipc: floorplanning {board_path.name}...", file=sys.stderr, flush=True)
                 cmd = [*cli_cmd, "plan", str(board_path), "-o", str(out_dir), "--json"]
                 proc = _run_subprocess(cmd, timeout_s=timeout_s)
-                if proc.returncode not in (0, 2):
-                    print(f"slime-kicad-ipc: plan failed ({proc.returncode}): {proc.stderr or proc.stdout}", file=sys.stderr)
+                summary = _parse_json_stdout(proc.stdout)
+                if proc.returncode != 0 or summary.get("ok") is not True:
+                    print(
+                        f"slime-kicad-ipc: plan did not pass verification (exit {proc.returncode}, ok={summary.get('ok')}); "
+                        f"refusing commit. {proc.stderr or proc.stdout}",
+                        file=sys.stderr,
+                    )
                     return 1
                 poses_path = out_dir / "poses.json"
                 if not poses_path.is_file():
                     print("slime-kicad-ipc: slime produced no poses.json output.", file=sys.stderr)
                     return 1
                 poses = json.loads(poses_path.read_text(encoding="utf-8"))
+                _verify_board_unchanged(board, board_path, pre_sha256, pre_live_fp)
                 applied = _apply_place_commit(board, poses)
                 print(f"slime-kicad-ipc: updated {applied} footprint pose(s) in one undo commit.")
                 return 0
 
             if action == "build":
                 build_dir = tmp / "build"
-                build_cmd = [*cli_cmd, "build", str(board_path), "-o", str(build_dir), "--place", "auto", "--json"]
+                # Always disable silk & thermal healing so CLI DRC certifies the exact IPC-writable diff.
+                build_cmd = [
+                    *cli_cmd,
+                    "build",
+                    str(board_path),
+                    "-o",
+                    str(build_dir),
+                    "--place",
+                    "auto",
+                    "--no-silk",
+                    "--no-heal-thermals",
+                    "--json",
+                ]
                 if step_um is not None:
                     build_cmd.extend(["--step-um", str(step_um)])
-                if not silk:
-                    build_cmd.append("--no-silk")
+                if keep_existing:
+                    build_cmd.append("--keep-existing-tracks")
+                if not self_heal:
+                    build_cmd.append("--no-self-heal")
                 if fast:
                     build_cmd.append("--fast")
                 print(f"slime-kicad-ipc: running hands-off build for {board_path.name}...", file=sys.stderr, flush=True)
                 b_proc = _run_subprocess(build_cmd, timeout_s=timeout_s)
-                if b_proc.returncode in (0, 2):
-                    summary = _parse_json_stdout(b_proc.stdout)
-                    poses_cands = sorted(build_dir.rglob("poses.json"))
-                    poses = json.loads(poses_cands[0].read_text(encoding="utf-8")) if poses_cands else {}
-                    final_pcb: Optional[Path] = None
-                    if isinstance(summary.get("final_pcb"), str) and Path(summary["final_pcb"]).is_file():
-                        final_pcb = Path(summary["final_pcb"])
-                    if final_pcb is None:
-                        pcbs = sorted(build_dir.glob("*.kicad_pcb")) or sorted(build_dir.rglob("*.routed.kicad_pcb"))
-                        final_pcb = pcbs[0] if pcbs else None
-                    if final_pcb is None:
-                        print("slime-kicad-ipc: slime build produced no final .kicad_pcb output.", file=sys.stderr)
-                        return 1
-                    segs, arcs, vias = _parse_routed_copper_sexpr(final_pcb.read_text(encoding="utf-8", errors="replace"))
-                    fp_cnt, cu_cnt = _apply_build_commit(
-                        board,
-                        poses,
-                        segs,
-                        arcs,
-                        vias,
-                        replace_existing=not keep_existing,
-                        refill_zones=refill_zones,
-                    )
-                    raw_route_sum = summary.get("route_summary")
-                    route_sum: Dict[str, Any] = raw_route_sum if isinstance(raw_route_sum, dict) else summary
+                summary = _parse_json_stdout(b_proc.stdout)
+                if b_proc.returncode != 0 or summary.get("ok") is not True:
                     print(
-                        f"slime-kicad-ipc: updated {fp_cnt} footprint(s) and applied {cu_cnt} routed item(s) "
-                        f"in one undo commit | {_format_route_report(route_sum, cu_cnt).split(': ', 1)[1]}"
+                        f"slime-kicad-ipc: build did not pass verification (exit {b_proc.returncode}, ok={summary.get('ok')}); "
+                        f"refusing commit. {b_proc.stderr or b_proc.stdout}",
+                        file=sys.stderr,
                     )
-                    return 0
-
-                # Fallback when talking to an older `slime` CLI without the `build` subcommand
-                plan_dir = tmp / "plan"
-                route_dir = tmp / "route"
-                print(f"slime-kicad-ipc: [1/2] floorplanning {board_path.name}...", file=sys.stderr, flush=True)
-                p_proc = _run_subprocess([*cli_cmd, "plan", str(board_path), "-o", str(plan_dir), "--json"], timeout_s=timeout_s)
-                if p_proc.returncode not in (0, 2):
-                    print(f"slime-kicad-ipc: plan failed ({p_proc.returncode}): {p_proc.stderr or p_proc.stdout}", file=sys.stderr)
                     return 1
-                poses_path = plan_dir / "poses.json"
-                placed_pcbs = sorted(plan_dir.glob("*.placed.kicad_pcb")) or sorted(plan_dir.glob("*.kicad_pcb"))
-                if not poses_path.is_file() or not placed_pcbs:
-                    print("slime-kicad-ipc: slime plan did not emit placed board & poses.json.", file=sys.stderr)
+                final_pcb = _resolve_artifact_inside(summary.get("final_pcb"), build_dir)
+                if final_pcb is None:
+                    print("slime-kicad-ipc: slime build produced no verified final_pcb artifact.", file=sys.stderr)
                     return 1
-                poses = json.loads(poses_path.read_text(encoding="utf-8"))
-
-                print(f"slime-kicad-ipc: [2/2] routing {placed_pcbs[0].name}...", file=sys.stderr, flush=True)
-                r_proc = _run_subprocess(_build_route_cmd(placed_pcbs[0], route_dir), timeout_s=timeout_s)
-                if r_proc.returncode not in (0, 2):
-                    print(f"slime-kicad-ipc: route failed ({r_proc.returncode}): {r_proc.stderr or r_proc.stdout}", file=sys.stderr)
-                    return 1
-                routed_files = sorted(route_dir.glob("*.routed.kicad_pcb")) or sorted(route_dir.rglob("*.kicad_pcb"))
-                if not routed_files:
-                    print("slime-kicad-ipc: slime produced no routed .kicad_pcb output.", file=sys.stderr)
-                    return 1
-                segs, arcs, vias = _parse_routed_copper_sexpr(routed_files[0].read_text(encoding="utf-8", errors="replace"))
+                poses_cands = sorted(build_dir.rglob("poses.json"))
+                poses = json.loads(poses_cands[0].read_text(encoding="utf-8")) if poses_cands else {}
+                segs, arcs, vias = _parse_routed_copper_sexpr(final_pcb.read_text(encoding="utf-8", errors="replace"))
+                _verify_board_unchanged(board, board_path, pre_sha256, pre_live_fp)
                 fp_cnt, cu_cnt = _apply_build_commit(
                     board,
                     poses,
@@ -776,10 +1103,11 @@ def run_action(
                     replace_existing=not keep_existing,
                     refill_zones=refill_zones,
                 )
-                summary = _parse_json_stdout(r_proc.stdout)
+                raw_route_sum = summary.get("route_summary")
+                route_sum: Dict[str, Any] = raw_route_sum if isinstance(raw_route_sum, dict) else summary
                 print(
                     f"slime-kicad-ipc: updated {fp_cnt} footprint(s) and applied {cu_cnt} routed item(s) "
-                    f"in one undo commit | {_format_route_report(summary, cu_cnt).split(': ', 1)[1]}"
+                    f"in one undo commit | {_format_route_report(route_sum, cu_cnt).split(': ', 1)[1]}"
                 )
                 return 0
     except Exception as exc:
@@ -800,9 +1128,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--step-um", type=int, default=None, help="Optional routing grid pitch override (microns).")
     parser.add_argument("--keep-existing", action="store_true", help="Keep pre-existing unlocked copper tracks/vias.")
     parser.add_argument("--no-self-heal", action="store_true", help="Disable post-DRC copper pour island self-healing.")
-    parser.add_argument("--no-heal-thermals", action="store_true", help="Disable starved-thermal SMD pad healing.")
+    parser.add_argument(
+        "--no-heal-thermals",
+        action="store_true",
+        default=True,
+        help="Disable starved-thermal SMD pad healing (default on for IPC writeback parity).",
+    )
     parser.add_argument("--fast", action="store_true", help="Single DRC zone refill (faster interactive runs).")
-    parser.add_argument("--silk", action="store_true", help="Enable automated silkscreen authoring during build.")
+    parser.add_argument("--silk", action="store_true", help="Unsupported in IPC mode (rejected cleanly).")
     parser.add_argument("--no-refill-zones", action="store_true", help="Skip automatic KiCad IPC zone refill after commit.")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="Subprocess timeout in seconds.")
     args = parser.parse_args(argv)
@@ -812,7 +1145,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         step_um=args.step_um,
         keep_existing=args.keep_existing,
         self_heal=not args.no_self_heal,
-        heal_thermals=not args.no_heal_thermals,
+        heal_thermals=False,
         fast=args.fast,
         silk=args.silk,
         refill_zones=not args.no_refill_zones,

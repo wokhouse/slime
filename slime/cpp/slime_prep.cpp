@@ -1,3 +1,4 @@
+#include "slime_proto.h"
 #include "slime_types.hpp"
 
 #include <algorithm>
@@ -6,6 +7,7 @@
 #include <limits>
 #include <numeric>
 #include <random>
+#include <stdexcept>
 #include <string_view>
 
 namespace slime {
@@ -249,6 +251,10 @@ std::vector<int> vertices(const BoardData& board, const NetSpec& net, const std:
 OnionWeb peel_circuit_web(const BoardData& board, const std::vector<int>& explicit_nuclei,
                           int min_nucleus_pads, double min_nucleus_area_mm2) {
     const auto& parts = board.parts;
+    if (parts.size() > proto::kMaxParts)
+        throw std::invalid_argument("too many parts");
+    if (explicit_nuclei.size() > proto::kMaxNuclei)
+        throw std::invalid_argument("too many explicit nuclei");
     const int n = parts.size();
     struct Edge { int to; double weight; bool tier1; };
     std::vector<std::vector<Edge>> graph(n);
@@ -307,6 +313,10 @@ OnionWeb peel_circuit_web(const BoardData& board, const std::vector<int>& explic
     nuclei.insert(nuclei.end(),web.fixed_nuclei.begin(),web.fixed_nuclei.end());
     nuclei.insert(nuclei.end(),opp.begin(),opp.end());
     const int m = nuclei.size();
+    const size_t n_sz = parts.size();
+    const size_t m_sz = nuclei.size();
+    if (m_sz > 0 && n_sz > proto::kMaxAffinityElements / m_sz)
+        throw std::length_error("affinity matrix exceeds limit");
     web.owner1.assign(n,-1);
     web.owner2.assign(n,-1);
     web.is_bridge.assign(n,0);
@@ -324,6 +334,9 @@ OnionWeb peel_circuit_web(const BoardData& board, const std::vector<int>& explic
     }
     int nt = 0;
     for (int i=0; i<n; ++i) if (col[i]<0 && degree[i]>0) row[i]=nt++;
+    const size_t nt_sz = static_cast<size_t>(nt);
+    if (nt_sz > 0 && (nt_sz + m_sz > proto::kMaxDiffusionElements / nt_sz))
+        throw std::length_error("diffusion system exceeds limit");
     Matrix a(nt,Vec(nt+m));
     for (int i=0; i<n; ++i) if (row[i]>=0) {
         auto& eq = a[row[i]];
@@ -548,6 +561,8 @@ struct Anderson {
 
 PowerDiagramResult equilibrate_power_diagram_ot(const BoardData& board, const StaticEnv& env,
                                                 const OnionWeb& web, uint32_t seed, int max_iters) {
+    if (web.movable_nuclei.size() > proto::kMaxNuclei)
+        throw std::invalid_argument("too many movable nuclei");
     const int n=web.movable_nuclei.size();
     if (!n) return {};
     const auto elec=electrical_centers(board,web);

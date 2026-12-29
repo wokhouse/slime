@@ -21,8 +21,8 @@ from .config import (
     NM,
     validate_kicad_nm,
 )
-from .io_utils import atomic_write_json, copy_kicad_sidecars
-from .model import BoardSpec, NetSpec, ObstacleSpec, PadSpec, PartSpec, Pose
+from .io_utils import _assert_no_symlink_components, atomic_write_json, copy_kicad_sidecars
+from .model import BoardSpec, MovingRuleSpec, NetSpec, ObstacleSpec, PadSpec, PartSpec, Pose
 from .nets import classify_net_tier, classify_part_role
 
 _AUTO_NET_RE = re.compile(r"^Net-\([^)]*-([^)]+)\)$", re.IGNORECASE)
@@ -252,6 +252,8 @@ def load_kicad_board(
         )
         parts = {}
         obstacles = []
+        moving_rules: list[MovingRuleSpec] = []
+        face_cu_layer = ("F.Cu",) if face == "F" else ("B.Cu",)
         for i, zone in enumerate(board.Zones()):
             if _is_placement_rule_area(zone, cu):
                 raw_poly = shape_poly_set_to_shapely(zone.Outline(), unit="nm", fix_invalid=True, allow_empty=True)
@@ -283,24 +285,38 @@ def load_kicad_board(
             if fixed:
                 # Drills pass through the board even when their owner isn't an anchor.
                 obstacles.extend(_drills(k, fp, face, round(copper_gap_mm * NM)))
-                # Fixed footprints (e.g. RF modules) may own embedded placement keepouts.
-                if hasattr(fp, "Zones"):
-                    for zi, zone in enumerate(fp.Zones()):
-                        if _is_placement_rule_area(zone, cu):
-                            raw_poly = shape_poly_set_to_shapely(
-                                zone.Outline(), unit="nm", fix_invalid=True, allow_empty=True
-                            )
-                            clipped = _clip_to_edge(raw_poly, edge)
-                            if not clipped.is_empty:
-                                obstacles.append(
-                                    ObstacleSpec(
-                                        f"fpzone:{ref}:{zi}:{zone.GetZoneName()}",
-                                        face,
-                                        clipped,
-                                        0,
-                                        "rule",
-                                    )
+            # Enumerate footprint-owned RULE_AREA zones on BOTH fixed and movable footprints.
+            if hasattr(fp, "Zones"):
+                for zi, zone in enumerate(fp.Zones()):
+                    if _is_placement_rule_area(zone, cu):
+                        raw_poly = shape_poly_set_to_shapely(
+                            zone.Outline(), unit="nm", fix_invalid=True, allow_empty=True
+                        )
+                        clipped = _clip_to_edge(raw_poly, edge)
+                        if clipped.is_empty:
+                            continue
+                        zone_id = f"fpzone:{ref}:{zi}"
+                        if fixed or opposite:
+                            obstacles.append(
+                                ObstacleSpec(
+                                    zone_id,
+                                    face,
+                                    clipped,
+                                    0,
+                                    "rule",
                                 )
+                            )
+                        else:
+                            moving_rules.append(
+                                MovingRuleSpec(
+                                    id=zone_id,
+                                    owners=(ref,),
+                                    poly0=clipped,
+                                    gap_nm=0,
+                                    layers=face_cu_layer,
+                                    keep_angle_fixed=False,
+                                )
+                            )
             if opposite and (not include_opposite_anchors or pad_count < 3):
                 continue
             pos = fp.GetPosition()
@@ -340,6 +356,7 @@ def load_kicad_board(
             nets,
             round(gap_mm * NM),
             round(copper_gap_mm * NM),
+            moving_rules=moving_rules,
         )
     finally:
         del board
@@ -357,6 +374,7 @@ def apply_poses_to_kicad(
     if not src.is_file() or src.suffix != ".kicad_pcb":
         raise ValueError(f"expected a .kicad_pcb file, got {src}")
     dst = Path(dst_pcb_path)
+    _assert_no_symlink_components(dst)
     if src == dst.resolve() or (dst.exists() and src.samefile(dst)):
         raise ValueError("destination must not be the source board")
     k = _pcbnew()

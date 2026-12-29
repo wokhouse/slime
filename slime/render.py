@@ -22,7 +22,14 @@ import time
 from typing import Any
 
 from slime.config import resolve_render_paths
-from slime.io_utils import atomic_write_json, copy_kicad_sidecars, replace_dir_atomically
+from slime.io_utils import (
+    _ignore_symlinks,
+    _is_within,
+    assert_safe_output_dir,
+    atomic_write_json,
+    copy_kicad_sidecars,
+    replace_dir_atomically,
+)
 
 HOME = Path.home()
 _INITIAL_PATHS = resolve_render_paths()
@@ -153,10 +160,15 @@ def _copy_sidecars(pcb_path: Path, project_dir: Path, source_dir: Path | None) -
         if dst_dir.exists():
             continue
         for sdir in search_dirs:
+            sdir_res = sdir.resolve()
             cand = sdir / model_dir_name
+            if cand.is_symlink() and not _is_within(cand.resolve(), sdir_res):
+                continue
             if cand.is_dir():
-                shutil.copytree(cand, dst_dir, symlinks=False, ignore_dangling_symlinks=True)
-                break
+                cand_res = cand.resolve()
+                if not _is_within(project_dir.resolve(), cand_res):
+                    shutil.copytree(cand_res, dst_dir, symlinks=False, ignore=_ignore_symlinks)
+                    break
 
 
 # Backward-compatible alias (used by slime/test_render.py)
@@ -203,6 +215,12 @@ def render_kicad_catalog(
     if not pcb.is_file() or pcb.suffix != ".kicad_pcb":
         raise ValueError(f"expected a .kicad_pcb file, got {pcb}")
 
+    _, dest = assert_safe_output_dir(pcb, out_dir)
+    if source_dir is not None:
+        sdir_resolved = Path(source_dir).resolve()
+        if sdir_resolved == dest or _is_within(sdir_resolved, dest):
+            raise ValueError(f"Output directory ({dest}) must not contain source_dir ({sdir_resolved})")
+
     paths = resolve_render_paths()
     bwrap_bin = shutil.which("bwrap")
     if not bwrap_bin:
@@ -214,10 +232,6 @@ def render_kicad_catalog(
     if not paths.kicad_cli.is_file():
         raise FileNotFoundError(f"missing kicad-cli: {paths.kicad_cli}")
 
-    raw_dest = Path(out_dir)
-    if raw_dest.is_symlink():
-        raise ValueError(f"Refusing to replace symlink output directory: {raw_dest}")
-    dest = raw_dest.resolve()
     dest.parent.mkdir(parents=True, exist_ok=True)
     board_sha_before = _sha256(pcb)
     preset_before = preset_fingerprint()

@@ -14,6 +14,7 @@ import shapely as sh
 from shapely import Polygon, union_all
 
 from slime.config import NM, resolve_kicad_cli
+from slime.io_utils import _assert_no_symlink_components, atomic_write_bytes
 
 _SEXPR_OUTSIDE_RE = re.compile(r'[()";]')
 _SEXPR_STR_RE = re.compile(r'["\\]')
@@ -121,36 +122,55 @@ def run_kicad_drc(
     if readonly_verify and save_board:
         raise ValueError("readonly_verify=True cannot be combined with save_board=True")
 
+    out = Path(out_json)
+    _assert_no_symlink_components(out)
+    if out.is_dir():
+        raise IsADirectoryError(f"DRC output path is a directory: {out}")
+
+    pcb_resolved = pcb.resolve(strict=True)
+    out_resolved = out.resolve()
+    if pcb_resolved == out_resolved:
+        raise ValueError(f"DRC output path ({out}) must not alias input board ({pcb})")
+    if out.exists():
+        try:
+            if os.path.samefile(pcb_resolved, out):
+                raise ValueError(f"DRC output path ({out}) aliases input board ({pcb}) via hard link")
+        except OSError:
+            pass
+
     before_sha256 = hashlib.sha256(pcb.read_bytes()).digest() if readonly_verify else None
 
-    out = Path(out_json)
-    out.parent.mkdir(parents=True, exist_ok=True)
-
     cli = resolve_kicad_cli()
-    cmd = [
-        str(cli),
-        "pcb",
-        "drc",
-        "--severity-all",
-        "--format",
-        "json",
-        "-o",
-        str(out),
-    ]
-    if all_track_errors:
-        cmd.append("--all-track-errors")
-    if schematic_parity:
-        cmd.append("--schematic-parity")
-    if refill_zones:
-        cmd.append("--refill-zones")
-    if save_board:
-        cmd.append("--save-board")
-    cmd.append(str(pcb))
 
     with tempfile.TemporaryDirectory(prefix="slime-kicad-") as tmp:
+        tmp_path = Path(tmp)
+        report_dir = tmp_path / "drc-out"
+        report_dir.mkdir(mode=0o700)
+        tmp_report = report_dir / "drc-report.json"
+
+        cmd = [
+            str(cli),
+            "pcb",
+            "drc",
+            "--severity-all",
+            "--format",
+            "json",
+            "-o",
+            str(tmp_report),
+        ]
+        if all_track_errors:
+            cmd.append("--all-track-errors")
+        if schematic_parity:
+            cmd.append("--schematic-parity")
+        if refill_zones:
+            cmd.append("--refill-zones")
+        if save_board:
+            cmd.append("--save-board")
+        cmd.append(str(pcb))
+
         env = dict(os.environ)
-        env["KICAD_CONFIG_HOME"] = tmp
-        env["TMPDIR"] = tmp
+        env["KICAD_CONFIG_HOME"] = str(tmp_path)
+        env["TMPDIR"] = str(tmp_path)
         try:
             proc = subprocess.run(
                 cmd,
@@ -166,21 +186,36 @@ def run_kicad_drc(
         except OSError as exc:
             raise RuntimeError(f"Failed to launch kicad-cli at {cli}: {exc}") from exc
 
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "").strip()
-        raise RuntimeError(f"kicad-cli pcb drc failed (exit {proc.returncode}): {err}")
-    if not out.is_file():
-        raise RuntimeError(f"kicad-cli pcb drc succeeded without writing {out}")
-    if before_sha256 is not None:
-        after_sha256 = hashlib.sha256(pcb.read_bytes()).digest()
-        if after_sha256 != before_sha256:
-            raise RuntimeError(f"kicad-cli pcb drc unexpectedly modified read-only board {pcb}")
-    try:
-        parsed = json.loads(out.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise RuntimeError(f"kicad-cli pcb drc wrote unreadable JSON to {out}: {exc}") from exc
-    if not isinstance(parsed, dict):
-        raise RuntimeError(f"kicad-cli pcb drc output at {out} is not a JSON object")
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip()
+            raise RuntimeError(f"kicad-cli pcb drc failed (exit {proc.returncode}): {err}")
+        if tmp_report.is_symlink() or not tmp_report.is_file():
+            raise RuntimeError(f"kicad-cli pcb drc succeeded without writing a fresh report for {pcb.name}")
+        if before_sha256 is not None:
+            after_sha256 = hashlib.sha256(pcb.read_bytes()).digest()
+            if after_sha256 != before_sha256:
+                raise RuntimeError(f"kicad-cli pcb drc unexpectedly modified read-only board {pcb}")
+
+        try:
+            raw_bytes = tmp_report.read_bytes()
+            parsed = json.loads(raw_bytes.decode("utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"kicad-cli pcb drc wrote unreadable JSON for {pcb.name}: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise RuntimeError(f"kicad-cli pcb drc output for {pcb.name} is not a JSON object")
+        for req_key in ("violations", "unconnected_items", "schematic_parity"):
+            if req_key not in parsed or not isinstance(parsed[req_key], list):
+                raise RuntimeError(
+                    f"kicad-cli pcb drc output for {pcb.name} is missing list-typed {req_key!r}"
+                )
+        src_field = parsed.get("source")
+        if src_field is not None:
+            if not isinstance(src_field, str) or Path(src_field).name != pcb.name:
+                raise RuntimeError(
+                    f"kicad-cli pcb drc report source {src_field!r} does not match board {pcb.name!r}"
+                )
+
+    atomic_write_bytes(out, raw_bytes)
     return parsed
 
 

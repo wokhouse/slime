@@ -36,6 +36,9 @@ all: libslime.so slime_server
 %.nat.o: %.cpp $(HEADERS)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(COMMON) -march=native -fopenmp $(CUDA_DEFS) -c $< -o $@
 
+libslime.so.new: $(PIC_OBJS)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(COMMON) -march=x86-64-v3 -fopenmp -shared -fPIC -Wl,-z,defs $(PIC_OBJS) $(LDFLAGS) $(LDLIBS) -o $@
+
 libslime.so: $(PIC_OBJS)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(COMMON) -march=x86-64-v3 -fopenmp -shared -fPIC -Wl,-z,defs $(PIC_OBJS) $(LDFLAGS) $(LDLIBS) -o $@.new
 	mv -f $@.new $@
@@ -50,6 +53,9 @@ physarum_cuda.o: physarum_cuda.cu slime_capi.h slime_proto.h Makefile
 
 slime_server.o: slime_server.cpp $(HEADERS)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(COMMON) -march=native -fopenmp -pthread $(CUDA_DEFS) -c $< -o $@
+
+slime_server.new: slime_server.o $(NAT_OBJS) $(CUDA_OBJ)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(COMMON) -march=native -fopenmp -pthread $(CUDA_DEFS) slime_server.o $(NAT_OBJS) $(CUDA_OBJ) $(LDFLAGS) $(LDLIBS) $(CUDA_LIBS) -o $@
 
 slime_server: slime_server.o $(NAT_OBJS) $(CUDA_OBJ)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(COMMON) -march=native -fopenmp -pthread $(CUDA_DEFS) slime_server.o $(NAT_OBJS) $(CUDA_OBJ) $(LDFLAGS) $(LDLIBS) $(CUDA_LIBS) -o $@.new

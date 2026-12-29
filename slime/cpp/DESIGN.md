@@ -34,7 +34,7 @@ Shared headers (ABI-stable):
 ### 4. TCP Offload Server & CUDA Physarum (`slime_server.cpp`, `physarum_cuda.cu`, `Makefile`, `build_and_deploy.sh`)
 - Pure C++20 POSIX TCP server (`TCP_NODELAY`, `SO_KEEPALIVE` + TCP keepalive tuning, IPv4/IPv6/hostname via `getaddrinfo()`) listening on `host port` (default `127.0.0.1 8741`):
   - Bounded concurrency admission semaphores: CPU solves `<= 2`, CUDA solves `<= 1`
-  - Lock-free `SIGTERM`/`SIGINT` shutdown with clean semaphore wake-up & drain, `SIGPIPE` ignored, overall frame receive deadlines (anti-slowloris), `60 s` send timeout, and request buffer shrinking above `1 MiB`
+  - Owned worker thread tracking with periodic reaping and mutex-guarded active peer FD tracking; on `SIGTERM`/`SIGINT`, closes the listener, calls `shutdown(fd, SHUT_RDWR)` on active peers, wakes semaphores, and joins exiting workers for up to `10 s` (clean `exit 0` with safe static teardown when all workers finish; logs timeout and calls `std::_Exit(1)` if any long solve outlives the drain deadline so static destructors never race live workers), with `SIGPIPE` ignored, overall frame receive deadlines (anti-slowloris), `60 s` send timeout, and request buffer shrinking above `1 MiB`
   - Frame: `[4B magic "SLT1"][4B uint32_le op][4B uint32_le len][payload]`
   - `op = 0`: health ping → `"OK:<version>:<threads>:cuda=<0|1>"` (CUDA capability cached at startup)
   - `op = 1`: `SL01` placement solve → `SLR1`

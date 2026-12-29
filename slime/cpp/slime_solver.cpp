@@ -86,6 +86,13 @@ void validate(const BoardData& b, const SolverConfig& cfg) {
         throw std::invalid_argument("ot_max_iters out of range");
     if (cfg.alns_budget_ms < 0.0 || cfg.alns_budget_ms > proto::kMaxAlnsBudgetMs)
         throw std::invalid_argument("alns_budget_ms out of range");
+    if (b.parts.size() > proto::kMaxParts)
+        throw std::invalid_argument("too many parts");
+    if (cfg.explicit_nuclei.size() > proto::kMaxNuclei)
+        throw std::invalid_argument("too many explicit nuclei");
+    if (!cfg.explicit_nuclei.empty() &&
+        b.parts.size() > proto::kMaxAffinityElements / cfg.explicit_nuclei.size())
+        throw std::invalid_argument("parts * explicit_nuclei exceeds limit");
     auto check_coord = [](int64_t v, const char* what) {
         if (v < -proto::kMaxCoordNm || v > proto::kMaxCoordNm)
             throw std::invalid_argument(what);
@@ -187,6 +194,8 @@ class Search {
     const StaticEnv& env;
     const FastRouter& router;
     const bool warm;
+    const AutoConditioning* shared_ac_ = nullptr;
+    const OnionWeb* shared_web_ = nullptr;
     const int n;
     std::mt19937 rng;
     AutoConditioning ac;
@@ -247,8 +256,8 @@ class Search {
     }
 
     void prepare() {
-        ac = auto_condition_board(b,cfg);
-        web = peel_circuit_web(b,cfg.explicit_nuclei);
+        ac = shared_ac_ ? *shared_ac_ : auto_condition_board(b,cfg);
+        web = shared_web_ ? *shared_web_ : peel_circuit_web(b,cfg.explicit_nuclei);
         for (const auto& net : b.nets) {
             if (net.tier == 1) tier1.insert(net.id);
             if (is_ground_net(net.name) ||
@@ -944,8 +953,11 @@ class Search {
 
 public:
     Search(const BoardData& board, const SolverConfig& config, const StaticEnv& e,
-           const FastRouter& r, uint32_t seed, bool incremental)
-        : b(board), cfg(config), env(e), router(r), warm(incremental), n(int(b.parts.size())),
+           const FastRouter& r, uint32_t seed, bool incremental,
+           const AutoConditioning* shared_ac = nullptr,
+           const OnionWeb* shared_web = nullptr)
+        : b(board), cfg(config), env(e), router(r), warm(incremental),
+          shared_ac_(shared_ac), shared_web_(shared_web), n(int(b.parts.size())),
           rng(seed), links(n), priority(n), root(n), groups(n), locked(n), active(n), placed(n),
           poses(n), courts(n), pads(n), grid(env.static_grid) {}
 
@@ -1021,6 +1033,11 @@ SolveResult solve_portfolio(const BoardData& board, const SolverConfig& cfg) {
     validate(board,cfg);
     const auto env = build_static_env(board,cfg.sat_step_nm);
     const FastRouter router(board,cfg.detour_grid_mm);
+    const auto shared_ac = auto_condition_board(board,cfg);
+    auto shared_web = peel_circuit_web(board,cfg.explicit_nuclei);
+    // Drop dense affinity matrix before fanning out across concurrent seed threads.
+    shared_web.affinity.clear();
+    shared_web.affinity.shrink_to_fit();
     const int count = std::max(1,int(cfg.seeds.size()));
     std::vector<SolveResult> results(count);
     std::vector<std::exception_ptr> errors(count);
@@ -1032,7 +1049,8 @@ SolveResult solve_portfolio(const BoardData& board, const SolverConfig& cfg) {
         // An exception must not cross the OpenMP structured block.
         try {
             auto seed = cfg.seeds.empty() ? 42u : cfg.seeds[i];
-            results[i] = solve_single_seed(board,cfg,seed,&env,&router);
+            results[i] = Search(board,cfg,env,router,seed,false,&shared_ac,&shared_web)
+                             .solve(Clock::now(),seed);
         } catch (...) { errors[i] = std::current_exception(); }
     }
     for (const auto& error : errors) if (error) std::rethrow_exception(error);

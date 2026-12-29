@@ -34,6 +34,11 @@ inline constexpr size_t kMaxSeeds = 32;
 inline constexpr int kMaxPathfinderIters = 200;
 inline constexpr int kMaxOtIters = 500;
 inline constexpr double kMaxAlnsBudgetMs = 600'000.0;       // 10 min
+inline constexpr size_t kMaxParts = 4096;
+inline constexpr size_t kMaxNuclei = 64;
+// Dense matrix allocation caps for circuit-web affinity (n * m) and harmonic diffusion (nt * (nt + m)).
+inline constexpr size_t kMaxAffinityElements = 262'144u;            // 2 MiB of doubles
+inline constexpr size_t kMaxDiffusionElements = 4u * 1024u * 1024u; // 32 MiB of doubles
 
 // Physarum 2-layer multi-commodity solver constants (matching slime/route/physarum.py).
 inline constexpr float kDiagLenFactor = 1.41421356f * 1.06f;

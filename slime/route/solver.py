@@ -5,11 +5,13 @@ from collections import OrderedDict, defaultdict
 from dataclasses import replace as dataclass_replace
 import json
 import math
+import os
 from pathlib import Path
 import random
 import re
 import shutil
 import sys
+import tempfile
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
@@ -19,7 +21,7 @@ from shapely.ops import nearest_points
 
 from slime._kicad import pcbnew
 from slime.config import DEFAULT_MARGINS, DEFAULT_STEP_UM, NM
-from slime.io_utils import atomic_write_json, copy_kicad_sidecars
+from slime.io_utils import atomic_write_json, copy_kicad_sidecars, replace_dir_atomically
 from slime.nets import is_ground_net, is_power_net, signal_basename
 from slime.route.components import (
     ExactViaChecker,
@@ -39,12 +41,14 @@ from slime.route.config import (
     InMemRouteResult,
     RouteConfig,
     UnroutedNetFailure,
+    route_succeeded,
 )
 from slime.route.emit import (
     PAD_DESC_RE,
     ZONE_DESC_RE,
+    PreservedCopper,
     emit_and_refill_kicad,
-    extract_existing_copper,
+    extract_preserved_copper,
     heal_starved_thermals,
     match_known_net,
     place_gnd_stitching_vias,
@@ -88,6 +92,7 @@ __all__ = [
     "emit_and_refill_kicad",
     "route_inmem",
     "route_board",
+    "route_succeeded",
     "TrackSeg",
     "ViaPt",
 ]
@@ -187,6 +192,26 @@ def _net_in_filter(net_name: str, patterns: Sequence[str]) -> bool:
     return net_name.rsplit("/", 1)[-1] in pset
 
 
+def compute_eligible_nets(eb: ExtractedBoard, cfg: RouteConfig) -> Set[str]:
+    """Resolve the exact set of routable net names honoring ignore_nets, include_nets, and ignore_net_classes."""
+    all_nets = set(eb.net_ids.keys())
+    ignored_cls_exact = {c.strip() for c in (cfg.ignore_net_classes or ()) if c.strip()}
+    ignored_cls_lower = {c.lower() for c in ignored_cls_exact}
+    net_classes = getattr(eb, "net_classes", None) or {}
+    eligible: Set[str] = set()
+    for nn in all_nets:
+        if cfg.ignore_nets and _net_in_filter(nn, cfg.ignore_nets):
+            continue
+        if cfg.include_nets is not None and not _net_in_filter(nn, cfg.include_nets):
+            continue
+        if ignored_cls_lower and net_classes:
+            nc_set = net_classes.get(nn, ())
+            if any(c in ignored_cls_exact or c.lower() in ignored_cls_lower for c in nc_set):
+                continue
+        eligible.add(nn)
+    return eligible
+
+
 def _is_cancelled(cancel_event: Any) -> bool:
     if cancel_event is None:
         return False
@@ -205,16 +230,281 @@ def _select_width_classes(
     target_widths_mm: Dict[str, float],
     min_widths_mm: Optional[Dict[str, float]] = None,
 ) -> Tuple[int, int]:
-    """Return (base_w_idx, wide_w_idx), honoring optional min_widths_mm floor for critical power nets."""
+    """Return `(base_w_idx, wide_w_idx)`, choosing the smallest class >= `min_widths_mm` independently of target.
+
+    Returns `(-1, -1)` if `min_widths_mm` exceeds every available grid width class.
+    """
     ws = eb.width_um
     tgt = lookup_target_width(net_name, target_widths_mm)
     mn = lookup_target_width(net_name, min_widths_mm or {})
-    wide_idx = max((i for i, w in enumerate(ws) if w <= round(tgt * 1000) + 15), default=0) if tgt is not None else 0
-    base_idx = 0
     if mn is not None:
-        mn_um = round(mn * 1000)
-        base_idx = min(wide_idx, max((i for i, w in enumerate(ws) if w <= mn_um + 15), default=0))
+        mn_um = math.ceil(mn * 1000.0 - 1e-6)
+        base_idx = next((i for i, w in enumerate(ws) if w >= mn_um), -1)
+        if base_idx < 0:
+            return -1, -1
+    else:
+        base_idx = 0
+    if tgt is None:
+        wide_idx = base_idx
+    else:
+        tgt_um = round(tgt * 1000)
+        wide_cand = max((i for i, w in enumerate(ws) if w <= tgt_um + 15), default=base_idx)
+        wide_idx = max(base_idx, wide_cand)
     return base_idx, wide_idx
+
+
+def _resolve_net_policy(
+    eb: ExtractedBoard,
+    net_name: str,
+    cfg: RouteConfig,
+) -> Tuple[int, int, int, Optional[float], Optional[int], Optional[str]]:
+    """Resolve `(base_w, wide_w, layer_mask, min_w_mm, locked_rli, policy_error)` for `net_name`."""
+    L = len(eb.route_layers)
+    all_layers_mask = (1 << L) - 1
+    bw, ww = _select_width_classes(eb, net_name, cfg.target_widths_mm, cfg.min_widths_mm)
+    min_w_mm = lookup_target_width(net_name, cfg.min_widths_mm)
+    lock_ln = lookup_target_width(net_name, cfg.layer_locked_nets)
+    if bw < 0:
+        return (
+            -1,
+            -1,
+            0,
+            min_w_mm,
+            None,
+            f"Net {net_name} min_width {min_w_mm}mm exceeds max grid width {max(eb.width_um) / 1000.0}mm",
+        )
+    if lock_ln is not None:
+        if lock_ln not in eb.route_layers:
+            return (
+                bw,
+                ww,
+                0,
+                min_w_mm,
+                None,
+                f"Net {net_name} locked to layer {lock_ln!r} which is not in route_layers {eb.route_layers}",
+            )
+        locked_rli = eb.route_layers.index(lock_ln)
+        return bw, ww, (1 << locked_rli), min_w_mm, locked_rli, None
+    return bw, ww, all_layers_mask, min_w_mm, None, None
+
+
+def _validate_segments_policy(
+    eb: ExtractedBoard,
+    cfg: RouteConfig,
+    segs: Sequence[TrackSeg],
+    vias: Sequence[ViaPt] = (),
+) -> bool:
+    """Verify every track segment and via honors hard `min_widths_mm` and `layer_locked_nets` contracts."""
+    for s_net, s_li, s_w, _u, _v in segs:
+        if s_li < 0 or s_li >= len(eb.route_layers):
+            return False
+        mn = lookup_target_width(s_net, cfg.min_widths_mm)
+        if mn is not None and s_w + 1e-6 < mn:
+            return False
+        lock_ln = lookup_target_width(s_net, cfg.layer_locked_nets)
+        if lock_ln is not None and eb.route_layers[s_li] != lock_ln:
+            return False
+    for v_net, _vx, _vy in vias:
+        if lookup_target_width(v_net, cfg.layer_locked_nets) is not None:
+            return False
+    return True
+
+
+def _unconnected_pad_components(
+    eb: ExtractedBoard,
+    net_name: str,
+    pad_keys: Sequence[str],
+    existing_tracks: Sequence[TrackSeg],
+    existing_vias: Sequence[ViaPt],
+    existing_arcs: Sequence[Tuple[str, int, sh.Geometry]] = (),
+    existing_via_specs: Sequence[Tuple[str, float, float, float, float, Optional[Set[int]]]] = (),
+) -> List[List[str]]:
+    """Cluster `pad_keys` of `net_name` through existing tracks, arcs, and vias; return connected pad groups."""
+    pks = list(pad_keys)
+    if len(pks) <= 1:
+        return [pks] if pks else []
+
+    net_tracks = [t for t in existing_tracks if t[0] == net_name]
+    net_arcs = [a for a in existing_arcs if a[0] == net_name]
+    net_vspecs = [vs for vs in existing_via_specs if vs[0] == net_name]
+    net_vias = [v for v in existing_vias if v[0] == net_name]
+    if not net_tracks and not net_arcs and not net_vspecs and not net_vias:
+        return [[pk] for pk in pks]
+
+    n_layers = len(eb.route_layers)
+    all_lays = set(range(n_layers))
+    # Items: (layer_idx, buffered_geom, optional_pad_idx)
+    cu_items: List[Tuple[int, sh.Geometry, Optional[int]]] = []
+    barrels: List[Tuple[Set[int], sh.Geometry]] = []
+    tol = 1e-3
+
+    for p_idx, pk in enumerate(pks):
+        pinfo = eb.pads[pk]
+        for rli, pg in pinfo.cu_polys.items():
+            if not pg.is_empty:
+                cu_items.append((rli, pg.buffer(tol), p_idx))
+        if pinfo.is_pth:
+            bg = pinfo.drill_poly if (pinfo.drill_poly is not None and not pinfo.drill_poly.is_empty) else sh.Point(pinfo.xy_mm).buffer(0.1)
+            barrels.append((all_lays, bg.buffer(tol)))
+
+    for _nn, rli, w_mm, u_pt, v_pt in net_tracks:
+        if 0 <= rli < n_layers and math.hypot(u_pt[0] - v_pt[0], u_pt[1] - v_pt[1]) >= 1e-6:
+            cu_items.append((rli, sh.LineString([u_pt, v_pt]).buffer(max(0.5 * w_mm, 0.01) + tol), None))
+    for _nn, rli, ag in net_arcs:
+        if 0 <= rli < n_layers and ag is not None and not ag.is_empty:
+            cu_items.append((rli, ag.buffer(tol), None))
+
+    via_r_def = eb.via_od_um / 2000.0
+    if net_vspecs:
+        for _nn, vx, vy, v_od, _v_drill, v_lays in net_vspecs:
+            barrels.append((all_lays if v_lays is None else v_lays, sh.Point(vx, vy).buffer(max(via_r_def, 0.5 * v_od) + tol)))
+    else:
+        for _nn, vx, vy in net_vias:
+            barrels.append((all_lays, sh.Point(vx, vy).buffer(via_r_def + tol)))
+
+    n_items = len(cu_items)
+    if n_items < 2:
+        return [[pk] for pk in pks]
+
+    parent = list(range(n_items))
+
+    def find(a: int) -> int:
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    def union(a: int, b_: int) -> None:
+        ra, rb = find(a), find(b_)
+        if ra != rb:
+            parent[ra] = rb
+
+    # Group same pad across multiple copper layers (PTH / multi-layer pad)
+    pad_first_item: Dict[int, int] = {}
+    by_lay: Dict[int, List[int]] = defaultdict(list)
+    for idx_i, (rli, _g, p_idx) in enumerate(cu_items):
+        by_lay[rli].append(idx_i)
+        if p_idx is not None:
+            if p_idx in pad_first_item:
+                union(pad_first_item[p_idx], idx_i)
+            else:
+                pad_first_item[p_idx] = idx_i
+
+    for _rli, idxs in by_lay.items():
+        if len(idxs) < 2:
+            continue
+        geoms_l = [cu_items[i][1] for i in idxs]
+        tree_l = sh.STRtree(geoms_l)
+        for a_i, b_i in tree_l.query(geoms_l, predicate="intersects").T:
+            if a_i < b_i:
+                union(idxs[a_i], idxs[b_i])
+
+    for v_lays, b_geom in barrels:
+        touched: List[int] = []
+        for rli in v_lays:
+            for idx_i in by_lay.get(rli, ()):
+                if cu_items[idx_i][1].intersects(b_geom):
+                    touched.append(idx_i)
+        if len(touched) >= 2:
+            t0 = touched[0]
+            for tk in touched[1:]:
+                union(t0, tk)
+
+    groups: Dict[int, List[str]] = {}
+    for p_idx, pk in enumerate(pks):
+        item_idx = pad_first_item.get(p_idx)
+        root_k = find(item_idx) if item_idx is not None else -(p_idx + 1)
+        groups.setdefault(root_k, []).append(pk)
+    return list(groups.values())
+
+
+def _order_components_mst(eb: ExtractedBoard, comps: Sequence[List[str]]) -> List[List[str]]:
+    """Order pad component groups via Prim MST using minimum pairwise pad distance."""
+    if len(comps) <= 2:
+        return [list(c) for c in comps]
+    left = [list(c) for c in comps]
+    start = min(left, key=lambda grp: (not any(pk.startswith(("U", "J")) for pk in grp), grp[0]))
+    seq = [start]
+    left.remove(start)
+
+    def _comp_dist(ca: Sequence[str], cb: Sequence[str]) -> float:
+        return min(math.dist(eb.pads[a].xy_mm, eb.pads[b].xy_mm) for a in ca for b in cb)
+
+    while left:
+        best_c = min(left, key=lambda c: min(_comp_dist(c, s) for s in seq))
+        seq.append(best_c)
+        left.remove(best_c)
+    return seq
+
+
+def _smd_pads_connected_to_plane_via(
+    eb: ExtractedBoard,
+    net_name: str,
+    smd_pads: Sequence[str],
+    existing_tracks: Sequence[TrackSeg],
+    existing_vias: Sequence[ViaPt],
+    existing_arcs: Sequence[Tuple[str, int, sh.Geometry]] = (),
+    existing_via_specs: Sequence[Tuple[str, float, float, float, float, Optional[Set[int]]]] = (),
+) -> Set[str]:
+    """Return SMD pad keys on `net_name` already connected via existing copper to a through-via."""
+    net_vspecs = [vs for vs in existing_via_specs if vs[0] == net_name and vs[5] is None]
+    net_vias = [v for v in existing_vias if v[0] == net_name] if not existing_via_specs else []
+    if not net_vspecs and not net_vias:
+        return set()
+    # Include a synthetic sentinel pad at each through-via; any SMD pad clustered with it is already dropped!
+    n_layers = len(eb.route_layers)
+    tol = 1e-3
+    via_r_def = eb.via_od_um / 2000.0
+    via_geoms: List[sh.Geometry] = []
+    if net_vspecs:
+        for _nn, vx, vy, v_od, _vd, _vl in net_vspecs:
+            via_geoms.append(sh.Point(vx, vy).buffer(max(via_r_def, 0.5 * v_od) + tol))
+    else:
+        for _nn, vx, vy in net_vias:
+            via_geoms.append(sh.Point(vx, vy).buffer(via_r_def + tol))
+    if not via_geoms:
+        return set()
+
+    cu_by_lay: Dict[int, List[sh.Geometry]] = defaultdict(list)
+    for _nn, rli, w_mm, u_pt, v_pt in existing_tracks:
+        if _nn == net_name and 0 <= rli < n_layers and math.hypot(u_pt[0] - v_pt[0], u_pt[1] - v_pt[1]) >= 1e-6:
+            cu_by_lay[rli].append(sh.LineString([u_pt, v_pt]).buffer(max(0.5 * w_mm, 0.01) + tol))
+    for _nn, rli, ag in existing_arcs:
+        if _nn == net_name and 0 <= rli < n_layers and ag is not None and not ag.is_empty:
+            cu_by_lay[rli].append(ag.buffer(tol))
+
+    connected: Set[str] = set()
+    for pk in smd_pads:
+        pinfo = eb.pads[pk]
+        for rli, pg in pinfo.cu_polys.items():
+            if pg.is_empty:
+                continue
+            pg_b = pg.buffer(tol)
+            if any(pg_b.intersects(vg) for vg in via_geoms):
+                connected.add(pk)
+                break
+            layer_cu = cu_by_lay.get(rli)
+            if not layer_cu:
+                continue
+            # BFS along same-layer existing copper from pad to any through-via
+            seen_idx: Set[int] = set()
+            q_g = [pg_b]
+            hit_v = False
+            while q_g and not hit_v:
+                cur_g = q_g.pop()
+                for idx_c, cg in enumerate(layer_cu):
+                    if idx_c in seen_idx:
+                        continue
+                    if cur_g.intersects(cg):
+                        seen_idx.add(idx_c)
+                        if any(cg.intersects(vg) for vg in via_geoms):
+                            hit_v = True
+                            break
+                        q_g.append(cg)
+            if hit_v:
+                connected.add(pk)
+                break
+    return connected
 
 
 def _order_terminals_mst(eb: ExtractedBoard, pad_keys: List[str]) -> List[str]:
@@ -263,6 +553,17 @@ def _extract_donor_preseed(
     eb: ExtractedBoard,
     cfg: RouteConfig,
 ) -> Tuple[List[TrackSeg], List[ViaPt], Set[str]]:
+    # Validate every requested donor net key exists on the target board before loading/stamping copper
+    target_leaves = {nn.rsplit("/", 1)[-1] for nn in eb.net_ids}
+    unknown_keys = [
+        dn for dn in sorted(cfg.preseed_donor_nets)
+        if dn not in eb.net_ids and dn not in target_leaves
+    ]
+    if unknown_keys:
+        raise ValueError(
+            f"preseed_donor_nets references net(s) not present on target board {pcb_path.name}: {unknown_keys}"
+        )
+
     k = pcbnew()
     bd_pre = k.LoadBoard(str(donor_pcb.resolve()))
     bt_pre = k.LoadBoard(str(pcb_path))
@@ -277,6 +578,12 @@ def _extract_donor_preseed(
         full_nn = tr_d.GetNetname()
         parent_ref = lookup_target_width(full_nn, cfg.preseed_donor_nets)
         if not parent_ref or parent_ref not in d_fps or parent_ref not in t_fps:
+            continue
+        if full_nn and full_nn not in eb.net_ids:
+            raise ValueError(
+                f"Donor copper on net {full_nn!r} has no matching net on target board {pcb_path.name}"
+            )
+        if not full_nn:
             continue
         dfp, tfp = d_fps[parent_ref], t_fps[parent_ref]
         if dfp.IsFlipped() != tfp.IsFlipped():
@@ -314,11 +621,14 @@ def _emit_path_to_copper(
     vias: List[ViaPt],
     dynamic_via_nodes: Dict[Tuple[str, float, float], int],
     stubs: Sequence[Tuple[int, List[Tuple[float, float]]]] = (),
+    *,
+    stub_width_mm: Optional[float] = None,
 ) -> None:
     N = eb.W * eb.H
+    sw_mm = (eb.width_um[0] / 1000.0) if stub_width_mm is None else stub_width_mm
     for node, stub in stubs:
         if stub and math.dist(stub[0], stub[1]) > 1e-4:
-            tracks.append((net_nm, node // N, eb.width_um[0] / 1000.0, stub[0], stub[1]))
+            tracks.append((net_nm, node // N, sw_mm, stub[0], stub[1]))
     for (a, wa), (b_, wb) in zip(zip(pl, wl), zip(pl[1:], wl[1:])):
         la, ax, ay = node_to_layer_xy(eb, a)
         lb, bx, by = node_to_layer_xy(eb, b_)
@@ -334,20 +644,23 @@ def _repair_non_pour_opens(
     dr_now: Dict,
     eb: ExtractedBoard,
     kh: KernelHandle,
-    known_nets: Set[str],
+    eligible_nets: Set[str],
     tracks: List[TrackSeg],
     vias: List[ViaPt],
     dynamic_via_nodes: Dict[Tuple[str, float, float], int],
     lcosts: Sequence[float],
     via_cost: float,
     exact_via_checker: Optional[ExactViaChecker] = None,
+    *,
+    cfg: Optional[RouteConfig] = None,
+    extra_vias: Sequence[ViaPt] = (),
+    extra_cu_geoms: Sequence[Tuple[str, int, sh.Geometry]] = (),
 ) -> bool:
-    """Repair non-pour pad/track/via opens using `kh.available` (never `eb.static`) and `own_vias`."""
+    """Repair non-pour pad/track/via opens strictly within `eligible_nets` and hard width/layer contracts."""
     L = len(eb.route_layers)
     N = eb.W * eb.H
     step_mm = eb.step_um / 1000.0
-    base_w_mm = eb.width_um[0] / 1000.0
-    all_layers_mask = (1 << L) - 1
+    eff_cfg = cfg or RouteConfig()
     layer_name_to_ridx = {lname: idx for idx, lname in enumerate(eb.route_layers)}
     changed = False
 
@@ -359,30 +672,37 @@ def _repair_non_pour_opens(
         m_p0, m_p1 = PAD_DESC_RE.search(d0), PAD_DESC_RE.search(d1_s)
         if ZONE_DESC_RE.search(d0) or ZONE_DESC_RE.search(d1_s):
             continue
-        net_nm = match_known_net(d0, known_nets) or match_known_net(d1_s, known_nets)
-        if not net_nm or net_nm not in eb.net_ids:
+        net_nm = match_known_net(d0, eligible_nets) or match_known_net(d1_s, eligible_nets)
+        if not net_nm or net_nm not in eligible_nets or net_nm not in eb.net_ids:
             continue
+        bw, ww, lmask_net, _min_w_mm, locked_rli, policy_err = _resolve_net_policy(eb, net_nm, eff_cfg)
+        if policy_err is not None:
+            continue
+        req_w_mm = eb.width_um[bw] / 1000.0
         nid = eb.net_ids[net_nm]
         own_vs = [
             max(0, min(eb.H - 1, int(round((vy - eb.y0_mm) / step_mm)))) * eb.W
             + max(0, min(eb.W - 1, int(round((vx - eb.x0_mm) / step_mm))))
-            for vn, vx, vy in vias if vn == net_nm
+            for vn, vx, vy in list(vias) + list(extra_vias) if vn == net_nm
         ]
-        avail_t_now = kh.available(nid, 0)
+        avail_t_now = kh.available(nid, bw)
 
         mp = m_p0 or m_p1
-        if net_nm in eb.plane_nets and mp is not None:
+        if net_nm in eb.plane_nets and mp is not None and locked_rli is None:
             pad_k = f"{mp.group(3)}.{mp.group(1)}"
             if pad_k in eb.pin_nodes:
                 st_n, st_stub = eb.pin_nodes[pad_k]
                 if avail_t_now[st_n]:
                     p, w, via_u = kh.route_plane_drop(
-                        nid, st_n, 0, 1e5, list(lcosts), 16.0, np.asarray(own_vs, np.int32), target_mask=None,
+                        nid, st_n, bw, 1e5, list(lcosts), 16.0, np.asarray(own_vs, np.int32), target_mask=None,
                     )
                     if len(p) > 0 and via_u >= 0:
                         pl, wl = p.tolist(), w.tolist()
                         kh.paint(np.asarray(pl + [via_u], np.int32), np.asarray(wl + [kh.K], np.int32), +1)
-                        _emit_path_to_copper(eb, net_nm, pl, wl, [via_u], tracks, vias, dynamic_via_nodes, [(st_n, st_stub)])
+                        _emit_path_to_copper(
+                            eb, net_nm, pl, wl, [via_u], tracks, vias, dynamic_via_nodes, [(st_n, st_stub)],
+                            stub_width_mm=req_w_mm,
+                        )
                         changed = True
                         continue
 
@@ -391,16 +711,34 @@ def _repair_non_pour_opens(
                 pk = f"{m_pad.group(3)}.{m_pad.group(1)}"
                 if pk in eb.pin_nodes and avail_t_now[eb.pin_nodes[pk][0]]:
                     nd, st = eb.pin_nodes[pk]
-                    if (not st) or exact_via_checker is None or exact_via_checker.segment_ok(
-                        net_nm, nd // N, st[0], st[1], base_w_mm
+                    if locked_rli is not None and (nd // N) != locked_rli:
+                        pass
+                    elif (not st) or exact_via_checker is None or exact_via_checker.segment_ok(
+                        net_nm, nd // N, st[0], st[1], req_w_mm
                     ):
                         return (nd, st)
             desc = it_obj.get("description", "")
             cand_layers = [idx for lname, idx in layer_name_to_ridx.items() if lname in desc] or list(range(L))
+            if locked_rli is not None:
+                cand_layers = [li for li in cand_layers if li == locked_rli]
+            if not cand_layers:
+                return None
             pos = it_obj.get("pos", {})
             if "x" in pos and "y" in pos:
-                gx = max(1, min(eb.W - 2, int(round((pos["x"] - eb.x0_mm) / step_mm))))
-                gy = max(1, min(eb.H - 2, int(round((pos["y"] - eb.y0_mm) / step_mm))))
+                tx_pos, ty_pos = float(pos["x"]), float(pos["y"])
+                # KiCad DRC reports a PCB_ARC's circle center in `pos`, not a point on the arc copper
+                if desc.startswith("Track (arc)"):
+                    arc_cands = [
+                        (g_li, ag) for g_nn, g_li, ag in extra_cu_geoms
+                        if g_nn == net_nm and g_li in cand_layers and ag is not None and not ag.is_empty
+                    ]
+                    if not arc_cands:
+                        return None
+                    _, best_arc = min(arc_cands, key=lambda pair: pair[1].distance(sh.Point(tx_pos, ty_pos)))
+                    rp = best_arc.representative_point()
+                    tx_pos, ty_pos = float(rp.x), float(rp.y)
+                gx = max(1, min(eb.W - 2, int(round((tx_pos - eb.x0_mm) / step_mm))))
+                gy = max(1, min(eb.H - 2, int(round((ty_pos - eb.y0_mm) / step_mm))))
                 for rad in range(0, 4):
                     for dy in range(-rad, rad + 1):
                         for dx in range(-rad, rad + 1):
@@ -411,12 +749,12 @@ def _repair_non_pour_opens(
                                 nd = li * N + iy * eb.W + ix
                                 if avail_t_now[nd]:
                                     stub = (
-                                        [(pos["x"], pos["y"]), (eb.x0_mm + ix * step_mm, eb.y0_mm + iy * step_mm)]
-                                        if rad > 0
+                                        [(tx_pos, ty_pos), (eb.x0_mm + ix * step_mm, eb.y0_mm + iy * step_mm)]
+                                        if rad > 0 or math.hypot(tx_pos - (eb.x0_mm + ix * step_mm), ty_pos - (eb.y0_mm + iy * step_mm)) > 1e-4
                                         else []
                                     )
                                     if stub and exact_via_checker is not None:
-                                        if not exact_via_checker.segment_ok(net_nm, li, stub[0], stub[1], base_w_mm):
+                                        if not exact_via_checker.segment_ok(net_nm, li, stub[0], stub[1], req_w_mm):
                                             continue
                                     return (nd, stub)
             return None
@@ -427,15 +765,23 @@ def _repair_non_pour_opens(
             continue
         p, w = kh.route_branch(
             nid, np.array([n_a[0]], np.int32), n_b[0],
-            0, 0, all_layers_mask, 1e5, list(lcosts), 1.15, via_cost,
+            bw, ww, lmask_net, 1e5, list(lcosts), 1.15, via_cost,
             np.asarray(own_vs, np.int32),
         )
         if len(p) == 0:
             continue
         pl, wl = p.tolist(), w.tolist()
         vs = [a % N for a, b_ in zip(pl, pl[1:]) if (a // N) != (b_ // N)]
+        cand_segs: List[TrackSeg] = []
+        cand_vias: List[ViaPt] = []
+        _emit_path_to_copper(eb, net_nm, pl, wl, vs, cand_segs, cand_vias, {}, (n_a, n_b), stub_width_mm=req_w_mm)
+        if not _validate_segments_policy(eb, eff_cfg, cand_segs, cand_vias):
+            continue
         kh.paint(np.asarray(pl + vs, np.int32), np.asarray(wl + [kh.K] * len(vs), np.int32), +1)
-        _emit_path_to_copper(eb, net_nm, pl, wl, vs, tracks, vias, dynamic_via_nodes, (n_a, n_b))
+        _emit_path_to_copper(
+            eb, net_nm, pl, wl, vs, tracks, vias, dynamic_via_nodes, (n_a, n_b),
+            stub_width_mm=req_w_mm,
+        )
         changed = True
     return changed
 
@@ -451,11 +797,13 @@ def _reroute_and_verify_ripped_nets(
     blockers: Sequence[str],
     *,
     max_rip_iters: Optional[int] = None,
+    extra_tracks: Sequence[TrackSeg] = (),
+    extra_vias: Sequence[ViaPt] = (),
+    extra_cu_geoms: Sequence[Tuple[str, int, sh.Geometry]] = (),
+    extra_via_specs: Sequence[Tuple[str, float, float, float, float, Optional[Set[int]]]] = (),
 ) -> Optional[Tuple[List[TrackSeg], List[ViaPt]]]:
-    """Atomically reroute `blockers` around committed bridge copper and verify every track/via."""
-    L = len(eb.route_layers)
+    """Atomically reroute `blockers` around committed bridge copper and verify geometry + hard width/layer contracts."""
     N = eb.W * eb.H
-    all_layers_mask = (1 << L) - 1
     ripped_set = set(blockers)
 
     if any(
@@ -466,30 +814,40 @@ def _reroute_and_verify_ripped_nets(
     ):
         return None
 
+    rip_policies: Dict[str, Tuple[int, int, int, Optional[float], Optional[int]]] = {}
+    for rn in blockers:
+        bw_r, ww_r, lmask_r, min_w_r, locked_rli, pol_err = _resolve_net_policy(eb, rn, cfg)
+        if pol_err is not None:
+            return None
+        rip_policies[rn] = (bw_r, ww_r, lmask_r, min_w_r, locked_rli)
+
     rip_order = sorted(
         blockers,
         key=lambda nn: (-(lookup_target_width(nn, cfg.target_widths_mm) or 0.0), -len(eb.net_pads[nn]), nn),
     )
     rip_seqs = {rn: _order_terminals_mst(eb, eb.net_pads[rn]) for rn in rip_order}
-    max_ww = max(
-        (_select_width_classes(eb, rn, cfg.target_widths_mm, cfg.min_widths_mm)[1] for rn in rip_order),
-        default=0,
-    )
+    max_ww = max((rip_policies[rn][1] for rn in rip_order), default=0)
     rip_routed: Dict[str, Tuple[np.ndarray, np.ndarray, List[Tuple[List[int], List[int]]], List[int]]] = {}
     rip_solved = False
     rng_rip = random.Random(cfg.seed + len(rip_order) * 97)
 
-    with rebuild_kh_with_copper(eb, rem_tracks, rem_vias, cushion_mm=0.011, max_width_idx=max_ww) as kh_rip:
+    with rebuild_kh_with_copper(
+        eb,
+        list(rem_tracks) + list(extra_tracks),
+        list(rem_vias) + (list(extra_vias) if not extra_via_specs else []),
+        cushion_mm=0.011,
+        max_width_idx=max_ww,
+        extra_cu_geoms=extra_cu_geoms,
+        extra_via_specs=extra_via_specs,
+    ) as kh_rip:
         def _solve_rip_net(rn: str, present: float, hf: float, vcost_now: float):
             nid_r = eb.net_ids[rn]
             seq_r = rip_seqs[rn]
-            bw_r, ww_r = _select_width_classes(eb, rn, cfg.target_widths_mm, cfg.min_widths_mm)
-            lock_ln = lookup_target_width(rn, cfg.layer_locked_nets)
-            lmask_r = (
-                (1 << eb.route_layers.index(lock_ln))
-                if (lock_ln is not None and lock_ln in eb.route_layers)
-                else all_layers_mask
-            )
+            bw_r, ww_r, lmask_r, _min_w_r, locked_rli = rip_policies[rn]
+            # Never silently relax hard min_widths_mm or layer_locked_nets
+            if locked_rli is not None:
+                if any((eb.pin_nodes[pk][0] // N) != locked_rli for pk in seq_r):
+                    return None
             sources = [eb.pin_nodes[seq_r[0]][0]]
             own_vs: List[int] = []
             paths_r: List[Tuple[List[int], List[int]]] = []
@@ -504,18 +862,6 @@ def _reroute_and_verify_ripped_nets(
                     present, list(lcosts), hf, vcost_now, np.asarray(own_vs, np.int32),
                     turn_cost=cfg.turn_cost,
                 )
-                if len(p) == 0 and bw_r > 0:
-                    p, w = kh_rip.route_branch(
-                        nid_r, np.asarray(sources, np.int32), goal, 0, ww_r, lmask_r,
-                        present, list(lcosts), hf, vcost_now, np.asarray(own_vs, np.int32),
-                        turn_cost=cfg.turn_cost,
-                    )
-                if len(p) == 0 and lmask_r != all_layers_mask:
-                    p, w = kh_rip.route_branch(
-                        nid_r, np.asarray(sources, np.int32), goal, 0, ww_r, all_layers_mask,
-                        present, list(lcosts), hf, vcost_now, np.asarray(own_vs, np.int32),
-                        turn_cost=cfg.turn_cost,
-                    )
                 if len(p) == 0:
                     return None
                 pl, wl = p.tolist(), w.tolist()
@@ -634,6 +980,10 @@ def _reroute_and_verify_ripped_nets(
         all_w, _ = widen_tracks_continuous(
             eb, rem_tracks + new_tracks, rem_vias + new_vias, rip_target_widths,
             protect_nets=[nm for nm in eb.net_ids if nm not in ripped_set],
+            extra_tracks=extra_tracks,
+            extra_vias=extra_vias,
+            extra_cu_geoms=extra_cu_geoms,
+            extra_via_specs=extra_via_specs,
         )
         new_tracks = [s for s in all_w if s[0] in ripped_set]
         new_tracks = simplify_collinear_tracks(new_tracks, new_vias)
@@ -645,6 +995,8 @@ def _reroute_and_verify_ripped_nets(
 
     non_oct_new, _ = audit_octilinear_angles(new_tracks)
     if non_oct_new != 0:
+        return None
+    if not _validate_segments_policy(eb, cfg, new_tracks, new_vias):
         return None
     for v_net, v_x, v_y in new_vias:
         if not txn_checker.ok(v_net, sh.Point(v_x, v_y), tol_mm=0.005):
@@ -671,10 +1023,17 @@ def _ripup_and_heal_trapped_islands(
     max_islands: int = 16,
     stats: Optional[Dict[str, int]] = None,
     failed_island_keys: Optional[Set[Tuple[str, float, float]]] = None,
+    preserved: Optional[PreservedCopper] = None,
 ) -> bool:
     """Stage 3: targeted rip-up & atomic re-route (3a via, 3b same-layer seam, 3c 4-net mini-negotiation)."""
     lid_to_ridx = {klid: idx for idx, klid in enumerate(eb.route_layer_ids)}
     base_w_mm = eb.width_um[0] / 1000.0
+    p_tracks: Sequence[TrackSeg] = preserved.tracks if preserved is not None else ()
+    p_vias: Sequence[ViaPt] = preserved.vias if preserved is not None else ()
+    p_arcs: Sequence[Tuple[str, int, sh.Geometry]] = preserved.arc_polys if preserved is not None else ()
+    p_vspecs: Sequence[Tuple[str, float, float, float, float, Optional[Set[int]]]] = (
+        preserved.via_specs if preserved is not None else ()
+    )
     healed_any = False
     attempts = 0
 
@@ -714,7 +1073,7 @@ def _ripup_and_heal_trapped_islands(
             break
         if net_nm not in eb.net_ids:
             continue
-        cu_items, comp_list = build_copper_components(b_ref, eb, net_nm, vias=vias)
+        cu_items, comp_list = build_copper_components(b_ref, eb, net_nm, vias=list(vias) + list(p_vias))
         if len(comp_list) < 2:
             continue
 
@@ -757,8 +1116,8 @@ def _ripup_and_heal_trapped_islands(
                 sub_layers,
                 main_by_layer,
                 eb,
-                tracks,
-                vias,
+                list(tracks) + list(p_tracks),
+                list(vias) + list(p_vias),
                 protected_nets=sorted(protected_nets),
                 board=b_ref,
                 max_search_dist_mm=1.4,
@@ -768,7 +1127,13 @@ def _ripup_and_heal_trapped_islands(
                 ripped_set = set(blockers)
                 rem_tracks = [t for t in tracks if t[0] not in ripped_set] if ripped_set else list(tracks)
                 rem_vias = [v for v in vias if v[0] not in ripped_set] if ripped_set else list(vias)
-                txn_checker = ExactViaChecker.from_copper(eb, rem_tracks, rem_vias)
+                txn_checker = ExactViaChecker.from_copper(
+                    eb,
+                    rem_tracks + list(p_tracks),
+                    rem_vias,
+                    extra_cu_geoms=p_arcs,
+                    extra_via_specs=p_vspecs,
+                )
                 if not txn_checker.ok(net_nm, sh.Point(vx, vy), tol_mm=0.005):
                     continue
                 tie_stub = _pick_tie_stub(txn_checker, net_nm, sub_by_layer, sub_layers, vx, vy)
@@ -798,6 +1163,7 @@ def _ripup_and_heal_trapped_islands(
 
                 rerouted = _reroute_and_verify_ripped_nets(
                     eb, cfg, lcosts, track_keepouts, rem_tracks, rem_vias, txn_checker, blockers,
+                    extra_tracks=p_tracks, extra_vias=p_vias, extra_cu_geoms=p_arcs, extra_via_specs=p_vspecs,
                 )
                 if rerouted is None:
                     print(
@@ -831,8 +1197,8 @@ def _ripup_and_heal_trapped_islands(
                 sub_by_layer,
                 main_by_layer,
                 eb,
-                tracks,
-                vias,
+                list(tracks) + list(p_tracks),
+                list(vias) + list(p_vias),
                 protected_nets=sorted(protected_nets),
                 max_seam_dist_mm=3.5,
                 max_blocking_nets=3,
@@ -842,7 +1208,13 @@ def _ripup_and_heal_trapped_islands(
                 ripped_set = set(blockers)
                 rem_tracks = [t for t in tracks if t[0] not in ripped_set] if ripped_set else list(tracks)
                 rem_vias = [v for v in vias if v[0] not in ripped_set] if ripped_set else list(vias)
-                txn_checker = ExactViaChecker.from_copper(eb, rem_tracks, rem_vias)
+                txn_checker = ExactViaChecker.from_copper(
+                    eb,
+                    rem_tracks + list(p_tracks),
+                    rem_vias,
+                    extra_cu_geoms=p_arcs,
+                    extra_via_specs=p_vspecs,
+                )
                 if not all(txn_checker.segment_ok(net_nm, rli_s, a, b_, base_w_mm, tol_mm=0.005) for a, b_ in legs):
                     continue
                 for a_pt, b_pt in legs:
@@ -866,6 +1238,7 @@ def _ripup_and_heal_trapped_islands(
 
                 rerouted = _reroute_and_verify_ripped_nets(
                     eb, cfg, lcosts, track_keepouts, rem_tracks, rem_vias, txn_checker, blockers,
+                    extra_tracks=p_tracks, extra_vias=p_vias, extra_cu_geoms=p_arcs, extra_via_specs=p_vspecs,
                 )
                 if rerouted is None:
                     continue
@@ -915,12 +1288,18 @@ def _ripup_and_heal_trapped_islands(
                 ripped_set = set(rip_nets)
                 rem_tracks = [t for t in tracks if t[0] not in ripped_set]
                 rem_vias = [v for v in vias if v[0] not in ripped_set]
-                txn_checker = ExactViaChecker.from_copper(eb, rem_tracks, rem_vias)
+                txn_checker = ExactViaChecker.from_copper(
+                    eb,
+                    rem_tracks + list(p_tracks),
+                    rem_vias,
+                    extra_cu_geoms=p_arcs,
+                    extra_via_specs=p_vspecs,
+                )
 
                 bridged_in_cleared = False
                 # (i) Direct opposite-layer via in cleared space
                 free_vias = find_blocking_candidates_for_island(
-                    net_nm, sub_geom, sub_layers, main_by_layer, eb, rem_tracks, rem_vias,
+                    net_nm, sub_geom, sub_layers, main_by_layer, eb, rem_tracks + list(p_tracks), rem_vias + list(p_vias),
                     protected_nets=sorted(protected_nets), max_search_dist_mm=1.6,
                     max_blocking_nets=0, max_results=3,
                 )
@@ -941,7 +1320,7 @@ def _ripup_and_heal_trapped_islands(
                 # (ii) Direct same-layer seam bridge in cleared space
                 if not bridged_in_cleared:
                     free_seams = find_same_layer_seam_candidates(
-                        net_nm, sub_by_layer, main_by_layer, eb, rem_tracks, rem_vias,
+                        net_nm, sub_by_layer, main_by_layer, eb, rem_tracks + list(p_tracks), rem_vias + list(p_vias),
                         protected_nets=sorted(protected_nets), max_seam_dist_mm=4.0,
                         max_blocking_nets=0, max_results=3,
                     )
@@ -976,6 +1355,7 @@ def _ripup_and_heal_trapped_islands(
                 rerouted = _reroute_and_verify_ripped_nets(
                     eb, cfg, lcosts, track_keepouts, rem_tracks, rem_vias, txn_checker, rip_nets,
                     max_rip_iters=28,
+                    extra_tracks=p_tracks, extra_vias=p_vias, extra_cu_geoms=p_arcs, extra_via_specs=p_vspecs,
                 )
                 if rerouted is None:
                     print(
@@ -1014,14 +1394,18 @@ def route_inmem(
     preseeded_tracks: Sequence[TrackSeg] = (),
     preseeded_vias: Sequence[ViaPt] = (),
     preseeded_net_names: Optional[Set[str]] = None,
+    fixed_copper_tracks: Sequence[TrackSeg] = (),
+    fixed_copper_vias: Sequence[ViaPt] = (),
+    fixed_copper_arcs: Sequence[Tuple[str, int, sh.Geometry]] = (),
+    fixed_copper_via_specs: Sequence[Tuple[str, float, float, float, float, Optional[Set[int]]]] = (),
     phys_guide: Optional[PhysarumGuide] = None,
     on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
     cancel_event: Optional[Any] = None,
 ) -> InMemRouteResult:
     """Pure KiCad-independent in-memory routing pipeline returning `InMemRouteResult`.
 
-    Honors `cfg.ignore_nets`, `cfg.include_nets`, cooperative `cancel_event`, `on_progress`,
-    and emits structured `UnroutedNetFailure` entries.
+    Honors `cfg.ignore_nets`, `cfg.include_nets`, `cfg.ignore_net_classes`, hard width/layer
+    contracts, cooperative `cancel_event`, `on_progress`, and emits structured `UnroutedNetFailure` entries.
     """
     raw_cfg = (cfg or RouteConfig()).validate()
     eff_cfg = auto_configure_board(eb, raw_cfg)
@@ -1030,7 +1414,9 @@ def route_inmem(
     all_layers_mask = (1 << L) - 1
     lcosts = default_layer_costs(L, eff_cfg)
     preseeded_set: Set[str] = set(preseeded_net_names or ())
+    eligible_nets: Set[str] = compute_eligible_nets(eb, eff_cfg)
     failures: List[UnroutedNetFailure] = []
+    has_policy_failure = False
 
     for fb_pad in eb.pin_node_fallbacks:
         pinfo = eb.pads.get(fb_pad)
@@ -1069,26 +1455,67 @@ def route_inmem(
             n_iters=eff_cfg.physarum_iters,
             gamma=eff_cfg.physarum_gamma,
             remote_url=eff_cfg.physarum_remote,
+            eligible_nets=eligible_nets,
         )
 
     def net_allowed(nn: str) -> bool:
-        if eff_cfg.ignore_nets and _net_in_filter(nn, eff_cfg.ignore_nets):
-            return False
-        if eff_cfg.include_nets is not None and not _net_in_filter(nn, eff_cfg.include_nets):
-            return False
-        return True
+        return nn in eligible_nets
 
-    direct_jobs: List[Tuple[str, str, int, int, int, int, str, str]] = []
+    all_existing_tracks: List[TrackSeg] = list(preseeded_tracks) + list(fixed_copper_tracks)
+    all_existing_vias: List[ViaPt] = list(preseeded_vias) + list(fixed_copper_vias)
+
+    # Tuple: (jkey, net_name, node_a, node_b, base_w, wide_w, lmask, fallback_lmask, ka, kb)
+    direct_jobs: List[Tuple[str, str, int, int, int, int, int, int, str, str]] = []
     for d_idx, (dname, ka, kb, w_mm) in enumerate(eff_cfg.direct_returns):
+        if ka in eb.pads and kb in eb.pads:
+            net_a = eb.pads[ka].net
+            net_b = eb.pads[kb].net
+            if not net_a or net_a != net_b:
+                raise ValueError(
+                    f"direct_returns entry {dname!r} connects pads on different nets: "
+                    f"{ka} ({net_a!r}) vs {kb} ({net_b!r})"
+                )
         if ka in eb.pin_nodes and kb in eb.pin_nodes:
             nid_net = eb.pads[ka].net
             if not net_allowed(nid_net):
                 continue
-            wi = max((i for i, w in enumerate(eb.width_um) if w <= round(w_mm * 1000) + 15), default=0)
+            bw_pol, _ww_pol, lmask_pol, _min_w_pol, locked_rli_pol, pol_err = _resolve_net_policy(eb, nid_net, eff_cfg)
+            if pol_err is not None:
+                has_policy_failure = True
+                failures.append(UnroutedNetFailure(
+                    net_name=nid_net,
+                    failure_type="constraint_unsatisfied",
+                    category="RULES",
+                    retryable=False,
+                    permanent_blocker=True,
+                    description=pol_err,
+                ))
+                continue
             li_a = eb.pin_nodes[ka][0] // N
             li_b = eb.pin_nodes[kb][0] // N
-            lmask_d = (1 << li_a) if li_a == li_b else all_layers_mask
-            direct_jobs.append((f"ret:{d_idx}:{dname}", nid_net, eb.pin_nodes[ka][0], eb.pin_nodes[kb][0], wi, lmask_d, ka, kb))
+            if locked_rli_pol is not None and (li_a != locked_rli_pol or li_b != locked_rli_pol):
+                has_policy_failure = True
+                failures.append(UnroutedNetFailure(
+                    net_name=nid_net,
+                    failure_type="constraint_unsatisfied",
+                    category="RULES",
+                    retryable=False,
+                    permanent_blocker=True,
+                    description=f"Direct return {dname!r} endpoints ({ka}, {kb}) are not on locked layer {eb.route_layers[locked_rli_pol]}",
+                ))
+                continue
+            wi_cand = max((i for i, w in enumerate(eb.width_um) if w <= round(w_mm * 1000) + 15), default=bw_pol)
+            wi = max(bw_pol, wi_cand)
+            if locked_rli_pol is not None:
+                lmask_d = lmask_pol
+                fallback_lmask_d = lmask_pol
+            else:
+                lmask_d = (1 << li_a) if li_a == li_b else all_layers_mask
+                fallback_lmask_d = all_layers_mask
+            direct_jobs.append((
+                f"ret:{d_idx}:{dname}", nid_net, eb.pin_nodes[ka][0], eb.pin_nodes[kb][0],
+                bw_pol, wi, lmask_d, fallback_lmask_d, ka, kb,
+            ))
 
     dedicated_plane_nets = sorted(
         nn for nn, ls in eb.plane_nets.items()
@@ -1096,9 +1523,19 @@ def route_inmem(
     )
     plane_jobs: Dict[str, Tuple[str, List[str]]] = {}
     for pnet in dedicated_plane_nets:
-        if pnet not in eb.net_ids or pnet in preseeded_set:
+        if pnet not in eb.net_ids:
             continue
-        smd_pads = [pk for pk in eb.net_pads.get(pnet, ()) if not eb.pads[pk].is_pth and pk in eb.pin_nodes]
+        all_smd_pads = [pk for pk in eb.net_pads.get(pnet, ()) if not eb.pads[pk].is_pth and pk in eb.pin_nodes]
+        already_dropped = _smd_pads_connected_to_plane_via(
+            eb,
+            pnet,
+            all_smd_pads,
+            all_existing_tracks,
+            all_existing_vias,
+            fixed_copper_arcs,
+            fixed_copper_via_specs,
+        )
+        smd_pads = [pk for pk in all_smd_pads if pk not in already_dropped]
         used_p: Set[str] = set()
         cid = 0
         for pk in smd_pads:
@@ -1116,22 +1553,76 @@ def route_inmem(
             plane_jobs[f"drop:{pnet}#{cid}"] = (pnet, cluster)
             cid += 1
 
-    skip_tree_nets = set(dedicated_plane_nets) | preseeded_set
+    skip_tree_nets = set(dedicated_plane_nets)
     for pn in eb.pour_nets:
         if is_ground_net(pn):
             skip_tree_nets.add(pn)
 
-    tree_nets = [
+    candidate_tree_nets = [
         nn for nn, pks in eb.net_pads.items()
         if nn not in skip_tree_nets and len(pks) >= 2 and net_allowed(nn)
     ]
+    tree_nets: List[str] = []
+    tree_comp_seqs: Dict[str, List[List[str]]] = {}
+    tree_policies: Dict[str, Tuple[int, int, int, Optional[float], Optional[int]]] = {}
+    for nn in candidate_tree_nets:
+        pks_valid = [pk for pk in eb.net_pads[nn] if pk in eb.pin_nodes]
+        if len(pks_valid) < 2:
+            continue
+        comps = _unconnected_pad_components(
+            eb,
+            nn,
+            pks_valid,
+            all_existing_tracks,
+            all_existing_vias,
+            fixed_copper_arcs,
+            fixed_copper_via_specs,
+        )
+        if len(comps) <= 1:
+            # All pads on this net are already electrically connected by preserved/preseeded copper
+            continue
+        bw_n, ww_n, lmask_n, min_w_n, locked_rli_n, pol_err = _resolve_net_policy(eb, nn, eff_cfg)
+        if pol_err is not None:
+            has_policy_failure = True
+            failures.append(UnroutedNetFailure(
+                net_name=nn,
+                failure_type="constraint_unsatisfied",
+                category="RULES",
+                retryable=False,
+                permanent_blocker=True,
+                description=pol_err,
+            ))
+            continue
+        if locked_rli_n is not None:
+            impossible_comp = any(
+                not any((eb.pin_nodes[pk][0] // N) == locked_rli_n for pk in comp)
+                for comp in comps
+            )
+            if impossible_comp:
+                has_policy_failure = True
+                failures.append(UnroutedNetFailure(
+                    net_name=nn,
+                    failure_type="constraint_unsatisfied",
+                    category="RULES",
+                    retryable=False,
+                    permanent_blocker=True,
+                    description=(
+                        f"Net {nn} is locked to {eb.route_layers[locked_rli_n]} but has terminal pad(s) "
+                        f"with no escape node on that layer"
+                    ),
+                ))
+                continue
+        tree_nets.append(nn)
+        tree_comp_seqs[nn] = _order_components_mst(eb, comps)
+        tree_policies[nn] = (bw_n, ww_n, lmask_n, min_w_n, locked_rli_n)
+
     tree_nets.sort(key=lambda nn: (
         0 if lookup_target_width(nn, eff_cfg.target_widths_mm) is not None else 1,
         -(lookup_target_width(nn, eff_cfg.target_widths_mm) or 0.0),
         -len(eb.net_pads[nn]),
         nn,
     ))
-    tree_seqs = {nn: _order_terminals_mst(eb, eb.net_pads[nn]) for nn in tree_nets}
+    tree_seqs = {nn: [pk for comp in tree_comp_seqs[nn] for pk in comp] for nn in tree_nets}
 
     locked_nets = [nn for nn in tree_nets if lookup_target_width(nn, eff_cfg.layer_locked_nets) is not None]
     other_tree = [nn for nn in tree_nets if lookup_target_width(nn, eff_cfg.layer_locked_nets) is None]
@@ -1155,7 +1646,7 @@ def route_inmem(
         if jk in plane_jobs:
             pks_j: Sequence[str] = plane_jobs[jk][1]
         elif jk in direct_map:
-            pks_j = (direct_map[jk][6], direct_map[jk][7])
+            pks_j = (direct_map[jk][8], direct_map[jk][9])
         else:
             pks_j = tree_seqs[jk]
         xs_j = [(eb.pin_nodes[pk][0] % N) % eb.W for pk in pks_j if pk in eb.pin_nodes]
@@ -1171,7 +1662,7 @@ def route_inmem(
     best_routed: Optional[Dict[str, Tuple[np.ndarray, np.ndarray, List[Tuple[List[int], List[int]]], List[int]]]] = None
     best_conflicts = 10**9 if job_order else 0
     best_issues: Dict[str, int] = {}
-    solved_clean = (len(job_order) == 0)
+    solved_clean = (len(job_order) == 0) and (not has_policy_failure)
     cancelled = False
     iters_run = 0
     plane_drop_misses: List[str] = []
@@ -1190,6 +1681,45 @@ def route_inmem(
         via_drill_um=eb.via_drill_um, hole_to_hole_um=eb.hole_to_hole_um,
     ) as kh:
         seen_mask_buf = np.zeros(kh.M, dtype=np.uint8)
+        # Authoritative map of exact `(nodes, widths)` arrays currently painted into `kh` per job (H4)
+        painted_jobs: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+
+        def unpaint_job(jk: str) -> None:
+            prev = painted_jobs.pop(jk, None)
+            if prev is not None:
+                kh.paint(prev[0], prev[1], -1)
+
+        def paint_job(jk: str) -> None:
+            if jk not in routed:
+                unpaint_job(jk)
+                return
+            pts_w = (routed[jk][0], routed[jk][1])
+            if jk in painted_jobs:
+                unpaint_job(jk)
+            kh.paint(pts_w[0], pts_w[1], +1)
+            painted_jobs[jk] = pts_w
+
+        def unpaint_net_peers(jk: str) -> None:
+            for pjk in net_to_jobs[job_net[jk]]:
+                unpaint_job(pjk)
+
+        def paint_net_peers(jk: str) -> None:
+            for pjk in net_to_jobs[job_net[jk]]:
+                if pjk in routed:
+                    paint_job(pjk)
+
+        def _pack_single_branch(p: np.ndarray, w: np.ndarray):
+            if len(p) == 0:
+                return None
+            pl = p.tolist()
+            wl = w.tolist()
+            vs = [a % N for a, b_ in zip(pl, pl[1:]) if (a // N) != (b_ // N)]
+            return (
+                np.asarray(pl + vs, dtype=np.int32),
+                np.asarray(wl + [kh.K] * len(vs), dtype=np.int32),
+                [(pl, wl)],
+                vs,
+            )
 
         def solve_one(jkey: str, present: float, hf: float, via_cost_now: float, use_phys: bool = True):
             if jkey in plane_jobs:
@@ -1230,47 +1760,55 @@ def route_inmem(
                 )
 
             if jkey in direct_map:
-                _, nn, na, nb, bw, lmask, _, _ = direct_map[jkey]
+                _, nn, na, nb, bw_d, ww_d, lmask, _, _, _ = direct_map[jkey]
                 p, w = kh.route_branch(
-                    eb.net_ids[nn], np.array([na], np.int32), nb, 0, bw, lmask,
+                    eb.net_ids[nn], np.array([na], np.int32), nb, bw_d, ww_d, lmask,
                     present, lcosts, hf, via_cost_now, np.empty(0, np.int32),
                 )
-                return None if len(p) == 0 else (p, w, [(p.tolist(), w.tolist())], [])
+                return _pack_single_branch(p, w)
 
             nid = eb.net_ids[jkey]
-            seq = tree_seqs[jkey]
-            bw, ww = _select_width_classes(eb, jkey, eff_cfg.target_widths_mm, eff_cfg.min_widths_mm)
-            lock_ln = lookup_target_width(jkey, eff_cfg.layer_locked_nets)
-            lmask_net = (1 << eb.route_layers.index(lock_ln)) if (lock_ln is not None and lock_ln in eb.route_layers) else all_layers_mask
-            sources = [eb.pin_nodes[seq[0]][0]]
+            comps = tree_comp_seqs[jkey]
+            bw, ww, lmask_net, _min_w_n, locked_rli = tree_policies[jkey]
+            sources = [
+                eb.pin_nodes[pk][0]
+                for pk in comps[0]
+                if pk in eb.pin_nodes and (locked_rli is None or (eb.pin_nodes[pk][0] // N) == locked_rli)
+            ]
+            if not sources:
+                return None
             own_vias: List[int] = []
             paths, all_pts, all_ws = [], [], []
             pcost = get_phys_cost(jkey) if (eff_cfg.use_physarum and use_phys) else None
-            for pk in seq[1:]:
-                goal = eb.pin_nodes[pk][0]
-                if goal in sources:
+            for comp in comps[1:]:
+                cand_goals = [
+                    eb.pin_nodes[pk][0]
+                    for pk in comp
+                    if pk in eb.pin_nodes and (locked_rli is None or (eb.pin_nodes[pk][0] // N) == locked_rli)
+                ]
+                if not cand_goals:
+                    return None
+                if any(g in sources for g in cand_goals):
+                    sources.extend(cand_goals)
                     continue
+                # Pick the pad in `comp` closest to already-connected sources
+                goal = cand_goals[0]
+                if len(cand_goals) > 1:
+                    src_xys = [node_to_layer_xy(eb, s)[1:] for s in sources[:32]]
+                    goal = min(
+                        cand_goals,
+                        key=lambda g: min(math.dist(node_to_layer_xy(eb, g)[1:], xy) for xy in src_xys),
+                    )
                 p, w = kh.route_branch(
                     nid, np.asarray(sources, np.int32), goal, bw, ww, lmask_net,
                     present, lcosts, hf, via_cost_now, np.asarray(own_vias, np.int32),
                     turn_cost=eff_cfg.turn_cost, phys_cost=pcost,
                 )
-                if len(p) == 0 and bw > 0:
-                    p, w = kh.route_branch(
-                        nid, np.asarray(sources, np.int32), goal, 0, ww, lmask_net,
-                        present, lcosts, hf, via_cost_now, np.asarray(own_vias, np.int32),
-                        turn_cost=eff_cfg.turn_cost, phys_cost=pcost,
-                    )
-                if len(p) == 0 and lmask_net != all_layers_mask:
-                    p, w = kh.route_branch(
-                        nid, np.asarray(sources, np.int32), goal, 0, ww, all_layers_mask,
-                        present, lcosts, hf, via_cost_now, np.asarray(own_vias, np.int32),
-                        turn_cost=eff_cfg.turn_cost, phys_cost=pcost,
-                    )
                 if len(p) == 0:
                     return None
                 pl, wl = p.tolist(), w.tolist()
                 sources.extend(pl)
+                sources.extend(cand_goals)
                 if len(pl) > 1:
                     paths.append((pl, wl))
                     all_pts.extend(pl)
@@ -1284,16 +1822,6 @@ def route_inmem(
                 paths,
                 own_vias,
             )
-
-        def unpaint_net_peers(jk: str) -> None:
-            for pjk in net_to_jobs[job_net[jk]]:
-                if pjk in routed:
-                    kh.paint(routed[pjk][0], routed[pjk][1], -1)
-
-        def paint_net_peers(jk: str) -> None:
-            for pjk in net_to_jobs[job_net[jk]]:
-                if pjk in routed:
-                    kh.paint(routed[pjk][0], routed[pjk][1], +1)
 
         def _job_grid_bbox(jk: str) -> Tuple[int, int, int, int]:
             if jk in routed and len(routed[jk][0]) > 0:
@@ -1348,22 +1876,21 @@ def route_inmem(
                     active = list(escape_bad) + list(escape_nbrs)
                     escape_bad = []
                     escape_nbrs = []
-                    # Unpaint the ENTIRE trapped cluster + neighbors simultaneously so nets can swap corridors!
-                    unpainted_jobs: Set[str] = set()
+                    # Unpaint the ENTIRE trapped cluster + neighbors simultaneously (zero double-unpaint via painted_jobs)
                     for ejk in active:
                         if ejk in plane_jobs:
-                            if ejk in routed and ejk not in unpainted_jobs:
-                                kh.paint(routed[ejk][0], routed[ejk][1], -1)
-                                unpainted_jobs.add(ejk)
+                            unpaint_job(ejk)
                         else:
-                            for pjk in net_to_jobs[job_net[ejk]]:
-                                if pjk in routed and pjk not in unpainted_jobs:
-                                    kh.paint(routed[pjk][0], routed[pjk][1], -1)
-                                    unpainted_jobs.add(pjk)
+                            unpaint_net_peers(ejk)
                     for jk in active:
                         if _is_cancelled(cancel_event):
                             cancelled = True
                             break
+                        # Ensure jk (and same-net peers for non-plane jobs) are unpainted before replacing/solving
+                        if jk in plane_jobs:
+                            unpaint_job(jk)
+                        else:
+                            unpaint_net_peers(jk)
                         res = solve_one(jk, present, 1.25, via_cost_now, use_phys=False)
                         if res is None:
                             res = solve_one(jk, max(8.0, present * 0.5), 1.35, via_cost_now, use_phys=False)
@@ -1371,17 +1898,13 @@ def route_inmem(
                             routed[jk] = res
                         if jk in plane_jobs:
                             if jk in routed:
-                                kh.paint(routed[jk][0], routed[jk][1], +1)
-                                unpainted_jobs.discard(jk)
+                                paint_job(jk)
                         else:
-                            for pjk in net_to_jobs[job_net[jk]]:
-                                if pjk in routed and (pjk == jk or pjk in unpainted_jobs):
-                                    kh.paint(routed[pjk][0], routed[pjk][1], +1)
-                                    unpainted_jobs.discard(pjk)
-                    # Repaint any peer job still unpainted on cancellation/skip
-                    for pjk in list(unpainted_jobs):
-                        if pjk in routed:
-                            kh.paint(routed[pjk][0], routed[pjk][1], +1)
+                            paint_net_peers(jk)
+                    # Guarantee every routed job is painted exactly once (even after cancellation/skip)
+                    for rjk in routed:
+                        if rjk not in painted_jobs:
+                            paint_job(rjk)
                 else:
                     if it > 0:
                         rng.shuffle(active)
@@ -1391,13 +1914,12 @@ def route_inmem(
                             cancelled = True
                             break
                         if jk in plane_jobs:
-                            if jk in routed:
-                                kh.paint(routed[jk][0], routed[jk][1], -1)
+                            unpaint_job(jk)
                         else:
                             unpaint_net_peers(jk)
                         if (not force_reshuffle) and jk in routed and kh.conflicts(routed[jk][0], routed[jk][1], 0.0) == 0:
                             if jk in plane_jobs:
-                                kh.paint(routed[jk][0], routed[jk][1], +1)
+                                paint_job(jk)
                             else:
                                 paint_net_peers(jk)
                             continue
@@ -1408,25 +1930,23 @@ def route_inmem(
                         if res is None:
                             res = solve_one(jk, present, hf_now, via_cost_now, use_phys=use_phys_now)
                         if res is None and jk in direct_map:
-                            _, nn, na, nb, bw, _, _, _ = direct_map[jk]
-                            p, w = kh.route_branch(
-                                eb.net_ids[nn], np.array([na], np.int32), nb, 0, bw,
-                                all_layers_mask, present, lcosts, 1.25, via_cost_now, np.empty(0, np.int32),
-                            )
-                            if len(p) > 0:
-                                pl = p.tolist()
-                                vs = [a % N for a, b_ in zip(pl, pl[1:]) if (a // N) != (b_ // N)]
-                                res = (np.asarray(pl + vs, np.int32), np.asarray(w.tolist() + [kh.K] * len(vs), np.int32), [(pl, w.tolist())], vs)
+                            _, nn, na, nb, bw_d, ww_d, lmask_d, fb_lmask_d, _, _ = direct_map[jk]
+                            if fb_lmask_d != lmask_d:
+                                p, w = kh.route_branch(
+                                    eb.net_ids[nn], np.array([na], np.int32), nb, bw_d, ww_d,
+                                    fb_lmask_d, present, lcosts, 1.25, via_cost_now, np.empty(0, np.int32),
+                                )
+                                res = _pack_single_branch(p, w)
                         if res is None:
                             if jk in plane_jobs:
                                 if jk in routed:
-                                    kh.paint(routed[jk][0], routed[jk][1], +1)
+                                    paint_job(jk)
                             else:
                                 paint_net_peers(jk)
                             continue
                         routed[jk] = res
                         if jk in plane_jobs:
-                            kh.paint(routed[jk][0], routed[jk][1], +1)
+                            paint_job(jk)
                         else:
                             paint_net_peers(jk)
                 if cancelled:
@@ -1437,8 +1957,7 @@ def route_inmem(
                 hist_inc = 0.85 + 0.08 * min(it, 15)
                 for _nn, pjks in net_to_jobs.items():
                     for pjk in pjks:
-                        if pjk in routed:
-                            kh.paint(routed[pjk][0], routed[pjk][1], -1)
+                        unpaint_job(pjk)
                     for pjk in pjks:
                         if pjk not in routed:
                             issues[pjk] = 100
@@ -1448,7 +1967,7 @@ def route_inmem(
                                 issues[pjk] = c
                     for pjk in pjks:
                         if pjk in routed:
-                            kh.paint(routed[pjk][0], routed[pjk][1], +1)
+                            paint_job(pjk)
                 tot_c = sum(issues.values())
                 if tot_c < best_conflicts:
                     best_conflicts = tot_c
@@ -1473,7 +1992,7 @@ def route_inmem(
                     )
                 active = list(issues.keys())
                 if not issues:
-                    solved_clean = True
+                    solved_clean = not has_policy_failure
                     break
 
                 # Plateau deadlock escape: rip up conflicting nets + 2-3 nearest spatial neighbors simultaneously
@@ -1547,19 +2066,24 @@ def route_inmem(
 
         emitted_stubs: Set[str] = set()
         for jk, (_, _, paths, own_v) in chosen_routed.items():
+            used_nodes_j: Set[int] = {nd for pl, _wl in paths for nd in pl}
             if jk in plane_jobs:
                 nn, smd_pads = plane_jobs[jk]
                 stub_w_mm = eb.width_um[0] / 1000.0
                 stub_pks: Sequence[str] = smd_pads
             elif jk in direct_map:
-                _, nn, _, _, bw, _, ka, kb = direct_map[jk]
-                stub_w_mm = eb.width_um[bw] / 1000.0
+                _, nn, _, _, bw_d, ww_d, _, _, ka, kb = direct_map[jk]
+                stub_w_mm = eb.width_um[max(bw_d, ww_d)] / 1000.0
                 stub_pks = (ka, kb)
             else:
                 nn = jk
-                bw_st, _ = _select_width_classes(eb, nn, eff_cfg.target_widths_mm, eff_cfg.min_widths_mm)
+                bw_st = tree_policies[jk][0]
                 stub_w_mm = eb.width_um[bw_st] / 1000.0
-                stub_pks = tree_seqs[jk]
+                # Emit stubs for single-pad components or any pad whose pin_node was actually reached
+                stub_pks = [
+                    pk for comp in tree_comp_seqs[jk] for pk in comp
+                    if len(comp) == 1 or eb.pin_nodes[pk][0] in used_nodes_j
+                ]
             for pk in stub_pks:
                 if pk not in emitted_stubs:
                     emitted_stubs.add(pk)
@@ -1582,7 +2106,15 @@ def route_inmem(
     if not cancelled:
         t_w = time.perf_counter()
         tracks, widened_cnt = widen_tracks_continuous(
-            eb, tracks, vias, eff_cfg.target_widths_mm, protect_nets=tuple(preseeded_set),
+            eb,
+            tracks,
+            vias,
+            eff_cfg.target_widths_mm,
+            protect_nets=tuple(preseeded_set),
+            extra_tracks=fixed_copper_tracks,
+            extra_vias=fixed_copper_vias if not fixed_copper_via_specs else (),
+            extra_cu_geoms=fixed_copper_arcs,
+            extra_via_specs=fixed_copper_via_specs,
         )
         tracks = simplify_collinear_tracks(tracks, vias)
         widen_s = time.perf_counter() - t_w
@@ -1590,30 +2122,88 @@ def route_inmem(
         t_st = time.perf_counter()
         track_keepouts = _collect_track_keepouts(eb)
         if eff_cfg.enforce_octilinear:
-            tracks, _ = enforce_octilinear_tracks(eb, tracks, vias=vias, rule_polys=track_keepouts)
+            tracks, _ = enforce_octilinear_tracks(
+                eb,
+                tracks,
+                vias=vias,
+                rule_polys=track_keepouts,
+                extra_tracks=fixed_copper_tracks,
+                extra_vias=fixed_copper_vias if not fixed_copper_via_specs else (),
+                extra_cu_geoms=fixed_copper_arcs,
+                extra_via_specs=fixed_copper_via_specs,
+            )
         if eff_cfg.straighten_octilinear:
             tracks, straighten_stats = straighten_octilinear_chains(
-                eb, tracks, vias, track_keepouts, max_passes=3, preseed_donor_nets=tuple(preseeded_set),
+                eb,
+                tracks,
+                vias,
+                track_keepouts,
+                max_passes=3,
+                preseed_donor_nets=tuple(preseeded_set),
+                extra_tracks=fixed_copper_tracks,
+                extra_vias=fixed_copper_vias if not fixed_copper_via_specs else (),
+                extra_cu_geoms=fixed_copper_arcs,
+                extra_via_specs=fixed_copper_via_specs,
             )
             tracks = simplify_collinear_tracks(tracks, vias)
             if eff_cfg.enforce_octilinear:
-                tracks, _ = enforce_octilinear_tracks(eb, tracks, vias=vias, rule_polys=track_keepouts)
+                tracks, _ = enforce_octilinear_tracks(
+                    eb,
+                    tracks,
+                    vias=vias,
+                    rule_polys=track_keepouts,
+                    extra_tracks=fixed_copper_tracks,
+                    extra_vias=fixed_copper_vias if not fixed_copper_via_specs else (),
+                    extra_cu_geoms=fixed_copper_arcs,
+                    extra_via_specs=fixed_copper_via_specs,
+                )
         straighten_s = time.perf_counter() - t_st
 
-        # Place local low-inductance GND return vias (<= 2.0 mm from IC/bypass caps) + general GND stitch vias
-        # against FINAL widened + straightened copper using fast via-only stamping!
-        gnd_net_id = next((nid for nm, nid in eb.net_ids.items() if is_ground_net(nm)), 0)
-        if gnd_net_id > 0 and any(is_ground_net(pn) for pn in eb.pour_nets):
-            with rebuild_kh_with_copper(eb, tracks, vias, widths_to_stamp=()) as kh_stitch:
+        # Place local return vias + pour stitching vias strictly per exact eligible pour/plane net (B7)
+        local_ret_nets = sorted(
+            nm for nm in (eb.pour_nets | set(eb.plane_nets.keys()))
+            if nm in eligible_nets and nm in eb.net_ids and is_ground_net(nm)
+        )
+        stitch_pour_nets = sorted(
+            nm for nm in eb.pour_nets
+            if nm in eligible_nets and nm in eb.net_ids and is_ground_net(nm)
+        )
+        if local_ret_nets or stitch_pour_nets:
+            all_stitch_tracks = list(tracks) + list(fixed_copper_tracks)
+            all_stitch_vias = list(vias) + list(fixed_copper_vias)
+            with rebuild_kh_with_copper(
+                eb,
+                all_stitch_tracks,
+                vias,
+                widths_to_stamp=(),
+                extra_cu_geoms=fixed_copper_arcs,
+                extra_via_specs=fixed_copper_via_specs,
+            ) as kh_stitch:
                 if eff_cfg.auto_config:
-                    local_gnd_vias = place_local_gnd_return_vias(
-                        eb, kh_stitch, gnd_net_id, vias, existing_tracks=tracks, max_dist_mm=2.0,
+                    for pnm in local_ret_nets:
+                        added_loc = place_local_gnd_return_vias(
+                            eb,
+                            kh_stitch,
+                            eb.net_ids[pnm],
+                            all_stitch_vias,
+                            existing_tracks=all_stitch_tracks,
+                            max_dist_mm=2.0,
+                        )
+                        local_gnd_vias.extend(added_loc)
+                        vias.extend(added_loc)
+                        all_stitch_vias.extend(added_loc)
+                for pnm in stitch_pour_nets:
+                    added_st = place_gnd_stitching_vias(
+                        eb,
+                        kh_stitch,
+                        eb.net_ids[pnm],
+                        all_stitch_vias,
+                        existing_tracks=all_stitch_tracks,
+                        pitch_mm=2.8 if L == 2 else 3.2,
                     )
-                    vias.extend(local_gnd_vias)
-                gnd_stitch = place_gnd_stitching_vias(
-                    eb, kh_stitch, gnd_net_id, vias, existing_tracks=tracks, pitch_mm=2.8 if L == 2 else 3.2,
-                )
-                vias.extend(gnd_stitch)
+                    gnd_stitch.extend(added_st)
+                    vias.extend(added_st)
+                    all_stitch_vias.extend(added_st)
 
     non_oct_segs, max_ang_err_deg = audit_octilinear_angles(tracks)
     return InMemRouteResult(
@@ -1622,10 +2212,10 @@ def route_inmem(
         route_layers=list(eb.route_layers),
         via_od_mm=eb.via_od_um / 1000.0,
         via_drill_mm=eb.via_drill_um / 1000.0,
-        converged=(solved_clean and not cancelled),
+        converged=(solved_clean and not cancelled and not has_policy_failure),
         cancelled=cancelled,
         iterations=iters_run,
-        remaining_conflicts=0 if solved_clean else int(best_conflicts),
+        remaining_conflicts=0 if (solved_clean and not has_policy_failure) else int(best_conflicts),
         unrouted_net_failures=failures,
         physarum_backend=phys_guide.backend if phys_guide is not None else "off",
         physarum_fallback_reason=phys_guide.fallback_reason if phys_guide is not None else None,
@@ -1647,6 +2237,35 @@ def route_inmem(
     )
 
 
+def _is_same_or_within(child: Path, parent: Path) -> bool:
+    """Return True iff resolved `child` equals `parent` or resides inside `parent`."""
+    try:
+        child.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def _copy_project_dir_safe(src_dir: Path, dst_dir: Path) -> None:
+    """Copy a KiCad project directory into `dst_dir` without following symlinks escaping `src_dir`."""
+    src_root = src_dir.resolve(strict=True)
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for dirpath, dirnames, filenames in os.walk(src_root, followlinks=False):
+        cur_src = Path(dirpath)
+        rel = cur_src.relative_to(src_root)
+        cur_dst = dst_dir / rel
+        cur_dst.mkdir(parents=True, exist_ok=True)
+        for dname in list(dirnames):
+            cand = cur_src / dname
+            if cand.is_symlink():
+                raise ValueError(f"Refusing to follow symlink directory inside project input: {cand}")
+        for fname in filenames:
+            cand = cur_src / fname
+            if cand.is_symlink():
+                raise ValueError(f"Refusing to follow symlink file inside project input: {cand}")
+            shutil.copy2(cand, cur_dst / fname)
+
+
 def route_board(
     in_project_or_pcb: Path,
     out_dir: Path,
@@ -1656,484 +2275,669 @@ def route_board(
     on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
     cancel_event: Optional[Any] = None,
 ) -> Dict:
-    """Full end-to-end C-accelerated negotiated routing pipeline on a disposable copy."""
+    """Full end-to-end C-accelerated negotiated routing pipeline on a staged disposable copy."""
     raw_cfg = (cfg or RouteConfig()).validate()
     t0 = time.perf_counter()
-    in_path = Path(in_project_or_pcb).resolve()
-    out_dir = Path(out_dir).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Validate inputs, donor, and destination containment BEFORE creating or removing any directory (B1)
+    raw_in = Path(in_project_or_pcb)
+    if not raw_in.exists():
+        raise FileNotFoundError(f"Input project or board not found: {raw_in}")
+    in_path = raw_in.resolve(strict=True)
+    if in_path.is_dir():
+        in_pcbs = sorted(in_path.glob("*.kicad_pcb"))
+        if len(in_pcbs) != 1:
+            raise ValueError(f"Expected 1 .kicad_pcb in {in_path}, got {in_pcbs}")
+    elif not in_path.is_file():
+        raise ValueError(f"Expected a .kicad_pcb file or project directory, got {in_path}")
+
+    donor_resolved: Optional[Path] = None
+    if donor_pcb is not None:
+        raw_donor = Path(donor_pcb)
+        if not raw_donor.exists():
+            raise FileNotFoundError(f"Donor board not found: {raw_donor}")
+        donor_resolved = raw_donor.resolve(strict=True)
+        if not donor_resolved.is_file():
+            raise ValueError(f"Donor path must be a .kicad_pcb file, got {donor_resolved}")
+
+    raw_out = Path(out_dir)
+    if raw_out.is_symlink():
+        raise ValueError(f"Refusing to write into symlink output directory: {raw_out}")
+    if (raw_out / "project").is_symlink():
+        raise ValueError(f"Refusing to replace symlink directory: {raw_out / 'project'}")
+    out_dir = raw_out.resolve()
     proj_dir = out_dir / "project"
     if proj_dir.is_symlink():
-        raise ValueError(f"Refusing to remove symlink directory: {proj_dir}")
-    if proj_dir.exists():
-        shutil.rmtree(proj_dir)
+        raise ValueError(f"Refusing to replace symlink directory: {proj_dir}")
+    if _is_same_or_within(in_path, proj_dir):
+        raise ValueError(f"Refusing to overwrite input {in_path} inside output project directory {proj_dir}")
+    if donor_resolved is not None and _is_same_or_within(donor_resolved, proj_dir):
+        raise ValueError(f"Refusing to overwrite donor {donor_resolved} inside output project directory {proj_dir}")
+    if in_path.is_dir() and (_is_same_or_within(out_dir, in_path) or _is_same_or_within(proj_dir, in_path)):
+        raise ValueError(f"Output directory {out_dir} cannot be inside input project directory {in_path}")
 
-    if in_path.is_dir():
-        shutil.copytree(in_path, proj_dir)
-        pcbs = sorted(proj_dir.glob("*.kicad_pcb"))
-        if len(pcbs) != 1:
-            raise ValueError(f"Expected 1 .kicad_pcb in {proj_dir}, got {pcbs}")
-        pcb_path = pcbs[0]
-    else:
-        pcb_path = copy_kicad_sidecars(
-            in_path,
-            proj_dir,
-            copy_pcb=True,
-            include_schematic=True,
-            include_fab=True,
-            include_shapes=True,
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stage_dir = Path(tempfile.mkdtemp(prefix=".project-stage-", dir=str(out_dir)))
+    try:
+        if in_path.is_dir():
+            _copy_project_dir_safe(in_path, stage_dir)
+            pcbs = sorted(stage_dir.glob("*.kicad_pcb"))
+            if len(pcbs) != 1:
+                raise ValueError(f"Expected 1 .kicad_pcb in {stage_dir}, got {pcbs}")
+            pcb_path = pcbs[0]
+        else:
+            pcb_path = copy_kicad_sidecars(
+                in_path,
+                stage_dir,
+                copy_pcb=True,
+                include_schematic=True,
+                include_fab=True,
+                include_shapes=True,
+            )
+        if (stage_dir / "SHA256SUMS").exists():
+            (stage_dir / "SHA256SUMS").unlink()
+
+        restored_zones = 0
+        if donor_resolved is not None:
+            restored_zones = restore_donor_copper_zones(pcb_path, donor_resolved)
+
+        t_ext = time.perf_counter()
+        step_um_eff = raw_cfg.step_um
+        if step_um_eff == 0:
+            step_um_eff = infer_step_um_from_pcb(pcb_path)
+        elif raw_cfg.auto_config and step_um_eff == DEFAULT_STEP_UM:
+            auto_step, min_pitch_um = infer_step_and_pitch_from_pcb(pcb_path, default_step_um=DEFAULT_STEP_UM)
+            if min_pitch_um > 0 and (min_pitch_um % step_um_eff != 0):
+                step_um_eff = auto_step
+
+        extra_min_widths = [
+            math.ceil(w * 1000.0 - 1e-6)
+            for w in raw_cfg.min_widths_mm.values()
+        ]
+        eb = extract_board(
+            pcb_path,
+            step_um=step_um_eff,
+            via_od_override_um=raw_cfg.via_od_override_um,
+            via_drill_override_um=raw_cfg.via_drill_override_um,
+            dedicated_plane_layers=raw_cfg.dedicated_plane_layers,
+            max_grid_cells=raw_cfg.max_grid_cells,
+            extra_widths_um=extra_min_widths,
         )
-    if (proj_dir / "SHA256SUMS").exists():
-        (proj_dir / "SHA256SUMS").unlink()
+        ext_s = time.perf_counter() - t_ext
+        eff_cfg = auto_configure_board(eb, raw_cfg)
+        L = len(eb.route_layers)
+        known_nets = set(eb.net_ids.keys())
+        eligible_nets = compute_eligible_nets(eb, eff_cfg)
 
-    restored_zones = 0
-    if donor_pcb is not None:
-        restored_zones = restore_donor_copper_zones(pcb_path, Path(donor_pcb).resolve())
-
-    t_ext = time.perf_counter()
-    step_um_eff = raw_cfg.step_um
-    if step_um_eff == 0:
-        step_um_eff = infer_step_um_from_pcb(pcb_path)
-    elif raw_cfg.auto_config and step_um_eff == DEFAULT_STEP_UM:
-        auto_step, min_pitch_um = infer_step_and_pitch_from_pcb(pcb_path, default_step_um=DEFAULT_STEP_UM)
-        if min_pitch_um > 0 and (min_pitch_um % step_um_eff != 0):
-            step_um_eff = auto_step
-
-    eb = extract_board(
-        pcb_path,
-        step_um=step_um_eff,
-        via_od_override_um=raw_cfg.via_od_override_um,
-        via_drill_override_um=raw_cfg.via_drill_override_um,
-        dedicated_plane_layers=raw_cfg.dedicated_plane_layers,
-    )
-    ext_s = time.perf_counter() - t_ext
-    eff_cfg = auto_configure_board(eb, raw_cfg)
-    L = len(eb.route_layers)
-    known_nets = set(eb.net_ids.keys())
-
-    print(
-        f"[route] extracted {pcb_path.name} ({eb.copper_count}L, route={eb.route_layers}, "
-        f"grid={eb.W}x{eb.H}@{eb.step_um}um, planes={eb.plane_nets}, pours={sorted(eb.pour_nets)}) in {ext_s:.2f}s",
-        file=sys.stderr,
-        flush=True,
-    )
-    if eff_cfg.auto_config:
-        lcosts_log = default_layer_costs(L, eff_cfg)
         print(
-            f"[route] auto-config: step_um={eb.step_um} layer_costs={lcosts_log} "
-            f"target_widths={len(eff_cfg.target_widths_mm)} net(s)",
+            f"[route] extracted {pcb_path.name} ({eb.copper_count}L, route={eb.route_layers}, "
+            f"grid={eb.W}x{eb.H}@{eb.step_um}um, planes={eb.plane_nets}, pours={sorted(eb.pour_nets)}) in {ext_s:.2f}s",
             file=sys.stderr,
             flush=True,
         )
-
-    preseeded_tracks: List[TrackSeg] = []
-    preseeded_vias: List[ViaPt] = []
-    preseeded_net_names: Set[str] = set()
-
-    if eff_cfg.lock_existing_copper:
-        ex_tr, ex_v, ex_nets = extract_existing_copper(pcb_path, eb)
-        if ex_tr or ex_v:
-            preseeded_tracks.extend(ex_tr)
-            preseeded_vias.extend(ex_v)
-            preseeded_net_names.update(ex_nets)
-            stamp_copper_into_static(eb, eb.static, ex_tr, ex_v, cushion_mm=DEFAULT_MARGINS.raster_cushion_mm)
-            print(f"[route] locked {len(ex_tr)} existing track(s) and {len(ex_v)} via(s)", file=sys.stderr, flush=True)
-
-    if donor_pcb is not None and eff_cfg.preseed_donor_nets:
-        d_tr, d_v, d_nets = _extract_donor_preseed(Path(donor_pcb), pcb_path, eb, eff_cfg)
-        if d_tr or d_v:
-            preseeded_tracks.extend(d_tr)
-            preseeded_vias.extend(d_v)
-            preseeded_net_names.update(d_nets)
-            stamp_copper_into_static(eb, eb.static, d_tr, d_v, cushion_mm=0.004)
+        if eff_cfg.auto_config:
+            lcosts_log = default_layer_costs(L, eff_cfg)
             print(
-                f"[route] preseeded {len(d_tr)} donor segment(s) and {len(d_v)} via(s) across {sorted(d_nets)}",
+                f"[route] auto-config: step_um={eb.step_um} layer_costs={lcosts_log} "
+                f"target_widths={len(eff_cfg.target_widths_mm)} net(s)",
                 file=sys.stderr,
                 flush=True,
             )
 
-    # Pre-compute Physarum guide once so backup seed retries reuse it at zero extra cost
-    shared_phys_guide: Optional[PhysarumGuide] = None
-    if eff_cfg.use_physarum:
-        _emit_progress(on_progress, {"stage": "physarum"})
-        shared_phys_guide = solve_physarum_2layer(
-            eb,
-            rule_keepouts=_collect_all_keepouts(eb),
-            fp_bodies=eb.fp_bodies,
-            pitch_mm=eff_cfg.physarum_pitch_mm,
-            n_iters=eff_cfg.physarum_iters,
-            gamma=eff_cfg.physarum_gamma,
-            remote_url=eff_cfg.physarum_remote,
-        )
-        print(
-            f"[slime] physarum ({shared_phys_guide.backend}): "
-            f"{shared_phys_guide.runtime_ms:.1f} ms"
-            + (f" (fallback: {shared_phys_guide.fallback_reason})" if shared_phys_guide.fallback_reason else ""),
-            file=sys.stderr,
-            flush=True,
-        )
+        preseeded_tracks: List[TrackSeg] = []
+        preseeded_vias: List[ViaPt] = []
+        preseeded_net_names: Set[str] = set()
+        preserved = PreservedCopper()
 
-    track_keepouts = _collect_track_keepouts(eb)
-    protected_ripup_nets: Set[str] = set(eb.pour_nets) | set(eb.plane_nets.keys()) | set(preseeded_net_names)
-    for _dname, ka, _kb, _w in eff_cfg.direct_returns:
-        if ka in eb.pads and eb.pads[ka].net:
-            protected_ripup_nets.add(eb.pads[ka].net)
-    for nn in known_nets:
-        if (eff_cfg.ignore_nets and _net_in_filter(nn, eff_cfg.ignore_nets)) or (
-            eff_cfg.include_nets is not None and not _net_in_filter(nn, eff_cfg.include_nets)
-        ):
-            protected_ripup_nets.add(nn)
+        if eff_cfg.lock_existing_copper:
+            preserved = extract_preserved_copper(pcb_path, eb)
+            if preserved.uuids:
+                stamp_copper_into_static(
+                    eb,
+                    eb.static,
+                    preserved.tracks,
+                    (),
+                    cushion_mm=DEFAULT_MARGINS.raster_cushion_mm,
+                    extra_cu_geoms=preserved.arc_polys,
+                    extra_via_specs=preserved.via_specs,
+                )
+                print(
+                    f"[route] locked {len(preserved.tracks)} existing track(s), "
+                    f"{preserved.arc_count} arc(s), and {len(preserved.vias)} via(s)",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
-    clean_pcb_bytes = pcb_path.read_bytes()
+        if donor_resolved is not None and eff_cfg.preseed_donor_nets:
+            d_tr, d_v, d_nets = _extract_donor_preseed(donor_resolved, pcb_path, eb, eff_cfg)
+            if d_tr or d_v:
+                preseeded_tracks.extend(d_tr)
+                preseeded_vias.extend(d_v)
+                preseeded_net_names.update(d_nets)
+                stamp_copper_into_static(eb, eb.static, d_tr, d_v, cushion_mm=0.004)
+                print(
+                    f"[route] preseeded {len(d_tr)} donor segment(s) and {len(d_v)} via(s) across {sorted(d_nets)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
-    # Build seed/layer-cost schedule: attempt 0 is primary, backups only run when attempt 0 isn't clean
-    attempt_cfgs: List[RouteConfig] = [eff_cfg]
-    if eff_cfg.self_heal and eff_cfg.run_drc and eff_cfg.auto_retry_seeds > 0:
-        base_lc = default_layer_costs(L, eff_cfg)
-        seed_deltas = (17, 43, 71, 103, 139)
-        relax_levels = (0.55, 0.35, 0.25)
-        for r_idx in range(eff_cfg.auto_retry_seeds):
-            sd = eff_cfg.seed + (seed_deltas[r_idx] if r_idx < len(seed_deltas) else 29 * (r_idx + 1))
-            lc_try = list(base_lc)
-            if L == 2 and eff_cfg.layer_costs is not None:
-                hi_i = 1 if lc_try[1] >= lc_try[0] else 0
-                if lc_try[hi_i] > 0.65:
-                    lc_try[hi_i] = relax_levels[min(r_idx, len(relax_levels) - 1)]
-            vc_try = max(14.0, round(eff_cfg.via_cost * (0.85 if r_idx == 0 else 0.75), 2))
-            attempt_cfgs.append(dataclass_replace(eff_cfg, seed=sd, layer_costs=lc_try, via_cost=vc_try))
-
-    def _run_attempt(attempt_idx: int, a_cfg: RouteConfig):
-        if attempt_idx > 0:
-            pcb_path.write_bytes(clean_pcb_bytes)
+        # Pre-compute Physarum guide once so backup seed retries reuse it at zero extra cost
+        shared_phys_guide: Optional[PhysarumGuide] = None
+        if eff_cfg.use_physarum:
+            _emit_progress(on_progress, {"stage": "physarum"})
+            shared_phys_guide = solve_physarum_2layer(
+                eb,
+                rule_keepouts=_collect_all_keepouts(eb),
+                fp_bodies=eb.fp_bodies,
+                pitch_mm=eff_cfg.physarum_pitch_mm,
+                n_iters=eff_cfg.physarum_iters,
+                gamma=eff_cfg.physarum_gamma,
+                remote_url=eff_cfg.physarum_remote,
+                eligible_nets=eligible_nets,
+            )
             print(
-                f"[route] retry attempt {attempt_idx}/{len(attempt_cfgs) - 1}: "
-                f"seed={a_cfg.seed} layer_costs={default_layer_costs(L, a_cfg)} via_cost={a_cfg.via_cost}",
+                f"[slime] physarum ({shared_phys_guide.backend}): "
+                f"{shared_phys_guide.runtime_ms:.1f} ms"
+                + (f" (fallback: {shared_phys_guide.fallback_reason})" if shared_phys_guide.fallback_reason else ""),
                 file=sys.stderr,
                 flush=True,
             )
 
-        res_i = route_inmem(
-            eb,
-            a_cfg,
-            preseeded_tracks=preseeded_tracks,
-            preseeded_vias=preseeded_vias,
-            preseeded_net_names=preseeded_net_names,
-            phys_guide=shared_phys_guide,
-            on_progress=on_progress,
-            cancel_event=cancel_event,
+        track_keepouts = _collect_track_keepouts(eb)
+        protected_ripup_nets: Set[str] = (
+            set(eb.pour_nets)
+            | set(eb.plane_nets.keys())
+            | set(preseeded_net_names)
+            | set(preserved.nets)
+            | (known_nets - eligible_nets)
         )
-        tr_i = list(res_i.tracks)
-        vi_i = list(res_i.vias)
-        lc_i = default_layer_costs(L, a_cfg)
+        for _dname, ka, _kb, _w in eff_cfg.direct_returns:
+            if ka in eb.pads and eb.pads[ka].net:
+                protected_ripup_nets.add(eb.pads[ka].net)
 
-        t_em0 = time.perf_counter()
-        do_drc_i = bool(a_cfg.run_drc and not res_i.cancelled)
-        # Single refill DRC per intermediate round (skip redundant drc-readonly until final pass!)
-        drc_i = emit_and_refill_kicad(
-            eb, tr_i, vi_i, out_dir, double_refill=False, run_drc=do_drc_i, verify_readonly=False,
-        )
-        sh_stats: Dict[str, int] = {
-            "stage1a": 0,
-            "stage1b": 0,
-            "stage2_astar": 0,
-            "stage2_local_bfs": 0,
-            "stage3_healed": 0,
-            "stage3_seam_bridges": 0,
-            "stage3_mini_neg": 0,
-            "stage3_nets_rerouted": 0,
-            "starved_thermals_healed": 0,
-        }
+        preserve_uuids_opt: Optional[Set[str]] = preserved.uuids or None
+        clean_pcb_bytes = pcb_path.read_bytes()
 
-        if do_drc_i:
-            k = pcbnew()
-            dynamic_via_nodes: Dict[Tuple[str, float, float], int] = {}
-            kh = rebuild_kh_with_copper(eb, tr_i, vi_i, max_width_idx=0)
-            failed_s3_islands: Set[Tuple[str, float, float]] = set()
-            try:
-                kh_stale = False
-                prev_opens = -1
-                s12_stalled_rounds = 0
-                for _clean_it in range(14):
-                    if drc_i["violations"] == 0 and drc_i["unconnected"] == 0:
-                        break
-                    cur_opens = int(drc_i["unconnected"])
-                    if prev_opens >= 0 and cur_opens >= prev_opens:
-                        s12_stalled_rounds += 1
-                    else:
-                        s12_stalled_rounds = 0
-                    prev_opens = cur_opens
-                    if kh_stale:
-                        kh.close()
-                        kh = rebuild_kh_with_copper(eb, tr_i, vi_i, max_width_idx=0)
-                        dynamic_via_nodes.clear()
-                        kh_stale = False
+        # Build seed/layer-cost schedule: attempt 0 is primary, backups only run when attempt 0 isn't clean
+        attempt_cfgs: List[RouteConfig] = [eff_cfg]
+        if eff_cfg.self_heal and eff_cfg.run_drc and eff_cfg.auto_retry_seeds > 0:
+            base_lc = default_layer_costs(L, eff_cfg)
+            seed_deltas = (17, 43, 71, 103, 139)
+            relax_levels = (0.55, 0.35, 0.25)
+            for r_idx in range(eff_cfg.auto_retry_seeds):
+                sd = eff_cfg.seed + (seed_deltas[r_idx] if r_idx < len(seed_deltas) else 29 * (r_idx + 1))
+                lc_try = list(base_lc)
+                if L == 2 and eff_cfg.layer_costs is not None:
+                    hi_i = 1 if lc_try[1] >= lc_try[0] else 0
+                    if lc_try[hi_i] > 0.65:
+                        lc_try[hi_i] = relax_levels[min(r_idx, len(relax_levels) - 1)]
+                vc_try = max(14.0, round(eff_cfg.via_cost * (0.85 if r_idx == 0 else 0.75), 2))
+                attempt_cfgs.append(dataclass_replace(eff_cfg, seed=sd, layer_costs=lc_try, via_cost=vc_try))
 
-                    dr_json = out_dir / "drc-refill1.json"
-                    dr_now = json.loads(dr_json.read_bytes()) if dr_json.is_file() else {}
-                    changed = False
-                    tracks_modified = False
+        def _rebuild_attempt_kh(tr_cur: Sequence[TrackSeg], vi_cur: Sequence[ViaPt]) -> KernelHandle:
+            return rebuild_kh_with_copper(
+                eb,
+                list(tr_cur) + preserved.tracks,
+                vi_cur,
+                max_width_idx=0,
+                extra_cu_geoms=preserved.arc_polys,
+                extra_via_specs=preserved.via_specs,
+            )
 
-                    vi_i, n_pruned = prune_dangling_vias(
-                        dr_now, vi_i, known_nets, eb=eb, kh=kh, dynamic_via_nodes=dynamic_via_nodes,
-                    )
-                    if n_pruned:
-                        print(f"  [prune] removed {n_pruned} dangling stitch via(s)", file=sys.stderr, flush=True)
-                        changed = True
+        def _run_attempt(attempt_idx: int, a_cfg: RouteConfig):
+            if attempt_idx > 0:
+                pcb_path.write_bytes(clean_pcb_bytes)
+                print(
+                    f"[route] retry attempt {attempt_idx}/{len(attempt_cfgs) - 1}: "
+                    f"seed={a_cfg.seed} layer_costs={default_layer_costs(L, a_cfg)} via_cost={a_cfg.via_cost}",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
-                    tr_i, n_tr_pruned = prune_dangling_tracks(dr_now, tr_i, vi_i, eb, known_nets)
-                    if n_tr_pruned:
-                        print(f"  [prune] removed {n_tr_pruned} dangling track stub(s)", file=sys.stderr, flush=True)
-                        changed = True
-                        tracks_modified = True
-                        kh_stale = True
+            res_i = route_inmem(
+                eb,
+                a_cfg,
+                preseeded_tracks=preseeded_tracks,
+                preseeded_vias=preseeded_vias,
+                preseeded_net_names=preseeded_net_names,
+                fixed_copper_tracks=preserved.tracks,
+                fixed_copper_vias=preserved.vias,
+                fixed_copper_arcs=preserved.arc_polys,
+                fixed_copper_via_specs=preserved.via_specs,
+                phys_guide=shared_phys_guide,
+                on_progress=on_progress,
+                cancel_event=cancel_event,
+            )
+            tr_i = list(res_i.tracks)
+            vi_i = list(res_i.vias)
+            lc_i = default_layer_costs(L, a_cfg)
 
-                    tr_i, snapped = snap_tracks_to_via_centers(dr_now, tr_i, vi_i, eb, known_nets)
-                    if snapped:
-                        changed = True
-                        tracks_modified = True
+            t_em0 = time.perf_counter()
+            do_drc_i = bool(a_cfg.run_drc and not res_i.cancelled)
+            # Single refill DRC per intermediate round (skip redundant drc-readonly until final pass!)
+            drc_i = emit_and_refill_kicad(
+                eb,
+                tr_i,
+                vi_i,
+                out_dir,
+                double_refill=False,
+                run_drc=do_drc_i,
+                verify_readonly=False,
+                preserve_uuids=preserve_uuids_opt,
+            )
+            sh_stats: Dict[str, int] = {
+                "stage1a": 0,
+                "stage1b": 0,
+                "stage2_astar": 0,
+                "stage2_local_bfs": 0,
+                "stage3_healed": 0,
+                "stage3_seam_bridges": 0,
+                "stage3_mini_neg": 0,
+                "stage3_nets_rerouted": 0,
+                "starved_thermals_healed": 0,
+            }
 
-                    open_pour_nets = sorted({
-                        nm for item in dr_now.get("unconnected_items", [])
-                        for it_o in item.get("items", [])
-                        for nm in [match_known_net(it_o.get("description", ""), known_nets)]
-                        if nm and nm in eb.pour_nets and nm in eb.net_ids
-                    })
-                    b_ref: Any = None
-                    exact_checker: Optional[ExactViaChecker] = None
-                    pour_bridged = False
-                    bridge_round_stats: Dict[str, int] = {}
-                    if open_pour_nets:
-                        b_ref = k.LoadBoard(str(eb.pcb_path))
-                        exact_checker = ExactViaChecker(b_ref, eb)
-                        for net_nm in open_pour_nets:
-                            n_before = len(tr_i)
-                            bridged = bridge_net_components(
-                                b_ref,
-                                eb,
-                                kh,
-                                net_nm,
-                                lcosts=lc_i,
-                                via_cost=a_cfg.via_cost,
-                                emit_seg=lambda la, u_pt, v_pt, w_mm, _nn=net_nm: tr_i.append((_nn, la, w_mm, u_pt, v_pt)),
-                                emit_via=lambda vx, vy, _nn=net_nm: vi_i.append((_nn, vx, vy)),
-                                vias=vi_i,
-                                dynamic_via_nodes=dynamic_via_nodes,
-                                exact_via_checker=exact_checker,
-                                probe_step_mm=0.05,
-                                hf=1.18,
-                                max_main_pts=400,
-                                max_sub_pts=40,
-                                max_targets=12,
-                                use_local_bfs=a_cfg.self_heal,
-                                stats=bridge_round_stats,
-                            )
-                            if bridged:
-                                pour_bridged = True
-                                changed = True
-                                if len(tr_i) != n_before:
-                                    tracks_modified = True
-                        for sk in ("stage1a", "stage1b", "stage2_astar", "stage2_local_bfs"):
-                            sh_stats[sk] += bridge_round_stats.get(sk, 0)
-                        if pour_bridged:
-                            print(
-                                f"  [self-heal:S1/S2] bridged pour island(s): "
-                                f"S1a={bridge_round_stats.get('stage1a', 0)} "
-                                f"S1b={bridge_round_stats.get('stage1b', 0)} "
-                                f"S2_astar={bridge_round_stats.get('stage2_astar', 0)} "
-                                f"S2_local={bridge_round_stats.get('stage2_local_bfs', 0)} "
-                                f"left={bridge_round_stats.get('unhealed', 0)}",
-                                file=sys.stderr,
-                                flush=True,
-                            )
+            if do_drc_i:
+                k = pcbnew()
+                dynamic_via_nodes: Dict[Tuple[str, float, float], int] = {}
+                kh = _rebuild_attempt_kh(tr_i, vi_i)
+                failed_s3_islands: Set[Tuple[str, float, float]] = set()
+                try:
+                    kh_stale = False
+                    prev_opens = -1
+                    s12_stalled_rounds = 0
+                    for _clean_it in range(14):
+                        if drc_i["violations"] == 0 and drc_i["unconnected"] == 0:
+                            break
+                        if _is_cancelled(cancel_event):
+                            break
+                        cur_opens = int(drc_i["unconnected"])
+                        if prev_opens >= 0 and cur_opens >= prev_opens:
+                            s12_stalled_rounds += 1
+                        else:
+                            s12_stalled_rounds = 0
+                        prev_opens = cur_opens
+                        if kh_stale:
+                            kh.close()
+                            kh = _rebuild_attempt_kh(tr_i, vi_i)
+                            dynamic_via_nodes.clear()
+                            kh_stale = False
 
-                    # Stage 3: Targeted Rip-Up & Heal (3a via, 3b same-layer seam, 3c 4-net mini-negotiation)
-                    # Run whenever Stages 1+2 made no progress OR opens failed to drop despite S1/S2 bridges!
-                    if a_cfg.self_heal and open_pour_nets and ((not pour_bridged) or s12_stalled_rounds >= 1):
-                        if b_ref is None:
-                            b_ref = k.LoadBoard(str(eb.pcb_path))
-                        s3_stats: Dict[str, int] = {}
-                        if _ripup_and_heal_trapped_islands(
-                            b_ref,
-                            eb,
-                            open_pour_nets,
+                        dr_json = out_dir / "drc-refill1.json"
+                        dr_now = json.loads(dr_json.read_bytes()) if dr_json.is_file() else {}
+                        changed = False
+                        tracks_modified = False
+                        stage3_changed = False
+
+                        vi_i, n_pruned = prune_dangling_vias(
+                            dr_now, vi_i, eligible_nets, eb=eb, kh=kh, dynamic_via_nodes=dynamic_via_nodes,
+                        )
+                        if n_pruned:
+                            print(f"  [prune] removed {n_pruned} dangling stitch via(s)", file=sys.stderr, flush=True)
+                            changed = True
+                            kh_stale = True
+
+                        tr_i, n_tr_pruned = prune_dangling_tracks(
+                            dr_now,
                             tr_i,
-                            vi_i,
-                            cfg=a_cfg,
-                            lcosts=lc_i,
-                            track_keepouts=track_keepouts,
-                            protected_nets=protected_ripup_nets,
-                            max_islands=16,
-                            stats=s3_stats,
-                            failed_island_keys=failed_s3_islands,
-                        ):
-                            for sk in ("stage3_healed", "stage3_seam_bridges", "stage3_mini_neg", "stage3_nets_rerouted"):
-                                sh_stats[sk] += s3_stats.get(sk, 0)
+                            vi_i + preserved.vias,
+                            eb,
+                            eligible_nets,
+                            extra_tracks=preserved.tracks,
+                            extra_cu_geoms=preserved.arc_polys,
+                            preserve_uuids=preserve_uuids_opt,
+                        )
+                        if n_tr_pruned:
+                            print(f"  [prune] removed {n_tr_pruned} dangling track stub(s)", file=sys.stderr, flush=True)
                             changed = True
                             tracks_modified = True
                             kh_stale = True
 
-                    if dr_now.get("unconnected_items") and not kh_stale:
-                        if exact_checker is None:
-                            b_ref = k.LoadBoard(str(eb.pcb_path))
-                            exact_checker = ExactViaChecker(b_ref, eb)
-                        if _repair_non_pour_opens(
-                            dr_now, eb, kh, known_nets, tr_i, vi_i, dynamic_via_nodes, lc_i, a_cfg.via_cost,
-                            exact_via_checker=exact_checker,
-                        ):
+                        tr_i, snapped = snap_tracks_to_via_centers(dr_now, tr_i, vi_i + preserved.vias, eb, eligible_nets)
+                        if snapped:
                             changed = True
                             tracks_modified = True
+                            kh_stale = True
 
-                    # Stage 4: Heal starved_thermal SMD pads on pour nets before refill
-                    if a_cfg.heal_starved_thermals and drc_i["violation_types"].get("starved_thermal", 0) > 0:
-                        n_therm = heal_starved_thermals(eb.pcb_path, dr_now, eb.pour_nets)
-                        if n_therm > 0:
-                            sh_stats["starved_thermals_healed"] += n_therm
-                            print(
-                                f"  [self-heal:S4] converted {n_therm} starved_thermal SMD pad(s) to full zone connect",
-                                file=sys.stderr,
-                                flush=True,
+                        if kh_stale:
+                            kh.close()
+                            kh = _rebuild_attempt_kh(tr_i, vi_i)
+                            dynamic_via_nodes.clear()
+                            kh_stale = False
+
+                        open_pour_nets = sorted({
+                            nm for item in dr_now.get("unconnected_items", [])
+                            for it_o in item.get("items", [])
+                            for nm in [match_known_net(it_o.get("description", ""), eligible_nets)]
+                            if nm and nm in eb.pour_nets and nm in eligible_nets and nm in eb.net_ids
+                        })
+                        b_ref: Any = None
+                        exact_checker: Optional[ExactViaChecker] = None
+                        pour_bridged = False
+                        bridge_round_stats: Dict[str, int] = {}
+                        if open_pour_nets:
+                            b_ref = k.LoadBoard(str(eb.pcb_path))
+                            exact_checker = ExactViaChecker.from_copper(
+                                eb,
+                                tr_i + preserved.tracks,
+                                vi_i,
+                                extra_cu_geoms=preserved.arc_polys,
+                                extra_via_specs=preserved.via_specs,
                             )
-                            changed = True
+                            for net_nm in open_pour_nets:
+                                n_before = len(tr_i)
+                                bridged = bridge_net_components(
+                                    b_ref,
+                                    eb,
+                                    kh,
+                                    net_nm,
+                                    lcosts=lc_i,
+                                    via_cost=a_cfg.via_cost,
+                                    emit_seg=lambda la, u_pt, v_pt, w_mm, _nn=net_nm: tr_i.append((_nn, la, w_mm, u_pt, v_pt)),
+                                    emit_via=lambda vx, vy, _nn=net_nm: vi_i.append((_nn, vx, vy)),
+                                    vias=vi_i + preserved.vias,
+                                    dynamic_via_nodes=dynamic_via_nodes,
+                                    exact_via_checker=exact_checker,
+                                    probe_step_mm=0.05,
+                                    hf=1.18,
+                                    max_main_pts=400,
+                                    max_sub_pts=40,
+                                    max_targets=12,
+                                    use_local_bfs=a_cfg.self_heal,
+                                    stats=bridge_round_stats,
+                                )
+                                if bridged:
+                                    pour_bridged = True
+                                    changed = True
+                                    if len(tr_i) != n_before:
+                                        tracks_modified = True
+                            for sk in ("stage1a", "stage1b", "stage2_astar", "stage2_local_bfs"):
+                                sh_stats[sk] += bridge_round_stats.get(sk, 0)
+                            if pour_bridged:
+                                print(
+                                    f"  [self-heal:S1/S2] bridged pour island(s): "
+                                    f"S1a={bridge_round_stats.get('stage1a', 0)} "
+                                    f"S1b={bridge_round_stats.get('stage1b', 0)} "
+                                    f"S2_astar={bridge_round_stats.get('stage2_astar', 0)} "
+                                    f"S2_local={bridge_round_stats.get('stage2_local_bfs', 0)} "
+                                    f"left={bridge_round_stats.get('unhealed', 0)}",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
 
-                    if not changed:
-                        break
-                    if tracks_modified and a_cfg.enforce_octilinear:
-                        tr_i, _ = enforce_octilinear_tracks(eb, tr_i, vias=vi_i, rule_polys=track_keepouts)
-                    tr_i = simplify_collinear_tracks(tr_i, vi_i)
-                    drc_i = emit_and_refill_kicad(
-                        eb, tr_i, vi_i, out_dir, double_refill=False, run_drc=True, verify_readonly=False,
-                    )
-            finally:
-                kh.close()
+                        # Stage 3: Targeted Rip-Up & Heal (3a via, 3b same-layer seam, 3c 4-net mini-negotiation)
+                        if a_cfg.self_heal and open_pour_nets and ((not pour_bridged) or s12_stalled_rounds >= 1):
+                            if b_ref is None:
+                                b_ref = k.LoadBoard(str(eb.pcb_path))
+                            s3_stats: Dict[str, int] = {}
+                            if _ripup_and_heal_trapped_islands(
+                                b_ref,
+                                eb,
+                                open_pour_nets,
+                                tr_i,
+                                vi_i,
+                                cfg=a_cfg,
+                                lcosts=lc_i,
+                                track_keepouts=track_keepouts,
+                                protected_nets=protected_ripup_nets,
+                                max_islands=16,
+                                stats=s3_stats,
+                                failed_island_keys=failed_s3_islands,
+                                preserved=preserved if preserved.uuids else None,
+                            ):
+                                for sk in ("stage3_healed", "stage3_seam_bridges", "stage3_mini_neg", "stage3_nets_rerouted"):
+                                    sh_stats[sk] += s3_stats.get(sk, 0)
+                                changed = True
+                                tracks_modified = True
+                                stage3_changed = True
+                                kh_stale = True
 
-        if do_drc_i and (drc_i["violations"] > 0 or drc_i["unconnected"] > 0):
-            print(
-                f"  [self-heal] attempt {attempt_idx} ended with viol={drc_i['violations']} "
-                f"opens={drc_i['unconnected']} types={drc_i['violation_types']}",
-                file=sys.stderr,
-                flush=True,
+                        if dr_now.get("unconnected_items") and not stage3_changed:
+                            if exact_checker is None:
+                                exact_checker = ExactViaChecker.from_copper(
+                                    eb,
+                                    tr_i + preserved.tracks,
+                                    vi_i,
+                                    extra_cu_geoms=preserved.arc_polys,
+                                    extra_via_specs=preserved.via_specs,
+                                )
+                            if _repair_non_pour_opens(
+                                dr_now,
+                                eb,
+                                kh,
+                                eligible_nets,
+                                tr_i,
+                                vi_i,
+                                dynamic_via_nodes,
+                                lc_i,
+                                a_cfg.via_cost,
+                                exact_via_checker=exact_checker,
+                                cfg=a_cfg,
+                                extra_vias=preserved.vias,
+                                extra_cu_geoms=preserved.arc_polys,
+                            ):
+                                changed = True
+                                tracks_modified = True
+
+                        # Stage 4: Heal starved_thermal SMD pads on eligible pour nets before refill
+                        if a_cfg.heal_starved_thermals and drc_i["violation_types"].get("starved_thermal", 0) > 0:
+                            n_therm = heal_starved_thermals(eb.pcb_path, dr_now, eb.pour_nets & eligible_nets)
+                            if n_therm > 0:
+                                sh_stats["starved_thermals_healed"] += n_therm
+                                print(
+                                    f"  [self-heal:S4] converted {n_therm} starved_thermal SMD pad(s) to full zone connect",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                                changed = True
+
+                        if not changed:
+                            break
+                        if tracks_modified and a_cfg.enforce_octilinear:
+                            tr_i, _ = enforce_octilinear_tracks(
+                                eb,
+                                tr_i,
+                                vias=vi_i,
+                                rule_polys=track_keepouts,
+                                extra_tracks=preserved.tracks,
+                                extra_vias=preserved.vias if not preserved.via_specs else (),
+                                extra_cu_geoms=preserved.arc_polys,
+                                extra_via_specs=preserved.via_specs,
+                            )
+                        tr_i = simplify_collinear_tracks(tr_i, vi_i)
+                        drc_i = emit_and_refill_kicad(
+                            eb,
+                            tr_i,
+                            vi_i,
+                            out_dir,
+                            double_refill=False,
+                            run_drc=True,
+                            verify_readonly=False,
+                            preserve_uuids=preserve_uuids_opt,
+                        )
+                finally:
+                    kh.close()
+
+            if do_drc_i and ((drc_i["violations"] or 0) > 0 or (drc_i["unconnected"] or 0) > 0):
+                print(
+                    f"  [self-heal] attempt {attempt_idx} ended with viol={drc_i['violations']} "
+                    f"opens={drc_i['unconnected']} types={drc_i['violation_types']}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+            _NON_ROUTING_DRC_TYPES = frozenset({
+                "silk_over_copper",
+                "silk_overlap",
+                "silk_edge_clearance",
+                "text_height",
+                "text_thickness",
+                "courtyards_overlap",
+                "courtyard_overlap",
+                "lib_footprint_issues",
+                "footprint_symbol_mismatch",
+            })
+            drc_skipped_i = bool(drc_i.get("drc_skipped"))
+            route_viol_i = (
+                sum(
+                    int(cnt)
+                    for vtype, cnt in drc_i.get("violation_types", {}).items()
+                    if vtype not in _NON_ROUTING_DRC_TYPES
+                )
+                if not drc_skipped_i
+                else 10**9
             )
+            tot_len_i = sum(math.dist(u, v) for _, _, _, u, v in tr_i)
+            # Cancelled and drc_skipped attempts NEVER outscore a verified completed attempt (H8)
+            score_i = (
+                1 if res_i.cancelled else 0,
+                1 if drc_skipped_i else 0,
+                int(drc_i["unconnected"]) if drc_i.get("unconnected") is not None else 10**9,
+                route_viol_i,
+                int(drc_i["schematic_parity"]) if drc_i.get("schematic_parity") is not None else 10**9,
+                int(res_i.remaining_conflicts),
+                round(tot_len_i, 2),
+            )
+            return {
+                "score": score_i,
+                "inmem_res": res_i,
+                "tracks": tr_i,
+                "vias": vi_i,
+                "drc": drc_i,
+                "self_heal_stats": sh_stats,
+                "pcb_bytes": pcb_path.read_bytes(),
+                "cfg": a_cfg,
+                "emit_s": time.perf_counter() - t_em0,
+                "attempt_idx": attempt_idx,
+            }
 
-        _NON_ROUTING_DRC_TYPES = frozenset({
-            "silk_over_copper",
-            "silk_overlap",
-            "silk_edge_clearance",
-            "text_height",
-            "text_thickness",
-            "courtyards_overlap",
-            "courtyard_overlap",
-            "lib_footprint_issues",
-            "footprint_symbol_mismatch",
-        })
-        route_viol_i = sum(
-            int(cnt)
-            for vtype, cnt in drc_i.get("violation_types", {}).items()
-            if vtype not in _NON_ROUTING_DRC_TYPES
-        )
-        tot_len_i = sum(math.dist(u, v) for _, _, _, u, v in tr_i)
-        score_i = (
-            int(drc_i["unconnected"]),
-            route_viol_i,
-            int(drc_i["schematic_parity"]),
-            int(res_i.remaining_conflicts),
-            round(tot_len_i, 2),
-        )
-        return {
-            "score": score_i,
-            "inmem_res": res_i,
-            "tracks": tr_i,
-            "vias": vi_i,
-            "drc": drc_i,
-            "self_heal_stats": sh_stats,
-            "pcb_bytes": pcb_path.read_bytes(),
-            "cfg": a_cfg,
-            "emit_s": time.perf_counter() - t_em0,
-            "attempt_idx": attempt_idx,
-        }
+        best_win: Optional[Dict[str, Any]] = None
+        emit_s_total = 0.0
+        attempts_run = 0
+        operation_cancelled = False
+        for idx_a, a_cfg in enumerate(attempt_cfgs):
+            # Stop BEFORE resetting the board for another seed if cancellation was requested (H8)
+            if idx_a > 0 and _is_cancelled(cancel_event):
+                operation_cancelled = True
+                break
+            attempts_run = idx_a + 1
+            cand = _run_attempt(idx_a, a_cfg)
+            emit_s_total += cand["emit_s"]
+            if best_win is None or cand["score"] < best_win["score"]:
+                best_win = cand
+            sc = cand["score"]
+            if cand["inmem_res"].cancelled:
+                operation_cancelled = True
+                break
+            if sc[0] == 0 and sc[1] == 0 and sc[2] == 0 and sc[3] == 0 and sc[4] == 0:
+                break
 
-    best_win: Optional[Dict[str, Any]] = None
-    emit_s_total = 0.0
-    attempts_run = 0
-    for idx_a, a_cfg in enumerate(attempt_cfgs):
-        attempts_run = idx_a + 1
-        cand = _run_attempt(idx_a, a_cfg)
-        emit_s_total += cand["emit_s"]
-        if best_win is None or cand["score"] < best_win["score"]:
-            best_win = cand
-        sc = cand["score"]
-        if cand["inmem_res"].cancelled or (sc[0] == 0 and sc[1] == 0 and sc[2] == 0):
-            break
+        if best_win is None:
+            raise RuntimeError("No routing attempts executed")
+        inmem_res: InMemRouteResult = best_win["inmem_res"]
+        tracks: List[TrackSeg] = best_win["tracks"]
+        vias: List[ViaPt] = best_win["vias"]
+        drc_receipt: Dict = best_win["drc"]
+        self_heal_stats: Dict[str, int] = best_win["self_heal_stats"]
+        win_cfg: RouteConfig = best_win["cfg"]
+        any_cancelled = bool(inmem_res.cancelled or operation_cancelled)
 
-    if best_win is None:
-        raise RuntimeError("No routing attempts executed")
-    inmem_res: InMemRouteResult = best_win["inmem_res"]
-    tracks: List[TrackSeg] = best_win["tracks"]
-    vias: List[ViaPt] = best_win["vias"]
-    drc_receipt: Dict = best_win["drc"]
-    self_heal_stats: Dict[str, int] = best_win["self_heal_stats"]
-    win_cfg: RouteConfig = best_win["cfg"]
-
-    do_drc = bool(win_cfg.run_drc and not inmem_res.cancelled)
-    if do_drc:
-        t_fin = time.perf_counter()
+        # Always restore best completed attempt bytes if a later retry touched disk
         if best_win["attempt_idx"] != attempts_run - 1:
             pcb_path.write_bytes(best_win["pcb_bytes"])
-        # Run canonical final double-refill + read-only DRC ONCE at the very end!
-        drc_receipt = verify_final_drc(
-            pcb_path,
-            out_dir,
-            emitted_tracks=drc_receipt["emitted_tracks"],
-            emitted_vias=drc_receipt["emitted_vias"],
-            double_refill=not win_cfg.fast_mode,
-            prev_refill_sha256=drc_receipt["pcb_sha256"],
-        )
-        for _post_it in range(3):
-            if (
-                drc_receipt["violation_types"].get("via_dangling", 0) == 0
-                and drc_receipt["violation_types"].get("track_dangling", 0) == 0
-                and drc_receipt["violation_types"].get("track_not_centered_on_via", 0) == 0
-                and (not win_cfg.heal_starved_thermals or drc_receipt["violation_types"].get("starved_thermal", 0) == 0)
-            ):
-                break
-            dr_post = json.loads((out_dir / "drc-readonly.json").read_bytes())
-            vias, n_pruned = prune_dangling_vias(dr_post, vias, known_nets)
-            tracks, n_tr_pruned = prune_dangling_tracks(dr_post, tracks, vias, eb, known_nets)
-            tracks, snapped = snap_tracks_to_via_centers(dr_post, tracks, vias, eb, known_nets)
-            n_therm = 0
-            if win_cfg.heal_starved_thermals and drc_receipt["violation_types"].get("starved_thermal", 0) > 0:
-                n_therm = heal_starved_thermals(eb.pcb_path, dr_post, eb.pour_nets)
-                if n_therm > 0:
-                    self_heal_stats["starved_thermals_healed"] += n_therm
-                    print(
-                        f"  [self-heal:S4] converted {n_therm} starved_thermal SMD pad(s) to full zone connect",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-            if not (n_pruned or n_tr_pruned or snapped or n_therm):
-                break
-            if snapped and win_cfg.enforce_octilinear:
-                tracks, _ = enforce_octilinear_tracks(eb, tracks, vias=vias, rule_polys=track_keepouts)
-            tracks = simplify_collinear_tracks(tracks, vias)
-            drc_receipt = emit_and_refill_kicad(
-                eb, tracks, vias, out_dir, double_refill=not win_cfg.fast_mode, run_drc=True, verify_readonly=True,
+
+        do_drc = bool(win_cfg.run_drc and not inmem_res.cancelled and not operation_cancelled)
+        if do_drc:
+            t_fin = time.perf_counter()
+            # Run canonical final double-refill + read-only DRC ONCE at the very end!
+            drc_receipt = verify_final_drc(
+                pcb_path,
+                out_dir,
+                emitted_tracks=drc_receipt["emitted_tracks"],
+                emitted_vias=drc_receipt["emitted_vias"],
+                double_refill=not win_cfg.fast_mode,
+                prev_refill_sha256=drc_receipt["pcb_sha256"],
             )
-        emit_s_total += time.perf_counter() - t_fin
+            for _post_it in range(3):
+                if (
+                    drc_receipt["violation_types"].get("via_dangling", 0) == 0
+                    and drc_receipt["violation_types"].get("track_dangling", 0) == 0
+                    and drc_receipt["violation_types"].get("track_not_centered_on_via", 0) == 0
+                    and (not win_cfg.heal_starved_thermals or drc_receipt["violation_types"].get("starved_thermal", 0) == 0)
+                ):
+                    break
+                dr_post = json.loads((out_dir / "drc-readonly.json").read_bytes())
+                vias, n_pruned = prune_dangling_vias(dr_post, vias, eligible_nets)
+                tracks, n_tr_pruned = prune_dangling_tracks(
+                    dr_post,
+                    tracks,
+                    vias + preserved.vias,
+                    eb,
+                    eligible_nets,
+                    extra_tracks=preserved.tracks,
+                    extra_cu_geoms=preserved.arc_polys,
+                    preserve_uuids=preserve_uuids_opt,
+                )
+                tracks, snapped = snap_tracks_to_via_centers(dr_post, tracks, vias + preserved.vias, eb, eligible_nets)
+                n_therm = 0
+                if win_cfg.heal_starved_thermals and drc_receipt["violation_types"].get("starved_thermal", 0) > 0:
+                    n_therm = heal_starved_thermals(eb.pcb_path, dr_post, eb.pour_nets & eligible_nets)
+                    if n_therm > 0:
+                        self_heal_stats["starved_thermals_healed"] += n_therm
+                        print(
+                            f"  [self-heal:S4] converted {n_therm} starved_thermal SMD pad(s) to full zone connect",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                if not (n_pruned or n_tr_pruned or snapped or n_therm):
+                    break
+                if snapped and win_cfg.enforce_octilinear:
+                    tracks, _ = enforce_octilinear_tracks(
+                        eb,
+                        tracks,
+                        vias=vias,
+                        rule_polys=track_keepouts,
+                        extra_tracks=preserved.tracks,
+                        extra_vias=preserved.vias if not preserved.via_specs else (),
+                        extra_cu_geoms=preserved.arc_polys,
+                        extra_via_specs=preserved.via_specs,
+                    )
+                tracks = simplify_collinear_tracks(tracks, vias)
+                drc_receipt = emit_and_refill_kicad(
+                    eb,
+                    tracks,
+                    vias,
+                    out_dir,
+                    double_refill=not win_cfg.fast_mode,
+                    run_drc=True,
+                    verify_readonly=True,
+                    preserve_uuids=preserve_uuids_opt,
+                )
+            emit_s_total += time.perf_counter() - t_fin
 
-    non_oct_segs, max_ang_err_deg = audit_octilinear_angles(tracks)
+        non_oct_segs, max_ang_err_deg = audit_octilinear_angles(tracks)
 
-    len_by_layer: Dict[str, float] = defaultdict(float)
-    len_by_net: Dict[str, float] = defaultdict(float)
-    for nn, li, _, u, v in tracks:
-        d = math.dist(u, v)
-        len_by_layer[eb.route_layers[li]] += d
-        len_by_net[nn] += d
+        len_by_layer: Dict[str, float] = defaultdict(float)
+        len_by_net: Dict[str, float] = defaultdict(float)
+        for nn, li, _, u, v in tracks:
+            d = math.dist(u, v)
+            len_by_layer[eb.route_layers[li]] += d
+            len_by_net[nn] += d
+
+        # Publish staged project atomically ONLY after routing/DRC completed without error (B1)
+        pcb_name = pcb_path.name
+        replace_dir_atomically(stage_dir, proj_dir)
+        final_pcb_path = proj_dir / pcb_name
+    except BaseException:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        raise
 
     total_s = time.perf_counter() - t0
     neg_s = inmem_res.timing_seconds.get("negotiate", 0.0)
     widen_s = inmem_res.timing_seconds.get("widen", 0.0)
     summary = {
-        "board": pcb_path.name,
-        "routed_pcb": str(pcb_path),
+        "board": final_pcb_path.name,
+        "routed_pcb": str(final_pcb_path),
         "copper_layers": eb.copper_count,
         "route_layers": eb.route_layers,
         "step_um": eb.step_um,
@@ -2144,7 +2948,7 @@ def route_board(
         "physarum_fallback_reason": inmem_res.physarum_fallback_reason,
         "physarum_ms": round(inmem_res.timing_seconds.get("physarum", 0.0) * 1000.0, 2),
         "grid_solved_clean": inmem_res.converged,
-        "cancelled": inmem_res.cancelled,
+        "cancelled": any_cancelled,
         "grid_final_conflicts": inmem_res.remaining_conflicts,
         "negotiate_iters": inmem_res.iterations,
         "plane_drop_misses": inmem_res.plane_drop_misses,
@@ -2177,7 +2981,7 @@ def route_board(
         f"len={summary['total_track_length_mm']}mm | DRC viol={drc_receipt['violations']} "
         f"opens={drc_receipt['unconnected']} parity={drc_receipt['schematic_parity']}"
         + (" [DRC skipped]" if drc_receipt.get("drc_skipped") else "")
-        + (" [CANCELLED]" if inmem_res.cancelled else ""),
+        + (" [CANCELLED]" if any_cancelled else ""),
         file=sys.stderr,
         flush=True,
     )

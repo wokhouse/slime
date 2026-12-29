@@ -64,58 +64,57 @@ def _cmd_plan(args: argparse.Namespace) -> int:
     from slime.overrides import BoardOverrides
     from slime.pipeline import plan_board
 
-    overrides = BoardOverrides.load(args.overrides) if args.overrides else BoardOverrides()
-    if args.dirty:
-        dirty = _parse_csv(args.dirty)
-        overrides.dirty_parts = list(dict.fromkeys([*overrides.dirty_parts, *dirty]))
-
-    cfg_kwargs: dict = {}
-    if args.seeds:
-        try:
-            cfg_kwargs["seeds"] = tuple(int(x) for x in _parse_csv(args.seeds))
-        except ValueError as exc:
-            print(f"error: invalid --seeds {args.seeds!r}: {exc}", file=sys.stderr)
-            return 2
-    if args.angle_mode:
-        cfg_kwargs["angle_mode"] = args.angle_mode
-    if args.alns_ms is not None:
-        cfg_kwargs["alns_budget_ms"] = args.alns_ms
-    cfg = SlimeConfig(**cfg_kwargs)
-
     try:
+        overrides = BoardOverrides.load(args.overrides) if args.overrides else BoardOverrides()
+        if args.dirty:
+            dirty = _parse_csv(args.dirty)
+            overrides.dirty_parts = list(dict.fromkeys([*overrides.dirty_parts, *dirty]))
+
+        cfg_kwargs: dict = {}
+        if args.seeds:
+            try:
+                cfg_kwargs["seeds"] = tuple(int(x) for x in _parse_csv(args.seeds))
+            except ValueError as exc:
+                raise ValueError(f"invalid --seeds {args.seeds!r}: {exc}") from exc
+        if args.angle_mode:
+            cfg_kwargs["angle_mode"] = args.angle_mode
+        if args.alns_ms is not None:
+            cfg_kwargs["alns_budget_ms"] = args.alns_ms
+        cfg = SlimeConfig(**cfg_kwargs)
         finish = _parse_finish(args.finish)
-    except ValueError as exc:
+
+        warm = args.warm
+        if warm is None and overrides.dirty_parts and args.out_dir:
+            candidate = Path(args.out_dir) / "poses.json"
+            if candidate.is_file():
+                warm = candidate
+            else:
+                print(
+                    f"note: --dirty specified without --warm and {candidate} not found; running portfolio mode.",
+                    file=sys.stderr,
+                )
+
+        artifacts = plan_board(
+            args.board,
+            out_dir=args.out_dir,
+            face=args.face,
+            overrides=overrides,
+            warm_poses=warm,
+            hooks=args.hook or (),
+            disable_default_hooks=args.no_default_hooks,
+            config=cfg,
+            remote_url=args.remote,
+            verify=not args.no_verify,
+            render=args.render,
+            render_quarter=args.quarter,
+            render_samples=args.samples,
+            render_shadows=args.shadows,
+            render_fab=finish,
+        )
+    except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    warm = args.warm
-    if warm is None and overrides.dirty_parts and args.out_dir:
-        candidate = Path(args.out_dir) / "poses.json"
-        if candidate.is_file():
-            warm = candidate
-        else:
-            print(
-                f"note: --dirty specified without --warm and {candidate} not found; running portfolio mode.",
-                file=sys.stderr,
-            )
-
-    artifacts = plan_board(
-        args.board,
-        out_dir=args.out_dir,
-        face=args.face,
-        overrides=overrides,
-        warm_poses=warm,
-        hooks=args.hook or (),
-        disable_default_hooks=args.no_default_hooks,
-        config=cfg,
-        remote_url=args.remote,
-        verify=not args.no_verify,
-        render=args.render,
-        render_quarter=args.quarter,
-        render_samples=args.samples,
-        render_shadows=args.shadows,
-        render_fab=finish,
-    )
     rep = artifacts.report
     if args.json:
         print(json.dumps(rep, indent=2))
@@ -170,6 +169,7 @@ def _cmd_plan(args: argparse.Namespace) -> int:
 
 
 def _cmd_route(args: argparse.Namespace) -> int:
+    from slime.build import route_summary_ok
     from slime.route.config import RouteConfig
     from slime.route.solver import route_board
 
@@ -182,17 +182,14 @@ def _cmd_route(args: argparse.Namespace) -> int:
 
     try:
         cfg = route_config_from_args(args)
-    except ValueError as exc:
-        print(f"error: invalid route configuration: {exc}", file=sys.stderr)
+        res = route_board(args.board, args.out_dir, donor_pcb=args.donor, cfg=cfg)
+    except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    res = route_board(args.board, args.out_dir, donor_pcb=args.donor, cfg=cfg)
     if args.json:
         print(json.dumps(res, indent=2))
-    drc = res.get("drc")
-    if drc is None:
-        return 0 if res.get("converged", False) else 2
-    return 0 if (drc["violations"] == 0 and drc["unconnected"] == 0 and drc["schematic_parity"] == 0) else 2
+    return 0 if route_summary_ok(res) else 2
 
 
 def _cmd_silk(args: argparse.Namespace) -> int:
@@ -212,7 +209,7 @@ def _cmd_silk(args: argparse.Namespace) -> int:
             add_pin1_dots=args.pin1_dots,
             run_drc=args.drc,
         )
-    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+    except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
@@ -232,7 +229,7 @@ def _cmd_silk(args: argparse.Namespace) -> int:
         )
 
     drc = rep.get("drc")
-    silk_ok = (rep["silk_drc_violations"] in (0, None)) and rep["nonzero_angle_count"] == 0
+    silk_ok = bool(rep.get("ok", False))
     drc_ok = (
         True
         if drc is None
@@ -250,7 +247,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
             drc_json=args.drc_json,
             run_drc=args.run_drc,
         )
-    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+    except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
@@ -289,16 +286,11 @@ def _cmd_audit(args: argparse.Namespace) -> int:
 def _cmd_build(args: argparse.Namespace) -> int:
     from slime.build import build_board
 
-    try:
-        rcfg = route_config_from_args(args)
-        finish = _parse_finish(args.finish)
-    except ValueError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
-
     double_refill = (not bool(args.fast)) if args.double_refill is None else bool(args.double_refill)
 
     try:
+        rcfg = route_config_from_args(args)
+        finish = _parse_finish(args.finish)
         art = build_board(
             args.board,
             args.out_dir,
@@ -320,7 +312,7 @@ def _cmd_build(args: argparse.Namespace) -> int:
             render_shadows=args.shadows,
             render_fab=finish,
         )
-    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+    except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
@@ -329,29 +321,34 @@ def _cmd_build(args: argparse.Namespace) -> int:
         return 0 if art.ok else 2
 
     status = "OK" if art.ok else "NEEDS_ATTENTION"
-    d = art.drc
-    drc_str = (
-        f"viol={d['violations']} opens={d['unconnected']} parity={d['schematic_parity']} "
-        f"stable={d.get('byte_stable_refill')}"
-        if d is not None
-        else "skipped"
-    )
+    board_label = art.final_pcb.name if art.final_pcb is not None else Path(art.report["input_board"]).name
     print(
-        f"[{status}] build {art.final_pcb.name} in {art.report['timing_seconds']['total']:.1f}s "
+        f"[{status}] build {board_label} in {art.report['timing_seconds']['total']:.1f}s "
         f"(place={art.placement_action})"
     )
-    print(f"  final_pcb: {art.final_pcb}")
+    if art.report.get("error"):
+        print(f"  error:     {art.report['error']}")
+    if art.final_pcb is not None:
+        print(f"  final_pcb: {art.final_pcb}")
     print(f"  report:    {art.report_json}")
-    print(
-        f"  drc:       {drc_str} | non_oct={art.audit['non_oct_segments']} | "
-        f"vias={art.audit['total_vias']} len={art.audit['total_track_length_mm']:.1f}mm"
-    )
+    if art.audit is not None:
+        d = art.drc
+        drc_str = (
+            f"viol={d['violations']} opens={d['unconnected']} parity={d['schematic_parity']} "
+            f"stable={d.get('byte_stable_refill')}"
+            if d is not None
+            else "skipped"
+        )
+        print(
+            f"  drc:       {drc_str} | non_oct={art.audit['non_oct_segments']} | "
+            f"vias={art.audit['total_vias']} len={art.audit['total_track_length_mm']:.1f}mm"
+        )
     if art.silk_report is not None:
         s = art.silk_report
         print(
             f"  silk:      front={s['front_labels']} back_overflow={s['back_overflow']} "
-            f"dots={s['pin1_dots']} nonzero_angles={s['nonzero_angle_count']} "
-            f"silk_drc={s['silk_drc_violations']}"
+            f"unplaced={len(s['unplaced_refs'])} dots={s['pin1_dots']} "
+            f"nonzero_angles={s['nonzero_angle_count']} silk_drc={s['silk_drc_violations']}"
         )
     if art.render is not None:
         print(f"  preview:   {art.render.preview_png}")
@@ -363,19 +360,19 @@ def _cmd_render(args: argparse.Namespace) -> int:
 
     try:
         finish = _parse_finish(args.finish)
-    except ValueError as exc:
+        art = render_kicad_catalog(
+            args.board,
+            args.out_dir,
+            source_dir=args.source_dir,
+            quarter=args.quarter,
+            samples=args.samples,
+            shadows=args.shadows,
+            fab_options=finish,
+        )
+    except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    art = render_kicad_catalog(
-        args.board,
-        args.out_dir,
-        source_dir=args.source_dir,
-        quarter=args.quarter,
-        samples=args.samples,
-        shadows=args.shadows,
-        fab_options=finish,
-    )
     if args.json:
         print(json.dumps(art.to_summary(), indent=2))
         return 0
@@ -435,9 +432,29 @@ def main(argv: list[str] | None = None) -> int:
 
         return server_main(raw_argv[1:])
     if raw_argv and raw_argv[0] == "daemon":
-        from slime.compat.daemon import run_stdio_daemon
+        from slime.compat import daemon as daemon_mod
 
-        return run_stdio_daemon()
+        daemon_main = getattr(daemon_mod, "main", None)
+        if callable(daemon_main):
+            return int(daemon_main(raw_argv[1:]))
+        p_daemon = argparse.ArgumentParser(
+            prog="slime daemon",
+            description="Run zero-disk NDJSON stdio daemon (Freerouting daemon protocol v1).",
+        )
+        p_daemon.add_argument(
+            "--max-frame-bytes",
+            type=int,
+            default=None,
+            help="Maximum NDJSON frame size in bytes (>= 256).",
+        )
+        d_args = p_daemon.parse_args(raw_argv[1:])
+        kwargs: dict = {}
+        if d_args.max_frame_bytes is not None:
+            if d_args.max_frame_bytes < 256:
+                print("error: --max-frame-bytes must be >= 256", file=sys.stderr)
+                return 2
+            kwargs["max_frame_bytes"] = d_args.max_frame_bytes
+        return daemon_mod.run_stdio_daemon(**kwargs)
 
     parser = argparse.ArgumentParser(
         prog="slime",

@@ -4,9 +4,10 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import sys
 import unittest
 
-from slime.route.config import add_route_cli_args, route_config_from_args
+from slime.route.config import add_route_cli_args, route_config_from_args, route_succeeded
 from slime.route.kernel import ensure_kernel_built
 from slime.route.solver import route_board
 
@@ -36,14 +37,15 @@ def main(argv=None) -> int:
         res = unittest.TextTestRunner(verbosity=2).run(suite)
         return 0 if res.wasSuccessful() else 1
     if args.cmd == "run":
-        cfg = route_config_from_args(args)
-        res = route_board(args.input, args.out, donor_pcb=args.donor, cfg=cfg)
+        try:
+            cfg = route_config_from_args(args)
+            res = route_board(args.input, args.out, donor_pcb=args.donor, cfg=cfg)
+        except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
         if getattr(args, "json", False):
             print(json.dumps(res, indent=2, sort_keys=True))
-        drc = res["drc"]
-        if drc.get("drc_skipped"):
-            return 0 if (res.get("grid_solved_clean") and not res.get("cancelled")) else 2
-        return 0 if (drc["violations"] == 0 and drc["unconnected"] == 0 and drc["schematic_parity"] == 0) else 2
+        return 0 if route_succeeded(res) else 2
     return 2
 
 

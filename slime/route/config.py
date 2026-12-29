@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass, field, fields
 import json
 import math
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from slime.config import (
     DEFAULT_MAX_ITERS,
@@ -18,6 +18,105 @@ from slime.config import (
     DEFAULT_TURN_COST,
     DEFAULT_VIA_COST,
 )
+
+
+DEFAULT_MAX_GRID_CELLS = 4_000_000
+
+_BOOL_CONFIG_FIELDS = (
+    "fast_mode",
+    "use_physarum",
+    "enforce_octilinear",
+    "straighten_octilinear",
+    "lock_existing_copper",
+    "run_drc",
+    "self_heal",
+    "heal_starved_thermals",
+    "auto_config",
+)
+
+
+def _validate_str_list(val: Any, name: str, *, allow_none: bool = False) -> Optional[List[str]]:
+    if val is None:
+        if allow_none:
+            return None
+        raise ValueError(f"{name} must be a list/tuple/set of strings, got None")
+    if isinstance(val, (str, bytes)) or not isinstance(val, (list, tuple, set)):
+        raise ValueError(f"{name} must be a list/tuple/set of strings, got {type(val).__name__}")
+    out: List[str] = []
+    for item in val:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"{name} entries must be non-empty strings, got {item!r}")
+        out.append(item)
+    return out
+
+
+def _validate_positive_float_map(val: Any, name: str) -> None:
+    if not isinstance(val, Mapping):
+        raise ValueError(f"{name} must be a mapping of net name -> positive float, got {type(val).__name__}")
+    for k, v in val.items():
+        if not isinstance(k, str) or not k.strip():
+            raise ValueError(f"{name} keys must be non-empty strings, got {k!r}")
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) or float(v) <= 0.0:
+            raise ValueError(f"{name}[{k!r}] must be a finite positive number, got {v!r}")
+
+
+def _validate_str_map(val: Any, name: str) -> None:
+    if not isinstance(val, Mapping):
+        raise ValueError(f"{name} must be a mapping of str -> str, got {type(val).__name__}")
+    for k, v in val.items():
+        if not isinstance(k, str) or not k.strip():
+            raise ValueError(f"{name} keys must be non-empty strings, got {k!r}")
+        if not isinstance(v, str) or not v.strip():
+            raise ValueError(f"{name}[{k!r}] must be a non-empty string, got {v!r}")
+
+
+def _validate_direct_returns(val: Any) -> List[Tuple[str, str, str, float]]:
+    if isinstance(val, (str, bytes)) or not isinstance(val, (list, tuple)):
+        raise ValueError("direct_returns must be a sequence of 4-tuples (name, pad_a, pad_b, width_mm)")
+    out: List[Tuple[str, str, str, float]] = []
+    for idx, row in enumerate(val):
+        if isinstance(row, (str, bytes)) or not isinstance(row, (list, tuple)) or len(row) != 4:
+            raise ValueError(
+                f"direct_returns[{idx}] must be a 4-tuple (name, pad_a, pad_b, width_mm), got {row!r}"
+            )
+        dname, pad_a, pad_b, w_mm = row
+        if not isinstance(dname, str) or not dname.strip():
+            raise ValueError(f"direct_returns[{idx}][0] (name) must be a non-empty string, got {dname!r}")
+        if not isinstance(pad_a, str) or not pad_a.strip():
+            raise ValueError(f"direct_returns[{idx}][1] (pad_a) must be a non-empty string, got {pad_a!r}")
+        if not isinstance(pad_b, str) or not pad_b.strip():
+            raise ValueError(f"direct_returns[{idx}][2] (pad_b) must be a non-empty string, got {pad_b!r}")
+        if isinstance(w_mm, bool) or not isinstance(w_mm, (int, float)) or not math.isfinite(float(w_mm)) or float(w_mm) <= 0.0:
+            raise ValueError(f"direct_returns[{idx}][3] (width_mm) must be a finite positive number, got {w_mm!r}")
+        out.append((dname, pad_a, pad_b, float(w_mm)))
+    return out
+
+
+def route_succeeded(summary: Mapping[str, Any]) -> bool:
+    """Canonical success predicate shared across CLI and build entry points."""
+    if not isinstance(summary, Mapping):
+        return False
+    if summary.get("cancelled"):
+        return False
+    drc = summary.get("drc")
+    if not isinstance(drc, Mapping) or drc.get("drc_skipped"):
+        if not summary.get("grid_solved_clean"):
+            return False
+        if int(summary.get("grid_final_conflicts", 0) or 0) != 0:
+            return False
+        if summary.get("plane_drop_misses"):
+            return False
+        for fail in summary.get("unrouted_net_failures") or ():
+            ftype = fail.get("failure_type", "") if isinstance(fail, Mapping) else getattr(fail, "failure_type", "")
+            if ftype != "pin_escape_fallback":
+                return False
+        return True
+    viols = drc.get("violations")
+    unconn = drc.get("unconnected")
+    parity = drc.get("schematic_parity")
+    if viols is None or unconn is None or parity is None:
+        return False
+    return int(viols) == 0 and int(unconn) == 0 and int(parity) == 0
 
 
 @dataclass
@@ -67,11 +166,19 @@ class RouteConfig:
     auto_config: bool = True
     # Automatic backup seed / relaxed layer-cost retries when self_heal=True leaves conflicts or opens
     auto_retry_seeds: int = 2
+    # Safety cap on per-layer routing grid cells (W * H) to prevent runaway memory allocations
+    max_grid_cells: int = DEFAULT_MAX_GRID_CELLS
 
     def validate(self) -> "RouteConfig":
-        """Validate scalar bounds and types; raises ValueError on invalid config."""
+        """Validate scalar, mapping, and sequence types and bounds; raises ValueError on invalid config."""
+        for bname in _BOOL_CONFIG_FIELDS:
+            bval = getattr(self, bname)
+            if not isinstance(bval, bool):
+                raise ValueError(f"{bname} must be a bool, got {bval!r} ({type(bval).__name__})")
         if isinstance(self.step_um, bool) or not isinstance(self.step_um, int) or self.step_um < 0:
             raise ValueError(f"step_um must be a non-negative int (0 = auto), got {self.step_um!r}")
+        if isinstance(self.max_grid_cells, bool) or not isinstance(self.max_grid_cells, int) or self.max_grid_cells < 1:
+            raise ValueError(f"max_grid_cells must be a positive int, got {self.max_grid_cells!r}")
         if isinstance(self.auto_retry_seeds, bool) or not isinstance(self.auto_retry_seeds, int) or self.auto_retry_seeds < 0:
             raise ValueError(f"auto_retry_seeds must be a non-negative int, got {self.auto_retry_seeds!r}")
         if isinstance(self.max_iters, bool) or not isinstance(self.max_iters, int) or self.max_iters < 0:
@@ -92,19 +199,40 @@ class RouteConfig:
             raise ValueError(f"physarum_gamma must be in (0, 4], got {self.physarum_gamma!r}")
         if isinstance(self.physarum_iters, bool) or not isinstance(self.physarum_iters, int) or self.physarum_iters < 0:
             raise ValueError(f"physarum_iters must be a non-negative int, got {self.physarum_iters!r}")
+        if self.physarum_remote is not None and not isinstance(self.physarum_remote, str):
+            raise ValueError(f"physarum_remote must be a string or None, got {self.physarum_remote!r}")
         if self.via_od_override_um is not None and (
-            isinstance(self.via_od_override_um, bool) or self.via_od_override_um <= 0
+            isinstance(self.via_od_override_um, bool)
+            or not isinstance(self.via_od_override_um, int)
+            or self.via_od_override_um <= 0
         ):
-            raise ValueError(f"via_od_override_um must be positive, got {self.via_od_override_um!r}")
+            raise ValueError(f"via_od_override_um must be a positive int, got {self.via_od_override_um!r}")
         if self.via_drill_override_um is not None and (
-            isinstance(self.via_drill_override_um, bool) or self.via_drill_override_um <= 0
+            isinstance(self.via_drill_override_um, bool)
+            or not isinstance(self.via_drill_override_um, int)
+            or self.via_drill_override_um <= 0
         ):
-            raise ValueError(f"via_drill_override_um must be positive, got {self.via_drill_override_um!r}")
+            raise ValueError(f"via_drill_override_um must be a positive int, got {self.via_drill_override_um!r}")
+        if self.layer_costs is not None:
+            if isinstance(self.layer_costs, (str, bytes)) or not isinstance(self.layer_costs, (list, tuple)) or not self.layer_costs:
+                raise ValueError(f"layer_costs must be a non-empty list of non-negative numbers, got {self.layer_costs!r}")
+            for lc in self.layer_costs:
+                if isinstance(lc, bool) or not isinstance(lc, (int, float)) or not math.isfinite(float(lc)) or float(lc) < 0.0:
+                    raise ValueError(f"layer_costs entries must be finite non-negative numbers, got {lc!r}")
+        _validate_positive_float_map(self.target_widths_mm, "target_widths_mm")
+        _validate_positive_float_map(self.min_widths_mm, "min_widths_mm")
+        _validate_str_map(self.layer_locked_nets, "layer_locked_nets")
+        _validate_str_map(self.preseed_donor_nets, "preseed_donor_nets")
+        self.direct_returns = _validate_direct_returns(self.direct_returns)
+        self.ignore_nets = _validate_str_list(self.ignore_nets, "ignore_nets", allow_none=False) or []
+        self.ignore_net_classes = _validate_str_list(self.ignore_net_classes, "ignore_net_classes", allow_none=False) or []
+        self.include_nets = _validate_str_list(self.include_nets, "include_nets", allow_none=True)
+        self.dedicated_plane_layers = _validate_str_list(self.dedicated_plane_layers, "dedicated_plane_layers", allow_none=True)
         return self
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "RouteConfig":
-        """Build a `RouteConfig` from a mapping, rejecting unknown keys loudly."""
+        """Build a `RouteConfig` from a mapping, rejecting unknown keys and malformed types loudly."""
         if not isinstance(data, Mapping):
             raise ValueError(f"RouteConfig expects a JSON object, got {type(data).__name__}")
         valid_keys = {f.name for f in fields(cls)}
@@ -114,13 +242,24 @@ class RouteConfig:
         kwargs: Dict[str, Any] = {}
         for k, v in data.items():
             if k == "direct_returns":
-                if not isinstance(v, Sequence) or isinstance(v, (str, bytes)):
-                    raise ValueError("direct_returns must be a list of [name, pad_a, pad_b, width_mm]")
-                kwargs[k] = [tuple(r) for r in v]
+                kwargs[k] = _validate_direct_returns(v)
             elif k in ("ignore_nets", "ignore_net_classes"):
-                kwargs[k] = list(v or [])
+                kwargs[k] = _validate_str_list(v, k, allow_none=False)
             elif k in ("include_nets", "dedicated_plane_layers"):
-                kwargs[k] = None if v is None else list(v)
+                kwargs[k] = _validate_str_list(v, k, allow_none=True)
+            elif k in ("target_widths_mm", "min_widths_mm"):
+                _validate_positive_float_map(v, k)
+                kwargs[k] = {str(nk): float(nv) for nk, nv in v.items()}
+            elif k in ("layer_locked_nets", "preseed_donor_nets"):
+                _validate_str_map(v, k)
+                kwargs[k] = dict(v)
+            elif k == "layer_costs":
+                if v is None:
+                    kwargs[k] = None
+                elif isinstance(v, (str, bytes)) or not isinstance(v, (list, tuple)):
+                    raise ValueError(f"layer_costs must be a list of numbers or None, got {type(v).__name__}")
+                else:
+                    kwargs[k] = list(v)
             else:
                 kwargs[k] = v
         return cls(**kwargs).validate()
@@ -191,6 +330,7 @@ class RouteConfig:
                 "heal_starved_thermals": {"type": "boolean", "default": True},
                 "auto_config": {"type": "boolean", "default": True},
                 "auto_retry_seeds": {"type": "integer", "minimum": 0, "default": 2},
+                "max_grid_cells": {"type": "integer", "minimum": 1, "default": DEFAULT_MAX_GRID_CELLS},
             },
         }
 

@@ -271,6 +271,11 @@ class SpecctraDesign:
     keepouts: List[SpecctraKeepout] = field(default_factory=list)
     default_width_mm: float = 0.2
     default_clearance_mm: float = 0.15
+    min_track_width_mm: float = 0.0
+    min_clearance_mm: float = 0.0
+    min_via_od_mm: float = 0.0
+    min_via_drill_mm: float = 0.0
+    min_via_annular_mm: float = 0.0
     edge_clearance_mm: float = 0.3
     hole_clearance_mm: float = 0.2
     hole_to_hole_mm: float = 0.25
@@ -404,8 +409,27 @@ def split_design_spec(spec: Union[str, Path]) -> Tuple[Path, List[Path]]:
     return Path(parts[0]), [Path(p) for p in parts[1:]]
 
 
-def _apply_rules_sidecar(design: SpecctraDesign, path: Path) -> None:
-    text = path.read_text(encoding="utf-8", errors="replace")
+def _enforce_hard_minima(design: SpecctraDesign) -> None:
+    """Enforce hard board minima (`>=`) after all sidecars, defaults, and netclass updates."""
+    if design.min_track_width_mm > 0:
+        design.default_width_mm = max(design.default_width_mm, design.min_track_width_mm)
+        for nc in design.classes.values():
+            if nc.width_mm is not None and nc.width_mm > 0:
+                nc.width_mm = max(nc.width_mm, design.min_track_width_mm)
+    if design.min_clearance_mm > 0:
+        design.default_clearance_mm = max(design.default_clearance_mm, design.min_clearance_mm)
+        for nc in design.classes.values():
+            if nc.clearance_mm is not None and nc.clearance_mm > 0:
+                nc.clearance_mm = max(nc.clearance_mm, design.min_clearance_mm)
+    if design.min_via_drill_mm > 0:
+        design.via_drill_mm = max(design.via_drill_mm, design.min_via_drill_mm)
+    annular_floor = design.via_drill_mm + (
+        2.0 * design.min_via_annular_mm if design.min_via_annular_mm > 0 else 0.05
+    )
+    design.via_od_mm = max(design.via_od_mm, design.min_via_od_mm, annular_floor)
+
+
+def _apply_rules_text(design: SpecctraDesign, text: str) -> None:
     roots = parse_sexpr(text)
     for root in roots:
         if not isinstance(root, list):
@@ -442,6 +466,10 @@ def _apply_rules_sidecar(design: SpecctraDesign, path: Path) -> None:
                         nc.clearance_mm = c
 
 
+def _apply_rules_sidecar(design: SpecctraDesign, path: Path) -> None:
+    _apply_rules_text(design, path.read_text(encoding="utf-8", errors="replace"))
+
+
 def _parse_dru_length_mm(tokens: Sequence[Any]) -> Optional[float]:
     """Parse a KiCad `.kicad_dru` length like `0.25mm`, `150um`, or `0.25 mm` into mm."""
     if not tokens:
@@ -457,9 +485,8 @@ def _parse_dru_length_mm(tokens: Sequence[Any]) -> Optional[float]:
     return val * _UNIT_TO_MM.get(unit, 1.0)
 
 
-def _apply_kicad_dru_sidecar(design: SpecctraDesign, path: Path) -> None:
+def _apply_kicad_dru_text(design: SpecctraDesign, raw_txt: str) -> None:
     """Parse KiCad `.kicad_dru` rules safely (stripping `#` comments and scoping conditional rules)."""
-    raw_txt = path.read_text(encoding="utf-8", errors="replace")
     dru_txt = _DRU_COMMENT_RE.sub("", raw_txt)
     roots = parse_sexpr(dru_txt)
     for node in roots:
@@ -492,88 +519,108 @@ def _apply_kicad_dru_sidecar(design: SpecctraDesign, path: Path) -> None:
             elif ckind == "edge_clearance":
                 design.edge_clearance_mm = max(design.edge_clearance_mm, val_mm)
             elif ckind == "clearance":
+                design.min_clearance_mm = max(design.min_clearance_mm, val_mm)
                 design.default_clearance_mm = max(design.default_clearance_mm, val_mm)
             elif ckind == "track_width":
+                design.min_track_width_mm = max(design.min_track_width_mm, val_mm)
                 design.default_width_mm = max(design.default_width_mm, val_mm)
             elif ckind == "via_diameter":
+                design.min_via_od_mm = max(design.min_via_od_mm, val_mm)
                 design.via_od_mm = max(design.via_od_mm, val_mm)
             elif ckind in ("via_hole", "hole_size"):
+                design.min_via_drill_mm = max(design.min_via_drill_mm, val_mm)
                 design.via_drill_mm = max(design.via_drill_mm, val_mm)
+            elif ckind == "annular_width":
+                design.min_via_annular_mm = max(design.min_via_annular_mm, val_mm)
 
 
-def _apply_kicad_pro_sidecar(design: SpecctraDesign, path: Path) -> None:
+def _apply_kicad_dru_sidecar(design: SpecctraDesign, path: Path) -> None:
+    _apply_kicad_dru_text(design, path.read_text(encoding="utf-8", errors="replace"))
+
+
+def _apply_kicad_pro_text(design: SpecctraDesign, raw_txt: str) -> None:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        data = json.loads(raw_txt)
+    except json.JSONDecodeError:
         return
     if not isinstance(data, dict):
         return
-    # Read board.design_settings.rules that Specctra DSN loses (min_track_width, edge/hole clearance, via rules)
+    # Read board.design_settings.rules that Specctra DSN loses (hard minima & clearances)
     board_cfg = data.get("board")
-    min_via_annular = 0.0
-    min_through_drill = 0.0
     if isinstance(board_cfg, dict):
         ds = board_cfg.get("design_settings")
         rules = ds.get("rules") if isinstance(ds, dict) else None
         if isinstance(rules, dict):
             mtw = rules.get("min_track_width")
-            if isinstance(mtw, (int, float)) and mtw > 0:
-                design.default_width_mm = min(design.default_width_mm, float(mtw))
+            if isinstance(mtw, (int, float)) and not isinstance(mtw, bool) and mtw > 0:
+                val = float(mtw)
+                design.min_track_width_mm = max(design.min_track_width_mm, val)
+                design.default_width_mm = max(design.min_track_width_mm, val)
             mc = rules.get("min_clearance")
-            if isinstance(mc, (int, float)) and mc > 0:
-                design.default_clearance_mm = max(design.default_clearance_mm, float(mc))
+            if isinstance(mc, (int, float)) and not isinstance(mc, bool) and mc > 0:
+                val = float(mc)
+                design.min_clearance_mm = max(design.min_clearance_mm, val)
+                design.default_clearance_mm = max(design.default_clearance_mm, val)
             mec = rules.get("min_copper_edge_clearance")
-            if isinstance(mec, (int, float)) and mec > 0:
+            if isinstance(mec, (int, float)) and not isinstance(mec, bool) and mec > 0:
                 design.edge_clearance_mm = max(design.edge_clearance_mm, float(mec))
             mhc = rules.get("min_hole_clearance")
-            if isinstance(mhc, (int, float)) and mhc > 0:
+            if isinstance(mhc, (int, float)) and not isinstance(mhc, bool) and mhc > 0:
                 design.hole_clearance_mm = max(design.hole_clearance_mm, float(mhc))
             mh2h = rules.get("min_hole_to_hole")
-            if isinstance(mh2h, (int, float)) and mh2h > 0:
+            if isinstance(mh2h, (int, float)) and not isinstance(mh2h, bool) and mh2h > 0:
                 design.hole_to_hole_mm = max(design.hole_to_hole_mm, float(mh2h))
             mva = rules.get("min_via_annular_width")
-            if isinstance(mva, (int, float)) and mva > 0:
-                min_via_annular = float(mva)
+            if isinstance(mva, (int, float)) and not isinstance(mva, bool) and mva > 0:
+                design.min_via_annular_mm = max(design.min_via_annular_mm, float(mva))
             mtd = rules.get("min_through_hole_diameter")
-            if isinstance(mtd, (int, float)) and mtd > 0:
-                min_through_drill = float(mtd)
+            if isinstance(mtd, (int, float)) and not isinstance(mtd, bool) and mtd > 0:
+                design.min_via_drill_mm = max(design.min_via_drill_mm, float(mtd))
             mvd = rules.get("min_via_diameter")
-            if isinstance(mvd, (int, float)) and mvd > 0:
-                new_od = min(design.via_od_mm, float(mvd))
-                if min_through_drill > 0:
-                    new_od = max(new_od, min_through_drill + 2.0 * min_via_annular)
-                design.via_od_mm = new_od
-                if min_via_annular > 0 and design.via_drill_mm > design.via_od_mm - 2.0 * min_via_annular:
-                    design.via_drill_mm = max(min_through_drill or 0.1, design.via_od_mm - 2.0 * min_via_annular)
-                elif min_through_drill > 0 and design.via_drill_mm < min_through_drill:
-                    design.via_drill_mm = min_through_drill
+            if isinstance(mvd, (int, float)) and not isinstance(mvd, bool) and mvd > 0:
+                design.min_via_od_mm = max(design.min_via_od_mm, float(mvd))
 
     ns = data.get("net_settings")
-    if not isinstance(ns, dict):
+    if isinstance(ns, dict):
+        for cls in ns.get("classes") or ():
+            if not isinstance(cls, dict) or not cls.get("name"):
+                continue
+            cname = str(cls["name"])
+            nc = design.classes.setdefault(cname, SpecctraNetClass(name=cname))
+            if isinstance(cls.get("track_width"), (int, float)) and not isinstance(cls.get("track_width"), bool) and cls["track_width"] > 0:
+                nc.width_mm = float(cls["track_width"])
+            if isinstance(cls.get("clearance"), (int, float)) and not isinstance(cls.get("clearance"), bool) and cls["clearance"] > 0:
+                nc.clearance_mm = float(cls["clearance"])
+            if cname.lower() == "default":
+                vd = cls.get("via_diameter")
+                vdr = cls.get("via_drill")
+                if (
+                    isinstance(vd, (int, float))
+                    and not isinstance(vd, bool)
+                    and vd > 0
+                    and isinstance(vdr, (int, float))
+                    and not isinstance(vdr, bool)
+                    and 0 < vdr < vd
+                ):
+                    design.via_od_mm = float(vd)
+                    design.via_drill_mm = float(vdr)
+        assignments = ns.get("netclass_assignments")
+        if isinstance(assignments, dict):
+            for net_name, cls_list in assignments.items():
+                names = cls_list if isinstance(cls_list, list) else [cls_list]
+                for cn in names:
+                    nc = design.classes.setdefault(str(cn), SpecctraNetClass(name=str(cn)))
+                    if net_name not in nc.nets:
+                        nc.nets.append(str(net_name))
+    _enforce_hard_minima(design)
+
+
+def _apply_kicad_pro_sidecar(design: SpecctraDesign, path: Path) -> None:
+    try:
+        raw_txt = path.read_text(encoding="utf-8")
+    except OSError:
         return
-    for cls in ns.get("classes") or ():
-        if not isinstance(cls, dict) or not cls.get("name"):
-            continue
-        cname = str(cls["name"])
-        nc = design.classes.setdefault(cname, SpecctraNetClass(name=cname))
-        if isinstance(cls.get("track_width"), (int, float)) and cls["track_width"] > 0:
-            nc.width_mm = float(cls["track_width"])
-        if isinstance(cls.get("clearance"), (int, float)) and cls["clearance"] > 0:
-            nc.clearance_mm = float(cls["clearance"])
-        if cname.lower() == "default":
-            vd = cls.get("via_diameter")
-            vdr = cls.get("via_drill")
-            if isinstance(vd, (int, float)) and vd > 0 and isinstance(vdr, (int, float)) and 0 < vdr < vd:
-                design.via_od_mm = min(design.via_od_mm, float(vd))
-                design.via_drill_mm = min(design.via_drill_mm, float(vdr))
-    assignments = ns.get("netclass_assignments")
-    if isinstance(assignments, dict):
-        for net_name, cls_list in assignments.items():
-            names = cls_list if isinstance(cls_list, list) else [cls_list]
-            for cn in names:
-                nc = design.classes.setdefault(str(cn), SpecctraNetClass(name=str(cn)))
-                if net_name not in nc.nets:
-                    nc.nets.append(str(net_name))
+    _apply_kicad_pro_text(design, raw_txt)
 
 
 _ADJACENT_SIDECAR_EXTS: Tuple[str, ...] = (".kicad_pro", ".kicad_pcb", ".kicad_dru", ".rules")
@@ -656,10 +703,8 @@ def _drill_geom_from_kicad_pad(
     return (geom, is_pth_slot)
 
 
-def _apply_kicad_pcb_sidecar(design: SpecctraDesign, path: Path) -> None:
-    """Extract footprint/pad clearance overrides, PTH/NPTH drills & slots, and pour nets from `.kicad_pcb` (zero `pcbnew`)."""
-    text = path.read_text(encoding="utf-8", errors="replace")
-
+def _apply_kicad_pcb_text(design: SpecctraDesign, text: str) -> None:
+    """Extract footprint/pad clearance overrides, PTH/NPTH drills & slots, and pour nets from `.kicad_pcb` text (zero `pcbnew`)."""
     for head, start, end in iter_top_level_sexpr_spans(text):
         if head in ("footprint", "module"):
             parsed = parse_sexpr(text[start:end])
@@ -727,31 +772,40 @@ def _apply_kicad_pcb_sidecar(design: SpecctraDesign, path: Path) -> None:
                         design.pour_nets.add(nn)
 
 
-def load_dsn(
-    path_or_text: Union[str, Path],
+def _apply_kicad_pcb_sidecar(design: SpecctraDesign, path: Path) -> None:
+    _apply_kicad_pcb_text(design, path.read_text(encoding="utf-8", errors="replace"))
+
+
+def apply_sidecar_texts(
+    design: SpecctraDesign,
+    *,
+    kicad_pro_text: Optional[str] = None,
+    kicad_pcb_text: Optional[str] = None,
+    kicad_dru_text: Optional[str] = None,
+    rules_text: Optional[str] = None,
+) -> SpecctraDesign:
+    """Apply inline sidecar texts in canonical `.kicad_pro -> .kicad_pcb -> .kicad_dru -> .rules` order (zero disk I/O)."""
+    if kicad_pro_text and kicad_pro_text.strip():
+        _apply_kicad_pro_text(design, kicad_pro_text)
+    if kicad_pcb_text and kicad_pcb_text.strip():
+        _apply_kicad_pcb_text(design, kicad_pcb_text)
+    if kicad_dru_text and kicad_dru_text.strip():
+        _apply_kicad_dru_text(design, kicad_dru_text)
+    if rules_text and rules_text.strip():
+        _apply_rules_text(design, rules_text)
+    _enforce_hard_minima(design)
+    return design
+
+
+def parse_dsn_text(
+    text: str,
     *,
     flip_y: bool = True,
-    sidecars: Optional[Sequence[Union[str, Path]]] = None,
-    load_adjacent_files: bool = False,
 ) -> SpecctraDesign:
-    """Load a Specctra `.dsn` from a file path (including `+`-joined sidecars) or raw S-expression text."""
-    extra_paths: List[Path] = [Path(p) for p in (sidecars or ())]
-    raw_str = str(path_or_text)
-    if "\n" not in raw_str and not raw_str.lstrip().startswith("("):
-        main_path, split_extras = split_design_spec(raw_str)
-        text = main_path.read_text(encoding="utf-8", errors="replace")
-        source_path = main_path
-        explicit_paths = split_extras + extra_paths
-        if load_adjacent_files:
-            explicit_resolved = {p.resolve() for p in explicit_paths if p.is_file()}
-            adj_paths = [p for p in discover_adjacent_sidecars(main_path) if p.resolve() not in explicit_resolved]
-            extra_paths = adj_paths + explicit_paths
-        else:
-            extra_paths = explicit_paths
-    else:
-        text = raw_str
-        source_path = Path("inline.dsn")
-
+    """Pure inline Specctra `.dsn` parser. NEVER opens or probes any filesystem path."""
+    if not isinstance(text, str):
+        raise ValueError("DSN text must be a string")
+    source_path = Path("inline.dsn")
     roots = parse_sexpr(text)
     pcb = next((r for r in roots if isinstance(r, list) and _head(r) == "pcb"), None)
     if pcb is None:
@@ -1018,7 +1072,41 @@ def load_dsn(
             locked = bool(type_node and len(type_node) >= 2 and str(type_node[1]).lower() in ("fix", "protect"))
             design.vias.append(SpecctraVia(padstack=psname, xy_mm=xy, net=nname, locked=locked))
 
-    # 6. Apply sidecars (.rules, .kicad_dru, .kicad_pro, .kicad_pcb)
+    _enforce_hard_minima(design)
+    return design
+
+
+def load_dsn(
+    path_or_text: Union[str, Path],
+    *,
+    flip_y: bool = True,
+    sidecars: Optional[Sequence[Union[str, Path]]] = None,
+    load_adjacent_files: bool = False,
+) -> SpecctraDesign:
+    """Load a Specctra `.dsn` from a file path (including `+`-joined sidecars) or raw S-expression text."""
+    extra_paths: List[Path] = [Path(p) for p in (sidecars or ())]
+    raw_str = str(path_or_text)
+    if "\n" not in raw_str and not raw_str.lstrip().startswith("("):
+        main_path, split_extras = split_design_spec(raw_str)
+        text = main_path.read_text(encoding="utf-8", errors="replace")
+        source_path = main_path
+        explicit_paths = split_extras + extra_paths
+        if load_adjacent_files:
+            explicit_resolved = {p.resolve() for p in explicit_paths if p.is_file()}
+            adj_paths = [p for p in discover_adjacent_sidecars(main_path) if p.resolve() not in explicit_resolved]
+            extra_paths = adj_paths + explicit_paths
+        else:
+            extra_paths = explicit_paths
+    else:
+        text = raw_str
+        source_path = Path("inline.dsn")
+
+    design = parse_dsn_text(text, flip_y=flip_y)
+    design.source_path = source_path
+    if not design.name:
+        design.name = source_path.stem
+
+    # Apply file sidecars (.rules, .kicad_dru, .kicad_pro, .kicad_pcb)
     seen_sidecars: Set[Path] = set()
     for sc in extra_paths:
         if not sc.is_file():
@@ -1038,6 +1126,7 @@ def load_dsn(
         elif suf == ".kicad_pcb":
             _apply_kicad_pcb_sidecar(design, sc)
 
+    _enforce_hard_minima(design)
     return design
 
 
@@ -1064,11 +1153,88 @@ def _resolve_pad_layers(shape_layer: str, all_layers: List[str]) -> List[str]:
     return [shape_layer] if shape_layer in all_layers else []
 
 
+def resolve_dsn_route_config(
+    dsn: SpecctraDesign,
+    cfg: Optional[RouteConfig] = None,
+) -> RouteConfig:
+    """Resolve one effective `RouteConfig` merging DSN netclass target widths and hard board minima."""
+    _enforce_hard_minima(dsn)
+    rc = RouteConfig.from_dict(cfg.to_dict()) if cfg is not None else RouteConfig()
+
+    min_w = max(0.0, float(dsn.min_track_width_mm))
+    if min_w > 0:
+        for nn, w in list(rc.target_widths_mm.items()):
+            rc.target_widths_mm[nn] = max(float(w), min_w)
+        for nn, w in list(rc.min_widths_mm.items()):
+            rc.min_widths_mm[nn] = max(float(w), min_w)
+
+    for nc in dsn.classes.values():
+        if nc.width_mm and nc.width_mm > 0:
+            eff_w = max(float(nc.width_mm), min_w)
+            for nn in nc.nets:
+                rc.target_widths_mm.setdefault(nn, eff_w)
+
+    # Validate explicit via overrides against hard minima & annular ring floor
+    min_od_um = round(dsn.min_via_od_mm * 1000.0) if dsn.min_via_od_mm > 0 else 0
+    min_drill_um = round(dsn.min_via_drill_mm * 1000.0) if dsn.min_via_drill_mm > 0 else 0
+    min_ann_um = round(dsn.min_via_annular_mm * 1000.0) if dsn.min_via_annular_mm > 0 else 0
+    eff_drill_um = (
+        int(rc.via_drill_override_um)
+        if rc.via_drill_override_um is not None
+        else max(75, round(dsn.via_drill_mm * 1000.0))
+    )
+    eff_od_um = (
+        int(rc.via_od_override_um)
+        if rc.via_od_override_um is not None
+        else max(150, round(dsn.via_od_mm * 1000.0))
+    )
+    if rc.via_drill_override_um is not None and eff_drill_um < min_drill_um:
+        raise ValueError(
+            f"via_drill_override_um ({eff_drill_um} um) undercuts board minimum drill ({min_drill_um} um)"
+        )
+    if rc.via_od_override_um is not None and eff_od_um < min_od_um:
+        raise ValueError(
+            f"via_od_override_um ({eff_od_um} um) undercuts board minimum via diameter ({min_od_um} um)"
+        )
+    req_od_for_ann = eff_drill_um + 2 * min_ann_um
+    if eff_od_um <= eff_drill_um or (min_ann_um > 0 and eff_od_um < req_od_for_ann):
+        raise ValueError(
+            f"Impossible via geometry: OD={eff_od_um} um, drill={eff_drill_um} um, "
+            f"min_annular={min_ann_um} um (requires OD >= {max(eff_drill_um + 1, req_od_for_ann)} um)"
+        )
+    return rc
+
+
+def dsn_existing_copper_result(dsn: SpecctraDesign, eb: Any) -> InMemRouteResult:
+    """Import pre-existing `(wiring ...)` tracks & vias from a `SpecctraDesign` into an `InMemRouteResult`."""
+    layer_to_idx = {ln: i for i, ln in enumerate(eb.route_layers)}
+    tracks: List[Tuple[str, int, float, Tuple[float, float], Tuple[float, float]]] = []
+    for w in dsn.wires:
+        li = layer_to_idx.get(w.layer)
+        if li is None or len(w.coords_mm) < 2:
+            continue
+        for p0, p1 in zip(w.coords_mm, w.coords_mm[1:]):
+            tracks.append((w.net, li, float(w.width_mm), p0, p1))
+    vias: List[Tuple[str, float, float]] = [(v.net, float(v.xy_mm[0]), float(v.xy_mm[1])) for v in dsn.vias]
+    return InMemRouteResult(
+        tracks=tracks,
+        vias=vias,
+        route_layers=list(eb.route_layers),
+        via_od_mm=eb.via_od_um / 1000.0,
+        via_drill_mm=eb.via_drill_um / 1000.0,
+        converged=False,
+        cancelled=False,
+        iterations=0,
+        remaining_conflicts=0,
+    )
+
+
 def dsn_to_extracted_board(
     dsn: SpecctraDesign,
     cfg: Optional[RouteConfig] = None,
 ) -> Any:
     """Convert a parsed `SpecctraDesign` into a valid `ExtractedBoard` with zero `pcbnew` import."""
+    rc = resolve_dsn_route_config(dsn, cfg)
     all_cu_layers = sorted(dict.fromkeys(l.name for l in dsn.layers), key=layer_stack_sort_key)
     if not all_cu_layers:
         all_cu_layers = ["F.Cu", "B.Cu"]
@@ -1220,15 +1386,13 @@ def dsn_to_extracted_board(
         else:
             boundary = sh.box(0.0, 0.0, 20.0, 20.0)
 
-    def_w_um = max(50, round(dsn.default_width_mm * 1000.0))
-    width_um = sorted({def_w_um, max(def_w_um, 200), max(def_w_um, 250), max(def_w_um, 350), max(def_w_um, 500)})
-
-    # Merge net class rules into RouteConfig copy without mutating caller's object
-    rc = RouteConfig.from_dict(cfg.to_dict()) if cfg is not None else RouteConfig()
-    for nc in dsn.classes.values():
-        if nc.width_mm and nc.width_mm > 0:
-            for nn in nc.nets:
-                rc.target_widths_mm.setdefault(nn, nc.width_mm)
+    def_w_um = max(50, round(max(dsn.default_width_mm, dsn.min_track_width_mm) * 1000.0))
+    width_set = {def_w_um, max(def_w_um, 200), max(def_w_um, 250), max(def_w_um, 350), max(def_w_um, 500)}
+    for tw in rc.target_widths_mm.values():
+        width_set.add(max(def_w_um, round(float(tw) * 1000.0)))
+    for mw in rc.min_widths_mm.values():
+        width_set.add(max(def_w_um, round(float(mw) * 1000.0)))
+    width_um = sorted(width_set)
 
     spec = NeutralBoardSpec(
         source_path=dsn.source_path,
@@ -1245,7 +1409,7 @@ def dsn_to_extracted_board(
         # SES-only output keeps GND routed cleanly (0 unconnected); dsn.pour_nets preserves metadata.
         net_classes={k: list(v.nets) for k, v in dsn.classes.items()},
         min_track_um=def_w_um,
-        clearance_um=max(50, round(dsn.default_clearance_mm * 1000.0)),
+        clearance_um=max(50, round(max(dsn.default_clearance_mm, dsn.min_clearance_mm) * 1000.0)),
         via_od_um=max(150, round(dsn.via_od_mm * 1000.0)),
         via_drill_um=max(75, round(dsn.via_drill_mm * 1000.0)),
         hole_clr_um=max(100, round(dsn.hole_clearance_mm * 1000.0)),
@@ -1452,8 +1616,9 @@ def route_dsn_to_ses(
 ) -> Tuple[str, InMemRouteResult, SpecctraDesign, Any]:
     """End-to-end pure-Python DSN (+ sidecars) -> `route_inmem()` -> SES pipeline."""
     dsn = load_dsn(dsn_input, flip_y=flip_y, sidecars=sidecars, load_adjacent_files=load_adjacent_files)
-    eb = dsn_to_extracted_board(dsn, cfg)
-    result = call_route_inmem(eb, cfg, on_progress=on_progress, cancel_event=cancel_event)
+    eff_cfg = resolve_dsn_route_config(dsn, cfg)
+    eb = dsn_to_extracted_board(dsn, eff_cfg)
+    result = call_route_inmem(eb, eff_cfg, on_progress=on_progress, cancel_event=cancel_event)
     if stitch_gnd and not result.cancelled:
         stitched = stitch_gnd_vias(eb, result)
         if stitched:

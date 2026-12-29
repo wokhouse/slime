@@ -9,7 +9,7 @@ from typing import Any
 
 from . import engine, kicad_io
 from .engine import SlimeConfig, SlimeResult
-from .io_utils import atomic_write_json
+from .io_utils import _assert_no_symlink_components, atomic_write_json
 from .model import BoardSpec, Pose, verify_hard_geometry
 from .overrides import BoardOverrides, apply_overrides, diagnose_result
 from .plugins import HookContext, load_active_plugins
@@ -31,7 +31,17 @@ class PlanArtifacts:
 def _write_artifacts(plan: PlanArtifacts, directory: Path, board: Path | None) -> None:
     if board is not None:
         target = directory / f'{board.stem}.placed.kicad_pcb'
-        plan.placed_pcb = kicad_io.apply_poses_to_kicad(board, target, plan.result.poses)
+        if plan.result.hard_ok:
+            plan.placed_pcb = kicad_io.apply_poses_to_kicad(board, target, plan.result.poses)
+        else:
+            # Never promote a hard-invalid placement artifact; remove any stale prior .placed board.
+            plan.placed_pcb = None
+            if not target.is_symlink() and target.is_file():
+                try:
+                    if not target.samefile(board):
+                        target.unlink()
+                except OSError:
+                    pass
     plan.poses_json = kicad_io.save_poses_json(directory / 'poses.json', plan.result.poses)
     plan.report_json = atomic_write_json(directory / 'report.json', plan.report, indent=2)
     plan.overrides_json = directory / 'overrides.json'
@@ -73,6 +83,7 @@ def plan_board(source: str | Path | BoardSpec, *, out_dir: str | Path | None = N
             raise ValueError('a .kicad_pcb path or BoardSpec is required')
         spec = kicad_io.load_kicad_board(board, face=face)
     if directory is not None:
+        _assert_no_symlink_components(directory)
         directory.mkdir(parents=True, exist_ok=True)
     if isinstance(overrides, (str, Path)):
         overrides = BoardOverrides.load(overrides)

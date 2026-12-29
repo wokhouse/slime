@@ -16,6 +16,7 @@ data/
 *.o
 *.d
 *.new
+*.bak
 slime/cpp/slime_server
 slime/cpp/*.pid
 slime/cpp/*.log

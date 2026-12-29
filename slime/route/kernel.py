@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from typing import List, Optional, Sequence, Tuple
+from typing import Any, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -17,6 +17,35 @@ from slime.config import resolve_route_lib
 
 HERE = Path(__file__).resolve().parent
 SRC_PATH = HERE / "kernel.c"
+_INT16_MAX = 32767
+
+
+def _require_int(val: Any, name: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, (int, np.integer)):
+        raise ValueError(f"{name} must be an int, got {val!r}")
+    return int(val)
+
+
+def _validate_int32_array(arr: Any, name: str, lo: int, hi: int) -> np.ndarray:
+    """Validate integer dtype and `[lo, hi]` bounds BEFORE narrowing to contiguous int32."""
+    raw = np.asarray(arr).ravel()
+    if raw.size == 0:
+        return np.empty(0, dtype=np.int32)
+    if raw.dtype.kind == "O":
+        vals: List[int] = []
+        for elem in raw.tolist():
+            iv = _require_int(elem, f"{name} element")
+            if iv < lo or iv > hi:
+                raise ValueError(f"{name} value {iv} out of bounds [{lo}, {hi}]")
+            vals.append(iv)
+        return np.ascontiguousarray(vals, dtype=np.int32)
+    if raw.dtype.kind not in ("i", "u"):
+        raise ValueError(f"{name} must have integer dtype, got {raw.dtype}")
+    mn = int(raw.min())
+    mx = int(raw.max())
+    if mn < lo or mx > hi:
+        raise ValueError(f"{name} index out of bounds [{lo}, {hi}] (got range [{mn}, {mx}])")
+    return np.ascontiguousarray(raw, dtype=np.int32)
 
 
 def _find_c_compiler() -> List[str]:
@@ -137,12 +166,17 @@ class KernelHandle:
         lib.rt_create.argtypes = [ci, ci, ci, ci, ci, ci, vp, ci, ci, ci, ci, vp]
         lib.rt_create.restype = vp
         lib.rt_free.argtypes = [vp]
+        lib.rt_free.restype = None
         lib.rt_clear_history.argtypes = [vp]
+        lib.rt_clear_history.restype = None
         lib.rt_decay.argtypes = [vp, cf]
+        lib.rt_decay.restype = None
         lib.rt_paint.argtypes = [vp, vp, vp, ci, ci]
+        lib.rt_paint.restype = None
         lib.rt_conflicts.argtypes = [vp, vp, vp, ci, cf]
         lib.rt_conflicts.restype = ci
         lib.rt_available.argtypes = [vp, ci, ci, vp]
+        lib.rt_available.restype = None
         lib.rt_route_branch.argtypes = [vp, ci, vp, ci, ci, ci, ci, cu32, cf, vp, cf, cf, cf, vp, ci, vp, vp, vp, ci]
         lib.rt_route_branch.restype = ci
         lib.rt_route_plane_drop.argtypes = [vp, ci, ci, ci, cf, vp, cf, cf, vp, ci, vp, vp, vp, ci, vp]
@@ -190,30 +224,24 @@ class KernelHandle:
         self._lib.rt_decay(ptr, ct.c_float(factor))
 
     def _validate_nodes_widths(self, nodes: np.ndarray, widths: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        n_a = np.ascontiguousarray(nodes, dtype=np.int32).ravel()
-        w_a = np.ascontiguousarray(widths, dtype=np.int32).ravel()
+        n_a = _validate_int32_array(nodes, "nodes", 0, self.M - 1)
+        w_a = _validate_int32_array(widths, "widths", 0, self.K)
         if n_a.size != w_a.size:
             raise ValueError(f"nodes length ({n_a.size}) != widths length ({w_a.size})")
-        if n_a.size > 0:
-            if int(n_a.min()) < 0 or int(n_a.max()) >= self.M:
-                raise ValueError(f"node index out of bounds [0, {self.M})")
-            if int(w_a.min()) < 0 or int(w_a.max()) > self.K:
-                raise ValueError(f"width class out of bounds [0, {self.K}]")
         return n_a, w_a
 
     def paint(self, nodes: np.ndarray, widths: np.ndarray, sign: int) -> None:
         ptr = self._require_open()
-        if len(nodes) == 0 and len(widths) == 0:
-            return
+        sgn = _require_int(sign, "sign")
+        if sgn not in (-1, 1):
+            raise ValueError(f"paint sign must be +1 or -1, got {sign!r}")
         n_a, w_a = self._validate_nodes_widths(nodes, widths)
         if n_a.size == 0:
             return
-        self._lib.rt_paint(ptr, n_a.ctypes.data, w_a.ctypes.data, int(n_a.size), int(sign))
+        self._lib.rt_paint(ptr, n_a.ctypes.data, w_a.ctypes.data, int(n_a.size), sgn)
 
     def conflicts(self, nodes: np.ndarray, widths: np.ndarray, add_hist: float = 0.0) -> int:
         ptr = self._require_open()
-        if len(nodes) == 0 and len(widths) == 0:
-            return 0
         n_a, w_a = self._validate_nodes_widths(nodes, widths)
         if n_a.size == 0:
             return 0
@@ -221,12 +249,15 @@ class KernelHandle:
 
     def available(self, net_id: int, w_class: int) -> np.ndarray:
         ptr = self._require_open()
-        wc = int(w_class)
+        nid = _require_int(net_id, "net_id")
+        if nid <= 0 or nid > _INT16_MAX:
+            raise ValueError(f"net_id={nid} must be in [1, {_INT16_MAX}]")
+        wc = _require_int(w_class, "w_class")
         if wc < 0 or wc > self.K:
             raise ValueError(f"w_class={wc} out of bounds [0, {self.K}]")
         sz = self.N if wc == self.K else self.M
         out = np.empty(sz, dtype=np.uint8)
-        self._lib.rt_available(ptr, int(net_id), wc, out.ctypes.data)
+        self._lib.rt_available(ptr, nid, wc, out.ctypes.data)
         return out
 
     def route_branch(
@@ -246,7 +277,12 @@ class KernelHandle:
         phys_cost: Optional[np.ndarray] = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
         ptr = self._require_open()
-        bw, ww, tgt = int(base_w), int(wide_w), int(target)
+        nid = _require_int(net_id, "net_id")
+        if nid <= 0 or nid > _INT16_MAX:
+            raise ValueError(f"net_id={nid} must be in [1, {_INT16_MAX}]")
+        bw = _require_int(base_w, "base_w")
+        ww = _require_int(wide_w, "wide_w")
+        tgt = _require_int(target, "target")
         if bw < 0 or bw >= self.K or ww < 0 or ww >= self.K:
             raise ValueError(f"base_w={bw}, wide_w={ww} must be in [0, {self.K - 1}]")
         if tgt < 0 or tgt >= self.M:
@@ -254,14 +290,10 @@ class KernelHandle:
         lc_a = np.ascontiguousarray(layer_costs, dtype=np.float32).ravel()
         if lc_a.size != self.L:
             raise ValueError(f"layer_costs length ({lc_a.size}) != L ({self.L})")
-        st_a = np.ascontiguousarray(starts, dtype=np.int32).ravel()
+        st_a = _validate_int32_array(starts, "starts", 0, self.M - 1)
         if st_a.size == 0:
             return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.int32)
-        if int(st_a.min()) < 0 or int(st_a.max()) >= self.M:
-            raise ValueError(f"starts node index out of bounds [0, {self.M})")
-        ov_a = np.ascontiguousarray(own_vias, dtype=np.int32).ravel()
-        if ov_a.size > 0 and (int(ov_a.min()) < 0 or int(ov_a.max()) >= self.M):
-            raise ValueError(f"own_vias index out of bounds [0, {self.M})")
+        ov_a = _validate_int32_array(own_vias, "own_vias", 0, self.M - 1)
         pc_ptr = 0
         pc_a = None
         if phys_cost is not None:
@@ -269,9 +301,9 @@ class KernelHandle:
             if pc_a.size != self.M:
                 raise ValueError(f"phys_cost size ({pc_a.size}) != M ({self.M})")
             pc_ptr = pc_a.ctypes.data
-        u_mask = int(layer_mask) & 0xFFFFFFFF
+        u_mask = _require_int(layer_mask, "layer_mask") & 0xFFFFFFFF
         r = int(self._lib.rt_route_branch(
-            ptr, int(net_id), st_a.ctypes.data, int(st_a.size), tgt,
+            ptr, nid, st_a.ctypes.data, int(st_a.size), tgt,
             bw, ww, ct.c_uint32(u_mask), ct.c_float(present),
             lc_a.ctypes.data, ct.c_float(turn_cost), ct.c_float(hf), ct.c_float(via_cost),
             ov_a.ctypes.data, int(ov_a.size), pc_ptr,
@@ -296,7 +328,11 @@ class KernelHandle:
         turn_cost: float = 2.0,
     ) -> Tuple[np.ndarray, np.ndarray, int]:
         ptr = self._require_open()
-        bw, st = int(base_w), int(start)
+        nid = _require_int(net_id, "net_id")
+        if nid <= 0 or nid > _INT16_MAX:
+            raise ValueError(f"net_id={nid} must be in [1, {_INT16_MAX}]")
+        bw = _require_int(base_w, "base_w")
+        st = _require_int(start, "start")
         if bw < 0 or bw >= self.K:
             raise ValueError(f"base_w={bw} must be in [0, {self.K - 1}]")
         if st < 0 or st >= self.M:
@@ -304,9 +340,7 @@ class KernelHandle:
         lc_a = np.ascontiguousarray(layer_costs, dtype=np.float32).ravel()
         if lc_a.size != self.L:
             raise ValueError(f"layer_costs length ({lc_a.size}) != L ({self.L})")
-        ov_a = np.ascontiguousarray(own_vias, dtype=np.int32).ravel()
-        if ov_a.size > 0 and (int(ov_a.min()) < 0 or int(ov_a.max()) >= self.M):
-            raise ValueError(f"own_vias index out of bounds [0, {self.M})")
+        ov_a = _validate_int32_array(own_vias, "own_vias", 0, self.M - 1)
         tm_ptr = 0
         tm_a = None
         if target_mask is not None:
@@ -316,7 +350,7 @@ class KernelHandle:
             tm_ptr = tm_a.ctypes.data
         out_via = ct.c_int(-1)
         r = int(self._lib.rt_route_plane_drop(
-            ptr, int(net_id), st, bw, ct.c_float(present),
+            ptr, nid, st, bw, ct.c_float(present),
             lc_a.ctypes.data, ct.c_float(turn_cost), ct.c_float(via_cost),
             ov_a.ctypes.data, int(ov_a.size), tm_ptr,
             self._out_n.ctypes.data, self._out_w.ctypes.data, self.M, ct.byref(out_via),

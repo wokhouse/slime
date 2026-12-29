@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <stdexcept>
 #include <tuple>
 
@@ -117,7 +118,11 @@ std::vector<uint8_t> request(const BoardData& b, const SolverConfig& cfg, uint32
     auto poly = [&](const Poly& p) {
         w.u32(p.outer.size());
         for (Pt pt : p.outer) { w.i64(pt.x); w.i64(pt.y); }
-        w.u32(0);
+        w.u32(p.holes.size());
+        for (const auto& h : p.holes) {
+            w.u32(h.size());
+            for (Pt pt : h) { w.i64(pt.x); w.i64(pt.y); }
+        }
     };
     w.raw("SL01", 4); w.u32(mode); w.str(b.name); w.u8(b.face);
     w.i64(b.gap_nm); w.i64(b.copper_gap_nm); w.i64(b.ink_pad_gap_nm); w.i64(b.ink_fab_gap_nm);
@@ -306,6 +311,185 @@ void test_errors(BoardData b, SolverConfig cfg) {
         for (const auto& p : b.parts) bad_cfg.warm_poses.push_back({p.x0_nm, p.y0_nm, p.ang0_deg});
         bad_cfg.warm_poses[1].x_nm = proto::kMaxCoordNm + 1;
         roundtrip(request(b,bad_cfg,2),nullptr);
+    }
+    // B8: Extreme INT64_MIN / INT64_MAX ring coordinates (outer & hole) must be rejected
+    // inside slime_wire.hpp BEFORE compute_poly_meta() arithmetic, while exact +/-kMaxCoordNm passes.
+    {
+        constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+        constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+        constexpr int64_t kLim = proto::kMaxCoordNm;
+        const std::vector<Pt> extrema_ring = {
+            {kMin, kMin}, {kMax, kMin}, {kMax, kMax}, {kMin, kMax}
+        };
+
+        // Direct Reader::poly() throws std::runtime_error("coordinate out of bounds") on outer & hole.
+        auto encode_raw_poly = [](const std::vector<Pt>& outer, const std::vector<std::vector<Pt>>& holes) {
+            wire::Writer w;
+            w.u32(wire::Writer::checked_u32(outer.size()));
+            for (Pt pt : outer) { w.i64(pt.x); w.i64(pt.y); }
+            w.u32(wire::Writer::checked_u32(holes.size()));
+            for (const auto& h : holes) {
+                w.u32(wire::Writer::checked_u32(h.size()));
+                for (Pt pt : h) { w.i64(pt.x); w.i64(pt.y); }
+            }
+            return w.buf;
+        };
+        for (const auto& raw : {
+                encode_raw_poly(extrema_ring, {}),
+                encode_raw_poly({{0, 0}, {10*NM, 0}, {10*NM, 10*NM}, {0, 10*NM}}, {extrema_ring}),
+                encode_raw_poly({{kLim + 1, 0}, {0, 0}, {0, 10}}, {}),
+                encode_raw_poly({{0, -(kLim + 1)}, {0, 0}, {10, 0}}, {}),
+            }) {
+            wire::Reader r{raw.data(), raw.size(), 0, true};
+            bool threw = false;
+            try {
+                (void)r.poly();
+            } catch (const std::runtime_error& e) {
+                threw = std::string(e.what()).find("coordinate out of bounds") != std::string::npos;
+            }
+            CHECK(threw && !r.ok);
+        }
+
+        // SL01 decoder + C ABI roundtrip reject outer & hole extreme rings before compute_poly_meta.
+        {
+            auto bad = b;
+            bad.edge_polys[0].outer = extrema_ring;
+            auto req = request(bad, cfg, 1);
+            BoardData db; SolverConfig dc; std::string derr; uint32_t dmode = 0;
+            CHECK(!decode_solve_request_with_mode(req.data(), req.size(), dmode, db, dc, derr));
+            CHECK(derr.find("coordinate out of bounds") != std::string::npos);
+            roundtrip(req, nullptr);
+        }
+        {
+            auto bad = b;
+            bad.edge_polys[0].holes = {extrema_ring};
+            auto req = request(bad, cfg, 1);
+            BoardData db; SolverConfig dc; std::string derr; uint32_t dmode = 0;
+            CHECK(!decode_solve_request_with_mode(req.data(), req.size(), dmode, db, dc, derr));
+            CHECK(derr.find("coordinate out of bounds") != std::string::npos);
+            roundtrip(req, nullptr);
+        }
+        // In-range boundary control: exact +/-kMaxCoordNm outer + hole decodes cleanly with finite area.
+        {
+            auto bound = b;
+            bound.edge_polys[0].outer = {{-kLim, -kLim}, {kLim, -kLim}, {kLim, kLim}, {-kLim, kLim}};
+            bound.edge_polys[0].holes = {{{-kLim / 2, -kLim / 2}, {kLim / 2, -kLim / 2},
+                                          {kLim / 2, kLim / 2}, {-kLim / 2, kLim / 2}}};
+            auto req = request(bound, cfg, 1);
+            BoardData db; SolverConfig dc; std::string derr; uint32_t dmode = 0;
+            CHECK(decode_solve_request_with_mode(req.data(), req.size(), dmode, db, dc, derr));
+            CHECK(db.edge_polys.size() == 1);
+            CHECK(db.edge_polys[0].bbox.x0 == -kLim && db.edge_polys[0].bbox.x1 == kLim);
+            CHECK(db.edge_polys[0].bbox.y0 == -kLim && db.edge_polys[0].bbox.y1 == kLim);
+            CHECK(std::isfinite(db.edge_polys[0].area_mm2) && db.edge_polys[0].area_mm2 > 0.0);
+        }
+    }
+    // B11: Excessive explicit_nuclei and dense affinity/diffusion matrix caps rejected cleanly.
+    {
+        auto bad_cfg = cfg;
+        bad_cfg.explicit_nuclei.assign(proto::kMaxNuclei + 1, 1);
+        auto req = request(b, bad_cfg, 1);
+        BoardData db; SolverConfig dc; std::string derr; uint32_t dmode = 0;
+        CHECK(!decode_solve_request_with_mode(req.data(), req.size(), dmode, db, dc, derr));
+        roundtrip(req, nullptr);
+
+        bool threw_solver = false;
+        try {
+            (void)solve_single_seed(b, bad_cfg, 42);
+        } catch (const std::invalid_argument&) {
+            threw_solver = true;
+        }
+        CHECK(threw_solver);
+
+        bool threw_peel = false;
+        try {
+            (void)peel_circuit_web(b, bad_cfg.explicit_nuclei);
+        } catch (const std::invalid_argument&) {
+            threw_peel = true;
+        }
+        CHECK(threw_peel);
+
+        // Oversized parts * nuclei (600 fixed 2-pad parts -> 600 * 600 = 360,000 > kMaxAffinityElements).
+        BoardData dense_b;
+        dense_b.edge_polys = {rect(50*NM, 50*NM, 100*NM, 100*NM)};
+        dense_b.allowed_polys = dense_b.edge_polys;
+        for (int i = 0; i < 600; ++i) {
+            PartSpec p;
+            p.id = i; p.ref = "J" + std::to_string(i + 1);
+            p.fixed = true; p.can_rotate = false;
+            p.x0_nm = (i % 30) * 3 * NM; p.y0_nm = (i / 30) * 3 * NM;
+            p.court0 = rect(p.x0_nm, p.y0_nm, NM, NM);
+            p.pads.push_back({"1", -1, "", p.x0_nm, p.y0_nm, rect(p.x0_nm, p.y0_nm, NM/4, NM/4), 0});
+            p.pads.push_back({"2", -1, "", p.x0_nm + NM/2, p.y0_nm, rect(p.x0_nm + NM/2, p.y0_nm, NM/4, NM/4), 1});
+            dense_b.parts.push_back(std::move(p));
+        }
+        bool threw_affinity = false;
+        try {
+            (void)peel_circuit_web(dense_b, {});
+        } catch (const std::length_error&) {
+            threw_affinity = true;
+        }
+        CHECK(threw_affinity);
+        SolverConfig dense_cfg;
+        dense_cfg.seeds = {42}; dense_cfg.enable_cg_alns = false;
+        roundtrip(request(dense_b, dense_cfg, 1), nullptr);
+
+        // Oversized harmonic diffusion system: 1 fixed nucleus + 2100 connected movable parts
+        // -> nt = 2100, nt * (nt + 1) = 4,412,100 > kMaxDiffusionElements (rejected pre-alloc).
+        BoardData diff_b;
+        diff_b.edge_polys = {rect(50*NM, 50*NM, 100*NM, 100*NM)};
+        diff_b.allowed_polys = diff_b.edge_polys;
+        {
+            PartSpec anchor;
+            anchor.id = 0; anchor.ref = "J1"; anchor.fixed = true; anchor.can_rotate = false;
+            anchor.court0 = rect(NM, NM, NM, NM);
+            anchor.pads.push_back({"1", 0, "N0", NM, NM, rect(NM, NM, NM/4, NM/4), 0});
+            anchor.pads.push_back({"2", -1, "", NM, NM, rect(NM, NM, NM/4, NM/4), 1});
+            diff_b.parts.push_back(std::move(anchor));
+            for (int i = 1; i <= 2100; ++i) {
+                PartSpec p;
+                p.id = i; p.ref = "R" + std::to_string(i); p.is_two_pin = true;
+                p.court0 = rect(2*NM, 2*NM, NM, NM);
+                p.pads.push_back({"1", i - 1, "N" + std::to_string(i - 1), 2*NM, 2*NM, rect(2*NM, 2*NM, NM/4, NM/4), 0});
+                p.pads.push_back({"2", i, "N" + std::to_string(i), 2*NM, 2*NM, rect(2*NM, 2*NM, NM/4, NM/4), 1});
+                diff_b.parts.push_back(std::move(p));
+                diff_b.nets.push_back({i - 1, "N" + std::to_string(i - 1), 3, 1.0, 0.18, {{i - 1, (i == 1 ? 0 : 1)}, {i, 0}}});
+            }
+        }
+        bool threw_diff = false;
+        try {
+            (void)peel_circuit_web(diff_b, {});
+        } catch (const std::length_error&) {
+            threw_diff = true;
+        }
+        CHECK(threw_diff);
+
+        // Oversized parts count (> kMaxParts) rejected by peel_circuit_web, solver, and SL01 decode.
+        BoardData many_b;
+        many_b.edge_polys = {rect(50*NM, 50*NM, 100*NM, 100*NM)};
+        many_b.allowed_polys = many_b.edge_polys;
+        many_b.parts.resize(proto::kMaxParts + 1);
+        for (size_t i = 0; i < many_b.parts.size(); ++i) {
+            many_b.parts[i].id = int(i);
+            many_b.parts[i].ref = "R" + std::to_string(i);
+            many_b.parts[i].court0 = rect(NM, NM, NM/2, NM/2);
+        }
+        bool threw_parts_peel = false;
+        try {
+            (void)peel_circuit_web(many_b, {});
+        } catch (const std::invalid_argument&) {
+            threw_parts_peel = true;
+        }
+        CHECK(threw_parts_peel);
+        bool threw_parts_solve = false;
+        try {
+            (void)solve_single_seed(many_b, dense_cfg, 42);
+        } catch (const std::invalid_argument&) {
+            threw_parts_solve = true;
+        }
+        CHECK(threw_parts_solve);
+        auto many_req = request(many_b, dense_cfg, 1);
+        CHECK(!decode_solve_request_with_mode(many_req.data(), many_req.size(), dmode, db, dc, derr));
     }
     cfg.sat_step_nm = 0; roundtrip(request(b,cfg,0),nullptr);
     cfg.sat_step_nm = 250000; b.nets[0].pins[0].second = -1;

@@ -22,6 +22,7 @@ from .model import (
     ObstacleSpec,
     PartSpec,
     Pose,
+    _gap_violated,
     architectural_metrics,
     norm_angle,
     part_court_at,
@@ -179,30 +180,45 @@ def _validate_targets(spec, cfg, opts):
         )
 
 
+def _owned_obstacle_ref(ob: ObstacleSpec) -> str | None:
+    """Return owning footprint reference for static `drill:<ref>:<idx>` or `fpzone:<ref>:*` obstacles."""
+    if ob.kind == "drill":
+        match = re.fullmatch(r"drill:(.+):\d+", ob.id)
+        return match[1] if match else None
+    if ob.kind == "rule":
+        match = re.fullmatch(r"fpzone:([^:]+):\d+(?::.*)?", ob.id)
+        return match[1] if match else None
+    return None
+
+
 def _rebase_obstacles(spec, board):
-    """Rebase static drill obstacles for moved fixed parts; promote unfixed PTH drills to moving rules."""
+    """Rebase static drill/fpzone obstacles for moved fixed parts; promote unfixed owned obstacles to moving rules."""
     static_obs: list[ObstacleSpec] = []
     promoted_rules: list[MovingRuleSpec] = []
     existing_rule_ids = {mr.id for mr in board.moving_rules}
     for ob in board.obstacles:
-        # KiCad drill IDs include the owning ref. Opposite-face holes remain
+        # KiCad drill and fpzone IDs include the owning ref. Opposite-face items remain
         # static even when the corresponding virtual anchor wasn't requested.
-        match = re.fullmatch(r"drill:(.+):\d+", ob.id) if ob.kind == "drill" else None
-        if match and match[1] in spec.parts:
-            ref = match[1]
+        ref = _owned_obstacle_ref(ob)
+        if ref is not None and ref in spec.parts:
             before = spec.parts[ref]
             after = board.parts[ref]
             if not after.fixed:
-                # Convert static drill into a moving rule attached to the unfixed PTH part
-                # so no phantom keepout remains at the old site and the drill follows the part.
+                # Convert static owned drill/fpzone into a moving rule attached to the unfixed part
+                # so no phantom keepout remains at the old site and the geometry follows the part.
                 if ob.id not in existing_rule_ids:
+                    layers = (
+                        ("F.Cu", "B.Cu")
+                        if ob.kind == "drill"
+                        else (("F.Cu",) if ob.face == "F" else ("B.Cu",))
+                    )
                     promoted_rules.append(
                         MovingRuleSpec(
                             id=ob.id,
                             owners=(ref,),
                             poly0=ob.poly,
                             gap_nm=ob.gap_nm,
-                            layers=("F.Cu", "B.Cu"),
+                            layers=layers,
                             keep_angle_fixed=False,
                         )
                     )
@@ -223,9 +239,14 @@ def _rebase_obstacles(spec, board):
     return static_obs, promoted_rules
 
 
-def _rebase_moving_rules(spec: BoardSpec, board: BoardSpec) -> list[MovingRuleSpec]:
-    """Rebase existing moving-rule polygons when all owners moved together via pin/nudge/fix."""
-    out: list[MovingRuleSpec] = []
+def _rebase_moving_rules(spec: BoardSpec, board: BoardSpec) -> tuple[list[MovingRuleSpec], list[ObstacleSpec]]:
+    """Rebase existing moving-rule polygons when all owners moved together via pin/nudge/fix.
+
+    Single-owner `fpzone:<ref>:*` moving rules whose owner became fixed are demoted to static
+    rule obstacles so static legality/SAT/routing environments treat them identically to native fixed zones.
+    """
+    out_rules: list[MovingRuleSpec] = []
+    demoted_obs: list[ObstacleSpec] = []
     for mr in board.moving_rules:
         if mr.owners and all(o in spec.parts and o in board.parts for o in mr.owners):
             deltas = []
@@ -244,8 +265,94 @@ def _rebase_moving_rules(spec: BoardSpec, board: BoardSpec) -> list[MovingRuleSp
                         mr.poly0, b0.x0_nm, b0.y0_nm, b0.ang0_deg, a0.x0_nm, a0.y0_nm, a0.ang0_deg
                     )
                 mr = replace(mr, poly0=poly)
-        out.append(mr)
-    return out
+            if (
+                len(mr.owners) == 1
+                and re.fullmatch(r"fpzone:([^:]+):\d+(?::.*)?", mr.id)
+                and board.parts[mr.owners[0]].fixed
+            ):
+                demoted_obs.append(
+                    ObstacleSpec(
+                        id=mr.id,
+                        face=board.face,
+                        poly=mr.poly0,
+                        gap_nm=mr.gap_nm,
+                        kind="rule",
+                    )
+                )
+                continue
+        out_rules.append(mr)
+    return out_rules, demoted_obs
+
+
+def _validate_pinned_parts(spec: BoardSpec, board: BoardSpec, opts: BoardOverrides) -> None:
+    """Validate newly pinned/nudged/fixed anchors before granting fixed exemptions in verification."""
+    explicit_pinned = set(opts.pin_poses) | set(opts.nudge_mm) | set(opts.fix_parts)
+    if not explicit_pinned:
+        return
+
+    moved_map: dict[str, bool] = {}
+    for ref, after in board.parts.items():
+        before = spec.parts[ref]
+        moved_map[ref] = (
+            after.x0_nm != before.x0_nm
+            or after.y0_nm != before.y0_nm
+            or norm_angle(after.ang0_deg) != norm_angle(before.ang0_deg)
+        )
+
+    for ref in sorted(explicit_pinned):
+        before = spec.parts[ref]
+        after = board.parts[ref]
+        if after.court0.is_empty:
+            continue
+        unchanged = not moved_map[ref]
+
+        # Reject off-outline / outside-allowed pins unless the part was already unchanged outside.
+        before_in_edge = board.edge_poly.covers(before.court0)
+        before_in_allowed = board.allowed_poly.covers(before.court0)
+        if not board.edge_poly.covers(after.court0) and not (unchanged and not before_in_edge):
+            raise ValueError(f"Pinned/nudged part {ref} lies outside board outline")
+        if not board.allowed_poly.covers(after.court0) and not (unchanged and not before_in_allowed):
+            raise ValueError(f"Pinned/nudged part {ref} lies outside allowed placement area")
+
+        # Validate against static obstacles (excluding obstacles owned by `ref` itself).
+        for ob in board.obstacles:
+            if ob.poly.is_empty or _owned_obstacle_ref(ob) == ref:
+                continue
+            if unchanged and _gap_violated(before.court0, ob.poly, ob.gap_nm):
+                continue
+            if _gap_violated(after.court0, ob.poly, ob.gap_nm):
+                raise ValueError(f"Pinned/nudged part {ref} violates obstacle {ob.id}")
+
+        # Validate against other same-face fixed parts so newly pinned/nudged anchors cannot stack.
+        for other_ref, other in sorted(board.parts.items()):
+            if other_ref == ref or not other.fixed or other.face != after.face or other.court0.is_empty:
+                continue
+            both_unchanged_native_fixed = (
+                unchanged
+                and not moved_map[other_ref]
+                and spec.parts[ref].fixed
+                and spec.parts[other_ref].fixed
+            )
+            if both_unchanged_native_fixed:
+                continue
+            pair_key = (ref, other_ref) if ref < other_ref else (other_ref, ref)
+            floor = board.gap_nm
+            if unchanged and not moved_map[other_ref] and pair_key in board.fixed_pair_exceptions:
+                floor = board.fixed_pair_exceptions[pair_key]
+            if _gap_violated(after.court0, other.court0, floor):
+                raise ValueError(
+                    f"Pinned/nudged part {ref} violates courtyard clearance with fixed part {other_ref}"
+                )
+            for pa in after.pads:
+                if pa.poly0.is_empty:
+                    continue
+                for pb in other.pads:
+                    if pb.poly0.is_empty or (pa.net and pa.net == pb.net):
+                        continue
+                    if _gap_violated(pa.poly0, pb.poly0, board.copper_gap_nm):
+                        raise ValueError(
+                            f"Pinned/nudged part {ref} violates copper clearance with fixed part {other_ref}"
+                        )
 
 
 def _expand_angles_for_mode(board: BoardSpec, cfg: SlimeConfig, opts: BoardOverrides) -> SlimeConfig:
@@ -325,12 +432,16 @@ def apply_overrides(
         if warm is not None:
             warm[ref] = _native(part) if part.fixed else base
         board.parts[ref] = part
-    board.moving_rules = _rebase_moving_rules(spec, board)
+    board.moving_rules, demoted_obs = _rebase_moving_rules(spec, board)
     static_obs, promoted_rules = _rebase_obstacles(spec, board)
     board.obstacles = static_obs
+    if demoted_obs:
+        existing_obs_ids = {ob.id for ob in board.obstacles}
+        board.obstacles.extend(ob for ob in demoted_obs if ob.id not in existing_obs_ids)
     board.obstacles.extend(_keepout(d, spec.face) for d in opts.extra_keepouts)
     if promoted_rules:
         board.moving_rules.extend(promoted_rules)
+    _validate_pinned_parts(spec, board, opts)
     cfg = _expand_angles_for_mode(board, cfg, opts)
     # Only incremental SL01 requests may carry a warm pose map.
     cfg = replace(cfg, warm_poses=warm if cfg.dirty_parts else None)

@@ -2,31 +2,21 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import signal
 import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, TYPE_CHECKING
 
-from slime.compat._board_builder import (
-    call_route_inmem,
-    make_internal_drc_report,
-    stitch_gnd_vias,
-    summarize_drc_report,
-)
-from slime.compat.specctra import (
-    SpecctraDesign,
-    dsn_to_extracted_board,
-    load_dsn,
-    split_design_spec,
-    write_ses,
-)
-from slime.compat.srj import _collect_warnings, result_to_srj_traces, srj_to_extracted_board
 from slime.config import VERSION
 from slime.io_utils import atomic_write_bytes, atomic_write_json
 from slime.route.config import InMemRouteResult, RouteConfig, UnroutedNetFailure
+
+if TYPE_CHECKING:
+    from slime.compat.specctra import SpecctraDesign
 
 _REMOVED_FLAGS = frozenset({"-im", "-us", "-hr"})
 
@@ -255,7 +245,7 @@ def _build_route_config(opts: Dict[str, Any]) -> RouteConfig:
     if opts["item_order_seed"] is not None:
         overrides["seed"] = int(opts["item_order_seed"])
     if opts["via_costs"] is not None:
-        overrides["via_cost"] = max(0.0, float(opts["via_costs"]))
+        overrides["via_cost"] = float(opts["via_costs"])
     if opts["step_um"] is not None:
         overrides["step_um"] = int(opts["step_um"])
     if opts["use_physarum"] is not None:
@@ -382,7 +372,19 @@ def main(
                 host = parsed.hostname
             if parsed.port:
                 port = parsed.port
-        serve(host=host, port=port, compat="all", no_auth=not opts["api_server_auth"])
+        auth_enabled = bool(opts["api_server_auth"])
+        api_key = os.environ.get("SLIME_API_KEY") if auth_enabled else None
+        if auth_enabled and not (api_key and api_key.strip()):
+            print(
+                "error: --api_server.authentication.enabled=true requires non-empty SLIME_API_KEY",
+                file=sys.stderr,
+            )
+            return 1
+        try:
+            serve(host=host, port=port, compat="all", no_auth=not auth_enabled, api_key=api_key)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
         return 0
 
     if not opts["de"]:
@@ -390,23 +392,9 @@ def main(
         return 1
 
     t0 = time.monotonic()
-    main_path, split_sidecars = split_design_spec(opts["de"])
-    if not main_path.is_file():
-        print(f"error: input design not found: {main_path}", file=sys.stderr)
-        return 1
-    extra_sidecars = list(split_sidecars)
-    if opts["dr"]:
-        dr_path = Path(opts["dr"])
-        if not dr_path.is_file():
-            print(f"error: rules file not found: {dr_path}", file=sys.stderr)
-            return 1
-        extra_sidecars.append(dr_path)
-
-    cfg = _build_route_config(opts)
     ndjson = opts["progress_format"] == "ndjson"
     on_progress = (lambda ev: _emit_ndjson({"type": "progress", **ev})) if ndjson else None
     cancel_event = threading.Event()
-    solver_fn = route_fn or call_route_inmem
 
     result: Optional[InMemRouteResult] = None
     drc_report: Optional[Dict[str, Any]] = None
@@ -422,6 +410,39 @@ def main(
         signal.signal(signal.SIGINT, lambda _s, _f: cancel_event.set())
 
     try:
+        from slime.compat._board_builder import (
+            call_route_inmem,
+            make_internal_drc_report,
+            stitch_gnd_vias,
+            summarize_drc_report,
+        )
+        from slime.compat.specctra import (
+            dsn_to_extracted_board,
+            load_dsn,
+            resolve_dsn_route_config,
+            split_design_spec,
+            write_ses,
+        )
+        from slime.compat.srj import (
+            _collect_warnings,
+            resolve_srj_route_config,
+            result_to_srj_traces,
+            srj_to_extracted_board,
+        )
+
+        main_path, split_sidecars = split_design_spec(opts["de"])
+        if not main_path.is_file():
+            raise FileNotFoundError(f"input design not found: {main_path}")
+        extra_sidecars = list(split_sidecars)
+        if opts["dr"]:
+            dr_path = Path(opts["dr"])
+            if not dr_path.is_file():
+                raise FileNotFoundError(f"rules file not found: {dr_path}")
+            extra_sidecars.append(dr_path)
+
+        cfg = _build_route_config(opts)
+        solver_fn = route_fn or call_route_inmem
+
         kind = _detect_input_kind(main_path)
         if kind == "dsn":
             dsn = load_dsn(
@@ -430,8 +451,9 @@ def main(
                 sidecars=extra_sidecars,
                 load_adjacent_files=opts["load_adjacent_files"],
             )
-            eb = dsn_to_extracted_board(dsn, cfg)
-            result = solver_fn(eb, cfg, on_progress=on_progress, cancel_event=cancel_event)
+            eff_cfg = resolve_dsn_route_config(dsn, cfg)
+            eb = dsn_to_extracted_board(dsn, eff_cfg)
+            result = solver_fn(eb, eff_cfg, on_progress=on_progress, cancel_event=cancel_event)
             if opts["stitch_gnd"] and result is not None and not result.cancelled:
                 stitched = stitch_gnd_vias(eb, result)
                 if stitched:
@@ -458,8 +480,9 @@ def main(
             if "input_simple_route_json" in srj_payload and isinstance(srj_payload["input_simple_route_json"], dict):
                 srj_payload = srj_payload["input_simple_route_json"]
             srj_warnings = _collect_warnings(srj_payload)
-            eb = srj_to_extracted_board(srj_payload, cfg)
-            result = solver_fn(eb, cfg, on_progress=on_progress, cancel_event=cancel_event)
+            eff_cfg = resolve_srj_route_config(srj_payload, cfg)
+            eb = srj_to_extracted_board(srj_payload, eff_cfg)
+            result = solver_fn(eb, eff_cfg, on_progress=on_progress, cancel_event=cancel_event)
             if opts["stitch_gnd"] and result is not None and not result.cancelled:
                 stitched = stitch_gnd_vias(eb, result)
                 if stitched:

@@ -367,6 +367,13 @@ def count_ratsnest_crossings(
     return int(cross.sum())
 
 
+def _gap_violated(a: sh.Geometry, b: sh.Geometry, gap_nm: int) -> bool:
+    """Return True when `a` and `b` violate `gap_nm` (interior overlap when `gap_nm == 0`)."""
+    if gap_nm <= 0:
+        return bool(a.intersects(b) and not a.touches(b))
+    return bool(a.distance(b) < gap_nm - 1)
+
+
 def verify_hard_geometry(spec: BoardSpec, poses: Dict[str, Pose]) -> List[str]:
     """Independent exact Shapely check: fixed anchors, outline, obstacles, courtyards, pads, ink, moving rules."""
     issues: List[str] = []
@@ -442,11 +449,11 @@ def verify_hard_geometry(spec: BoardSpec, poses: Dict[str, Pose]) -> List[str]:
             issues.append(f"moving_rule_outside_edge:{mr.id}")
         for ob in spec.obstacles:
             if ob.kind in ("drill", "rule", "service") and not ob.poly.is_empty:
-                if poly.distance(ob.poly) < mr.gap_nm - 1:
+                if _gap_violated(poly, ob.poly, mr.gap_nm):
                     issues.append(f"moving_rule_obstacle:{mr.id}:{ob.id}")
         for r, c in courts.items():
             if r not in mr.owners and spec.parts[r].face == spec.face and not c.is_empty:
-                if poly.distance(c) < mr.gap_nm - 1:
+                if _gap_violated(poly, c, mr.gap_nm):
                     issues.append(f"moving_rule_court:{mr.id}:{r}")
 
     # Check all courtyard pairs
@@ -494,7 +501,7 @@ def verify_hard_geometry(spec: BoardSpec, poses: Dict[str, Pose]) -> List[str]:
             if spec.parts[ra].fixed and spec.parts[rb].fixed:
                 continue
             d = ga.distance(gb)
-            if d < spec.copper_gap_nm - 1:
+            if _gap_violated(ga, gb, spec.copper_gap_nm):
                 issues.append(f"copper_gap:{ra}:{rb}:{d/NM:.4f}")
 
     # Check preserved permanent ink against moved parts (pads and fab)

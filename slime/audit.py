@@ -82,14 +82,35 @@ def _read_pro_rules(pcb_path: Path) -> dict[str, float]:
         return {}
 
 
-def _summarize_drc_dict(dr: Mapping[str, Any]) -> dict[str, Any]:
-    viols = dr.get("violations", [])
+def _summarize_drc_dict(dr: Any, *, expected_board_name: str | None = None) -> dict[str, Any]:
+    if not isinstance(dr, Mapping):
+        raise ValueError(f"Invalid KiCad DRC JSON: expected a JSON object, got {type(dr).__name__}")
+    for key in ("violations", "unconnected_items", "schematic_parity"):
+        if key not in dr or not isinstance(dr[key], list):
+            raise ValueError(
+                f"Invalid KiCad DRC JSON: missing list-typed {key!r} field (pass a kicad-cli DRC JSON report)"
+            )
+    ignored = dr.get("ignored_checks", [])
+    if not isinstance(ignored, list):
+        raise ValueError("Invalid KiCad DRC JSON: 'ignored_checks' must be a list when present")
+    src_field = dr.get("source")
+    if src_field is not None:
+        if not isinstance(src_field, str) or not src_field.strip():
+            raise ValueError(f"Invalid KiCad DRC JSON 'source' field: {src_field!r}")
+        if expected_board_name is not None and Path(src_field).name != expected_board_name:
+            raise ValueError(
+                f"KiCad DRC JSON source {src_field!r} does not match audited board {expected_board_name!r}"
+            )
+    viols = dr["violations"]
+    for idx, v in enumerate(viols):
+        if not isinstance(v, Mapping):
+            raise ValueError(f"Invalid KiCad DRC JSON: violations[{idx}] must be an object")
     vtypes = Counter(str(v.get("type", "")) for v in viols)
     return {
         "violations": len(viols),
-        "unconnected": len(dr.get("unconnected_items", [])),
-        "schematic_parity": len(dr.get("schematic_parity", [])),
-        "ignored": len(dr.get("ignored_checks", [])),
+        "unconnected": len(dr["unconnected_items"]),
+        "schematic_parity": len(dr["schematic_parity"]),
+        "ignored": len(ignored),
         "violation_types": dict(sorted(vtypes.items())),
     }
 
@@ -160,7 +181,25 @@ def audit_board(
     """Audit a KiCad 10 board for routing, octilinearity, return-path locality, power rails,
     ground-plane continuity, JLCPCB DFM advisories, and optional DRC summary.
     """
+    if drc_json is not None and run_drc:
+        raise ValueError("Cannot pass both drc_json and run_drc=True; choose a single DRC source")
     resolved = _resolve_pcb_file(pcb_path)
+
+    # Validate any supplied DRC report up front before loading KiCad board state.
+    drc_summary: dict[str, Any] | None = None
+    if drc_json is not None:
+        if isinstance(drc_json, Mapping):
+            raw_dr: Any = drc_json
+        else:
+            drc_path = Path(drc_json)
+            if not drc_path.is_file():
+                raise FileNotFoundError(f"DRC JSON file not found: {drc_path}")
+            try:
+                raw_dr = json.loads(drc_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Invalid JSON in DRC report {drc_path}: {exc}") from exc
+        drc_summary = _summarize_drc_dict(raw_dr, expected_board_name=resolved.name)
+
     pro_rules = _read_pro_rules(resolved)
     k = pcbnew()
     board = k.LoadBoard(str(resolved))
@@ -193,7 +232,7 @@ def audit_board(
         arc_segments = 0
         signal_vias = 0
         gnd_vias = 0
-        gnd_via_pts: list[tuple[float, float]] = []
+        vias_by_net: dict[str, list[tuple[float, float]]] = defaultdict(list)
 
         # Per-net track stats for power rails & global min widths
         net_seg_widths_lens: dict[str, list[tuple[float, float]]] = defaultdict(list)
@@ -236,11 +275,11 @@ def audit_board(
                 vp = v.GetPosition()
                 if is_ground_net(nn):
                     gnd_vias += 1
-                    gnd_via_pts.append((vp.x / NM, vp.y / NM))
                 else:
                     signal_vias += 1
                 if nn:
                     net_vias[nn] += 1
+                    vias_by_net[nn].append((vp.x / NM, vp.y / NM))
                 drill_mm = v.GetDrill() / NM
                 od_mm = v.GetWidth(k.F_Cu) / NM
                 if drill_mm > 0 and (min_via_drill_mm is None or drill_mm < min_via_drill_mm):
@@ -264,12 +303,12 @@ def audit_board(
                 if is_power_net(nn):
                     all_power_nets.add(nn)
 
-            gnd_pad_pts = [
-                (pd.GetPosition().x / NM, pd.GetPosition().y / NM)
-                for pd in pads
-                if is_ground_net(pd.GetNetname())
-            ]
-            if not gnd_pad_pts:
+            gnd_pads_by_net: dict[str, list[tuple[float, float]]] = defaultdict(list)
+            for pd in pads:
+                pnet = pd.GetNetname()
+                if pnet and is_ground_net(pnet):
+                    gnd_pads_by_net[pnet].append((pd.GetPosition().x / NM, pd.GetPosition().y / NM))
+            if not gnd_pads_by_net:
                 continue
 
             is_ic = classify_part_role(ref) == "ic"
@@ -282,11 +321,20 @@ def audit_board(
             if not (is_ic or is_bypass_cap):
                 continue
 
-            if gnd_via_pts:
-                nearest = min(math.dist(gp, vp) for gp in gnd_pad_pts for vp in gnd_via_pts)
-                local_return_via_mm[ref] = round(nearest, 3)
-            else:
+            # Measure each ground net strictly against vias on that exact same net (never cross-domain).
+            domain_dists: list[float] = []
+            missing_domain_via = False
+            for gnet, gpts in gnd_pads_by_net.items():
+                same_net_vias = vias_by_net.get(gnet, ())
+                if not same_net_vias:
+                    missing_domain_via = True
+                    break
+                domain_dists.append(min(math.dist(gp, vp) for gp in gpts for vp in same_net_vias))
+
+            if missing_domain_via or not domain_dists:
                 local_return_via_mm[ref] = None
+            else:
+                local_return_via_mm[ref] = round(max(domain_dists), 3)
 
         measured_returns = [d for d in local_return_via_mm.values() if d is not None]
         max_local_return = round(max(measured_returns), 3) if measured_returns else None
@@ -444,15 +492,8 @@ def audit_board(
             }
         )
 
-    # Optional DRC summary
-    drc_summary: dict[str, Any] | None = None
-    if drc_json is not None:
-        if isinstance(drc_json, Mapping):
-            drc_summary = _summarize_drc_dict(drc_json)
-        else:
-            raw_dr = json.loads(Path(drc_json).read_text(encoding="utf-8"))
-            drc_summary = _summarize_drc_dict(raw_dr)
-    elif run_drc:
+    # Optional live read-only DRC (mutually exclusive with drc_json, validated above)
+    if run_drc:
         with tempfile.TemporaryDirectory(prefix="slime-audit-drc-") as tmp_d:
             raw_dr = run_kicad_drc(
                 resolved,
@@ -460,7 +501,7 @@ def audit_board(
                 refill_zones=False,
                 save_board=False,
             )
-            drc_summary = _summarize_drc_dict(raw_dr)
+            drc_summary = _summarize_drc_dict(raw_dr, expected_board_name=resolved.name)
 
     total_len_mm = sum(length_by_layer.values())
     drc_ok = (

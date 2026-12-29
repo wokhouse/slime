@@ -8,6 +8,7 @@ _EXPORTS = {
     "InMemRouteResult": ("slime.route.config", "InMemRouteResult"),
     "RouteConfig": ("slime.route.config", "RouteConfig"),
     "UnroutedNetFailure": ("slime.route.config", "UnroutedNetFailure"),
+    "route_succeeded": ("slime.route.config", "route_succeeded"),
     "KernelHandle": ("slime.route.kernel", "KernelHandle"),
     "ensure_kernel_built": ("slime.route.kernel", "ensure_kernel_built"),
     "PhysarumGuide": ("slime.route.physarum", "PhysarumGuide"),

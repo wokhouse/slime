@@ -23,7 +23,7 @@ typedef struct {
     int step_um;
     int max_w_classes;        // K + 1
     int16_t *fixed;           // borrowed pointer: (K+1)*M int16
-    int16_t *occ;             // (K+1)*M int16
+    int32_t *occ;             // (K+1)*M int32
     float *hist;              // M floats (per-layer track congestion history)
     float *vhist;             // N floats (through-via congestion history)
     int *seen;                // M ints
@@ -66,11 +66,11 @@ static inline int mul_size_overflow(size_t a, size_t b, size_t *out) {
     return 0;
 }
 
-static inline void sat_add_i16(int16_t *cell, int sign) {
-    int v = (int)(*cell) + sign;
-    if (v > INT16_MAX) v = INT16_MAX;
-    else if (v < INT16_MIN) v = INT16_MIN;
-    *cell = (int16_t)v;
+static inline void sat_add_i32(int32_t *cell, int sign) {
+    int64_t v = (int64_t)(*cell) + (int64_t)sign;
+    if (v > (int64_t)INT32_MAX) v = (int64_t)INT32_MAX;
+    else if (v < (int64_t)INT32_MIN) v = (int64_t)INT32_MIN;
+    *cell = (int32_t)v;
 }
 
 static inline int is_blocked_val(int16_t v, int net) {
@@ -225,7 +225,7 @@ Router *rt_create(
     size_t tot_occ = 0;
     if (mul_size_overflow((size_t)C, (size_t)M, &tot_occ)) return NULL;
     size_t occ_bytes = 0;
-    if (mul_size_overflow(tot_occ, sizeof(int16_t), &occ_bytes)) return NULL;
+    if (mul_size_overflow(tot_occ, sizeof(int32_t), &occ_bytes)) return NULL;
     (void)occ_bytes;
 
     if (M > (INT_MAX - 4096) / 2) return NULL;
@@ -246,7 +246,7 @@ Router *rt_create(
     rt->fixed = fixed_base;
     rt->heap_cap = heap_cap;
 
-    rt->occ = (int16_t *)calloc(tot_occ, sizeof(int16_t));
+    rt->occ = (int32_t *)calloc(tot_occ, sizeof(int32_t));
     rt->hist = (float *)calloc((size_t)M, sizeof(float));
     rt->vhist = (float *)calloc((size_t)N, sizeof(float));
     rt->seen = (int *)calloc((size_t)M, sizeof(int));
@@ -318,9 +318,12 @@ Router *rt_create(
                 rt_free(rt);
                 return NULL;
             }
-            int span = 2 * rad + 1;
+            int rad_x = (rad < W) ? rad : (W - 1);
+            int rad_y = (rad < H) ? rad : (H - 1);
+            int span_x = 2 * rad_x + 1;
+            int span_y = 2 * rad_y + 1;
             int cap = 0;
-            if (mul_int_overflow(span, span, &cap) || cap <= 0) {
+            if (mul_int_overflow(span_x, span_y, &cap) || cap <= 0) {
                 free(dia);
                 rt_free(rt);
                 return NULL;
@@ -345,17 +348,21 @@ Router *rt_create(
             int max_abs = 0;
             long long d2_lim = (long long)d_um * (long long)d_um;
             long long step2 = (long long)step_um * (long long)step_um;
-            for (int dy = -rad; dy <= rad; dy++) {
+            for (int dy = -rad_y; dy <= rad_y; dy++) {
                 long long dy2 = (long long)dy * (long long)dy;
                 int ady = dy < 0 ? -dy : dy;
-                for (int dx = -rad; dx <= rad; dx++) {
+                if (ady >= H) continue;
+                for (int dx = -rad_x; dx <= rad_x; dx++) {
+                    int adx = dx < 0 ? -dx : dx;
+                    if (adx >= W) continue;
                     long long dist2 = dy2 + (long long)dx * (long long)dx;
                     if (dist2 == 0 || (step2 > 0 && dist2 <= LLONG_MAX / step2 && step2 * dist2 < d2_lim)) {
+                        long long off = (long long)dy * (long long)W + (long long)dx;
+                        if (off < (long long)INT_MIN || off > (long long)INT_MAX) continue;
                         arr[cnt].dx = dx;
                         arr[cnt].dy = dy;
-                        lin[cnt] = dy * W + dx;
+                        lin[cnt] = (int)off;
                         cnt++;
-                        int adx = dx < 0 ? -dx : dx;
                         if (adx > max_abs) max_abs = adx;
                         if (ady > max_abs) max_abs = ady;
                     }
@@ -388,9 +395,9 @@ void rt_decay(Router *rt, float factor) {
 }
 
 void rt_paint(Router *rt, const int *nodes, const int *widths, int size, int sign) {
-    if (!rt || !nodes || !widths || size <= 0) return;
+    if (!rt || !nodes || !widths || size <= 0 || (sign != 1 && sign != -1)) return;
     const int W = rt->W, H = rt->H, L = rt->L, K = rt->K, N = rt->N, M = rt->M, C = K + 1;
-    int16_t *occ_base_all = rt->occ;
+    int32_t *occ_base_all = rt->occ;
     for (int i = 0; i < size; i++) {
         int a = widths[i];
         int p = nodes[i];
@@ -405,20 +412,20 @@ void rt_paint(Router *rt, const int *nodes, const int *widths, int size, int sig
             int cnt = rt->delta_n[idx_ab];
             int rad = rt->delta_rad[idx_ab];
             int interior = (ux >= rad && ux < W - rad && uy >= rad && uy < H - rad);
-            int16_t *occ_b = occ_base_all + (size_t)b * (size_t)M;
+            int32_t *occ_b = occ_base_all + (size_t)b * (size_t)M;
             if (b == K) {
                 if (interior) {
                     const int *lin = rt->delta_lin[idx_ab];
-                    int16_t *dst = occ_b + u;
+                    int32_t *dst = occ_b + u;
                     for (int t = 0; t < cnt; t++) {
-                        sat_add_i16(&dst[lin[t]], sign);
+                        sat_add_i32(&dst[lin[t]], sign);
                     }
                 } else {
                     const Offset *offs = rt->deltas[idx_ab];
                     for (int t = 0; t < cnt; t++) {
                         int nx = ux + offs[t].dx, ny = uy + offs[t].dy;
                         if ((unsigned)nx < (unsigned)W && (unsigned)ny < (unsigned)H) {
-                            sat_add_i16(&occ_b[ny * W + nx], sign);
+                            sat_add_i32(&occ_b[ny * W + nx], sign);
                         }
                     }
                 }
@@ -426,9 +433,9 @@ void rt_paint(Router *rt, const int *nodes, const int *widths, int size, int sig
                 if (interior) {
                     const int *lin = rt->delta_lin[idx_ab];
                     for (int l = 0; l < L; l++) {
-                        int16_t *dst = occ_b + (size_t)l * (size_t)N + u;
+                        int32_t *dst = occ_b + (size_t)l * (size_t)N + u;
                         for (int t = 0; t < cnt; t++) {
-                            sat_add_i16(&dst[lin[t]], sign);
+                            sat_add_i32(&dst[lin[t]], sign);
                         }
                     }
                 } else {
@@ -438,25 +445,25 @@ void rt_paint(Router *rt, const int *nodes, const int *widths, int size, int sig
                         if ((unsigned)nx < (unsigned)W && (unsigned)ny < (unsigned)H) {
                             int base_u = ny * W + nx;
                             for (int l = 0; l < L; l++) {
-                                sat_add_i16(&occ_b[(size_t)l * (size_t)N + (size_t)base_u], sign);
+                                sat_add_i32(&occ_b[(size_t)l * (size_t)N + (size_t)base_u], sign);
                             }
                         }
                     }
                 }
             } else {
-                int16_t *occ_bl = occ_b + (size_t)lay * (size_t)N;
+                int32_t *occ_bl = occ_b + (size_t)lay * (size_t)N;
                 if (interior) {
                     const int *lin = rt->delta_lin[idx_ab];
-                    int16_t *dst = occ_bl + u;
+                    int32_t *dst = occ_bl + u;
                     for (int t = 0; t < cnt; t++) {
-                        sat_add_i16(&dst[lin[t]], sign);
+                        sat_add_i32(&dst[lin[t]], sign);
                     }
                 } else {
                     const Offset *offs = rt->deltas[idx_ab];
                     for (int t = 0; t < cnt; t++) {
                         int nx = ux + offs[t].dx, ny = uy + offs[t].dy;
                         if ((unsigned)nx < (unsigned)W && (unsigned)ny < (unsigned)H) {
-                            sat_add_i16(&occ_bl[ny * W + nx], sign);
+                            sat_add_i32(&occ_bl[ny * W + nx], sign);
                         }
                     }
                 }
@@ -468,7 +475,7 @@ void rt_paint(Router *rt, const int *nodes, const int *widths, int size, int sig
 int rt_conflicts(Router *rt, const int *nodes, const int *widths, int size, float add_hist) {
     if (!rt || !nodes || !widths || size <= 0) return 0;
     const int W = rt->W, H = rt->H, L = rt->L, K = rt->K, N = rt->N, M = rt->M;
-    const int16_t *occ_all = rt->occ;
+    const int32_t *occ_all = rt->occ;
     float *hist = rt->hist;
     float *vhist = rt->vhist;
     int count = 0;
@@ -511,8 +518,12 @@ int rt_conflicts(Router *rt, const int *nodes, const int *widths, int size, floa
 void rt_available(const Router *rt, int net, int w, uint8_t *ok_out) {
     if (!rt || !ok_out || w < 0 || w > rt->K) return;
     int count = (w == rt->K) ? rt->N : rt->M;
+    if (net <= 0 || net > INT16_MAX) {
+        memset(ok_out, 0, (size_t)count);
+        return;
+    }
     const int16_t *fx = rt->fixed + (size_t)w * (size_t)rt->M;
-    const int16_t *oc = rt->occ + (size_t)w * (size_t)rt->M;
+    const int32_t *oc = rt->occ + (size_t)w * (size_t)rt->M;
     for (int p = 0; p < count; p++) {
         int16_t fv = fx[p];
         ok_out[p] = ((fv == 0 || fv == net) && oc[p] == 0) ? 1 : 0;
@@ -545,6 +556,7 @@ int rt_route_branch(
     int *out_nodes, int *out_widths, int max_out
 ) {
     if (!rt || !layer_costs || !out_nodes || !out_widths || max_out <= 0) return -1;
+    if (net <= 0 || net > INT16_MAX) return -1;
     if (n_starts < 0 || (n_starts > 0 && !starts)) return -1;
     if (n_own_vias < 0 || (n_own_vias > 0 && !own_vias)) return -1;
 
@@ -567,9 +579,9 @@ int rt_route_branch(
     const int16_t *fixed_base = rt->fixed + (size_t)base_w * (size_t)M;
     const int16_t *fixed_wide = rt->fixed + (size_t)wide_w * (size_t)M;
     const int16_t *fixed_via = rt->fixed + (size_t)K * (size_t)M;
-    const int16_t *occ_base = rt->occ + (size_t)base_w * (size_t)M;
-    const int16_t *occ_wide = rt->occ + (size_t)wide_w * (size_t)M;
-    const int16_t *occ_via = rt->occ + (size_t)K * (size_t)M;
+    const int32_t *occ_base = rt->occ + (size_t)base_w * (size_t)M;
+    const int32_t *occ_wide = rt->occ + (size_t)wide_w * (size_t)M;
+    const int32_t *occ_via = rt->occ + (size_t)K * (size_t)M;
     const float *hist = rt->hist;
     const float *vhist = rt->vhist;
     int *seen = rt->seen;
@@ -709,6 +721,7 @@ int rt_route_plane_drop(
     int *out_via_u
 ) {
     if (!rt || !layer_costs || !out_nodes || !out_widths || !out_via_u || max_out <= 0) return -1;
+    if (net <= 0 || net > INT16_MAX) return -1;
     if (n_own_vias < 0 || (n_own_vias > 0 && !own_vias)) return -1;
 
     const int W = rt->W, H = rt->H, L = rt->L, K = rt->K, N = rt->N, M = rt->M;
@@ -724,12 +737,13 @@ int rt_route_plane_drop(
     const int lay_lo = sl * N;
     const int16_t *fixed_base = rt->fixed + (size_t)base_w * (size_t)M;
     const int16_t *fixed_via = rt->fixed + (size_t)K * (size_t)M;
+    const int32_t *occ_base = rt->occ + (size_t)base_w * (size_t)M;
+    const int32_t *occ_via = rt->occ + (size_t)K * (size_t)M;
     if (is_blocked_val(fixed_base[start], net)) return 0;
+    if (strict && occ_base[start] > 0) return 0;
 
     stamp_own_vias(rt, own_vias, n_own_vias, st);
 
-    const int16_t *occ_base = rt->occ + (size_t)base_w * (size_t)M;
-    const int16_t *occ_via = rt->occ + (size_t)K * (size_t)M;
     const float *hist = rt->hist;
     const float *vhist = rt->vhist;
     int *seen = rt->seen;

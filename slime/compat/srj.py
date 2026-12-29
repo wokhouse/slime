@@ -1,15 +1,16 @@
 """`tscircuit` `SimpleRouteJson` (`srj-types.ts`) adapter for `slime.route.solver.route_inmem()`."""
 from __future__ import annotations
 
-from collections import defaultdict, deque
+from collections import defaultdict
 import math
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 import shapely as sh
 from shapely.affinity import rotate
 
 from slime.compat._board_builder import (
+    MAX_ROUTE_LAYERS,
     NeutralBoardSpec,
     NeutralKeepoutSpec,
     NeutralObstacleSpec,
@@ -47,8 +48,16 @@ def kicad_layer_to_srj(name: str) -> str:
 
 
 def _srj_stackup_layers(srj: Mapping[str, Any]) -> List[str]:
-    count = int(srj.get("layerCount") or 2)
-    if count <= 1:
+    raw_count = srj.get("layerCount")
+    if raw_count is None:
+        count = 2
+    else:
+        if isinstance(raw_count, bool) or not isinstance(raw_count, int):
+            raise ValueError(f"SRJ layerCount must be an integer in 1..{MAX_ROUTE_LAYERS}, got {raw_count!r}")
+        count = raw_count
+    if count < 1 or count > MAX_ROUTE_LAYERS:
+        raise ValueError(f"SRJ layerCount {count} out of supported range 1..{MAX_ROUTE_LAYERS}")
+    if count == 1:
         return ["F.Cu"]
     if count == 2:
         return ["F.Cu", "B.Cu"]
@@ -93,12 +102,29 @@ def _obstacle_geom(obs: Mapping[str, Any]) -> sh.Geometry:
 
 
 def _connection_point_layers(pt: Mapping[str, Any], valid_layers: List[str]) -> List[str]:
-    if "layers" in pt and isinstance(pt["layers"], Sequence) and not isinstance(pt["layers"], (str, bytes)):
-        out = [srj_layer_to_kicad(str(ln)) for ln in pt["layers"]]
-        return [ln for ln in out if ln in valid_layers] or [valid_layers[0]]
-    if "layer" in pt and isinstance(pt["layer"], str):
-        kl = srj_layer_to_kicad(pt["layer"])
-        return [kl] if kl in valid_layers else [valid_layers[0]]
+    valid_set = set(valid_layers)
+    if "layers" in pt and pt["layers"] is not None:
+        raw = pt["layers"]
+        if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+            raise ValueError(f"SRJ connection point `layers` must be a list of layer names, got {raw!r}")
+        if not raw:
+            raise ValueError(f"SRJ connection point `layers` must not be empty: {pt!r}")
+        out: List[str] = []
+        for ln in raw:
+            kl = srj_layer_to_kicad(str(ln))
+            if kl not in valid_set:
+                raise ValueError(f"SRJ connection point layer {ln!r} is outside stackup {valid_layers}")
+            if kl not in out:
+                out.append(kl)
+        return out
+    if "layer" in pt and pt["layer"] is not None:
+        raw_l = pt["layer"]
+        if not isinstance(raw_l, str) or not raw_l.strip():
+            raise ValueError(f"SRJ connection point `layer` must be a non-empty string, got {raw_l!r}")
+        kl = srj_layer_to_kicad(raw_l)
+        if kl not in valid_set:
+            raise ValueError(f"SRJ connection point layer {raw_l!r} is outside stackup {valid_layers}")
+        return [kl]
     return [valid_layers[0]]
 
 
@@ -122,10 +148,156 @@ def _clearance_mm_from_srj(srj: Mapping[str, Any]) -> Tuple[float, float, float]
         srj.get("minPadEdgeToPadEdgeClearance"),
         srj.get("minTraceToHoleEdgeClearance"),
     ]
-    clr = max([float(x) for x in clr_candidates if isinstance(x, (int, float)) and x > 0], default=0.15)
+    clr = max(
+        [float(x) for x in clr_candidates if isinstance(x, (int, float)) and not isinstance(x, bool) and x > 0],
+        default=0.15,
+    )
     edge = float(srj.get("minBoardEdgeClearance") or max(0.25, clr))
     hole = float(srj.get("minTraceToHoleEdgeClearance") or max(0.18, clr))
     return clr, edge, hole
+
+
+def resolve_srj_route_config(
+    srj: Mapping[str, Any],
+    cfg: Optional[RouteConfig] = None,
+) -> RouteConfig:
+    """Resolve one effective `RouteConfig` incorporating per-connection SRJ trace widths and layer locks."""
+    if not isinstance(srj, Mapping):
+        raise ValueError("SRJ payload must be a JSON object")
+    layer_names = _srj_stackup_layers(srj)
+    valid_set = set(layer_names)
+    min_trace_mm = max(0.05, float(srj.get("minTraceWidth") or 0.15))
+
+    rc = RouteConfig.from_dict(cfg.to_dict()) if cfg is not None else RouteConfig()
+    for ci, conn in enumerate(srj.get("connections") or ()):
+        if not isinstance(conn, Mapping):
+            continue
+        cname = str(conn.get("name") or f"net_{ci}")
+        tw = conn.get("traceWidth") or conn.get("minTraceWidth")
+        if isinstance(tw, (int, float)) and not isinstance(tw, bool) and tw > 0:
+            rc.target_widths_mm.setdefault(cname, max(min_trace_mm, float(tw)))
+        allowed = conn.get("allowedLayers")
+        if isinstance(allowed, Sequence) and not isinstance(allowed, (str, bytes)) and len(allowed) > 0:
+            mapped = []
+            for ln in allowed:
+                kl = srj_layer_to_kicad(str(ln))
+                if kl not in valid_set:
+                    raise ValueError(f"SRJ connection {cname!r} allowedLayers entry {ln!r} is outside stackup {layer_names}")
+                if kl not in mapped:
+                    mapped.append(kl)
+            if len(mapped) == 1:
+                rc.layer_locked_nets.setdefault(cname, mapped[0])
+    return rc
+
+
+def _verify_pour_connectivity(
+    pads: Sequence[NeutralPadSpec],
+    pours: Sequence[Tuple[sh.Geometry, List[str]]],
+) -> bool:
+    """Return True iff EVERY pad physically contacts a pour on a shared layer and all pads form ONE connected component."""
+    if not pads or not pours:
+        return False
+    n_pads = len(pads)
+    n_pours = len(pours)
+    parent = list(range(n_pads + n_pours))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    eps = 1e-4
+    pad_touches_pour = [False] * n_pads
+    for i, pad in enumerate(pads):
+        for q, (pg, players) in enumerate(pours):
+            pset = set(players)
+            for ln, pad_g in pad.cu_polys_by_layer.items():
+                if ln in pset and pad_g is not None and not pad_g.is_empty and pad_g.distance(pg) <= eps:
+                    _union(i, n_pads + q)
+                    pad_touches_pour[i] = True
+                    break
+
+    if not all(pad_touches_pour):
+        return False
+
+    for q1 in range(n_pours):
+        g1, l1 = pours[q1]
+        s1 = set(l1)
+        for q2 in range(q1 + 1, n_pours):
+            g2, l2 = pours[q2]
+            if (s1 & set(l2)) and g1.distance(g2) <= eps:
+                _union(n_pads + q1, n_pads + q2)
+
+    roots = {_find(i) for i in range(n_pads)}
+    return len(roots) == 1
+
+
+def _extract_srj_trace_segments(
+    srj: Mapping[str, Any],
+    valid_layers: Sequence[str],
+    default_width_mm: float = 0.15,
+) -> Tuple[List[Tuple[str, str, float, Tuple[float, float], Tuple[float, float]]], List[Tuple[str, float, float]]]:
+    """Extract existing `(net, kicad_layer, width_mm, p0, p1)` tracks and `(net, x, y)` vias from `srj['traces']`."""
+    valid_set = set(valid_layers)
+    tracks: List[Tuple[str, str, float, Tuple[float, float], Tuple[float, float]]] = []
+    vias: List[Tuple[str, float, float]] = []
+    for tr in srj.get("traces") or ():
+        if not isinstance(tr, Mapping):
+            continue
+        net = str(tr.get("connection_name") or tr.get("net") or "")
+        route = tr.get("route")
+        if not isinstance(route, Sequence):
+            continue
+        prev_wire: Optional[Tuple[str, float, Tuple[float, float]]] = None
+        for item in route:
+            if not isinstance(item, Mapping):
+                continue
+            rtype = str(item.get("route_type") or "").lower()
+            if rtype == "wire":
+                kl = srj_layer_to_kicad(str(item.get("layer") or ""))
+                if kl not in valid_set:
+                    prev_wire = None
+                    continue
+                pt = (float(item["x"]), float(item["y"]))
+                w = float(item.get("width") or default_width_mm)
+                if prev_wire is not None and prev_wire[0] == kl:
+                    tracks.append((net, kl, min(prev_wire[1], w), prev_wire[2], pt))
+                prev_wire = (kl, w, pt)
+            elif rtype == "via":
+                vias.append((net, float(item["x"]), float(item["y"])))
+                prev_wire = None
+            else:
+                prev_wire = None
+    return tracks, vias
+
+
+def srj_traces_to_inmem_result(srj: Mapping[str, Any], eb: Any) -> InMemRouteResult:
+    """Import pre-existing `srj['traces']` into an `InMemRouteResult` for DRC / validation."""
+    default_w = eb.width_um[0] / 1000.0 if eb.width_um else 0.15
+    raw_tracks, vias = _extract_srj_trace_segments(srj, eb.route_layers, default_width_mm=default_w)
+    layer_to_idx = {ln: i for i, ln in enumerate(eb.route_layers)}
+    tracks = [
+        (net, layer_to_idx[kl], w_mm, p0, p1)
+        for net, kl, w_mm, p0, p1 in raw_tracks
+        if kl in layer_to_idx
+    ]
+    return InMemRouteResult(
+        tracks=tracks,
+        vias=vias,
+        route_layers=list(eb.route_layers),
+        via_od_mm=eb.via_od_um / 1000.0,
+        via_drill_mm=eb.via_drill_um / 1000.0,
+        converged=False,
+        cancelled=False,
+        iterations=0,
+        remaining_conflicts=0,
+    )
 
 
 def srj_to_extracted_board(
@@ -135,6 +307,7 @@ def srj_to_extracted_board(
     """Convert a `tscircuit` `SimpleRouteJson` dict into an `ExtractedBoard` with zero `pcbnew` import."""
     if not isinstance(srj, Mapping):
         raise ValueError("SRJ payload must be a JSON object")
+    rc = resolve_srj_route_config(srj, cfg)
     layer_names = _srj_stackup_layers(srj)
     valid_set = set(layer_names)
 
@@ -157,7 +330,7 @@ def srj_to_extracted_board(
         max_x = float(bounds["maxX"])
         min_y = float(bounds["minY"])
         max_y = float(bounds["maxY"])
-        if max_x <= min_x or max_y <= min_y:
+        if not all(math.isfinite(v) for v in (min_x, max_x, min_y, max_y)) or max_x <= min_x or max_y <= min_y:
             raise ValueError(f"SRJ bounds invalid: {bounds!r}")
         board_poly = sh.box(min_x, min_y, max_x, max_y)
 
@@ -166,15 +339,17 @@ def srj_to_extracted_board(
     via_od_mm = max(0.2, float(srj.get("minViaPadDiameter") or max(0.5, min_trace_mm * 3.0)))
     via_drill_mm = max(0.1, float(srj.get("minViaHoleDiameter") or via_od_mm * 0.5))
     clr_mm, edge_clr_mm, hole_clr_mm = _clearance_mm_from_srj(srj)
+    allow_via_in_pad = srj.get("allowViaInPad")
 
     # Map connection points to nets and build owner lookup
     pads: List[NeutralPadSpec] = []
     holes: List[sh.Geometry] = []
     keepouts: List[NeutralKeepoutSpec] = []
     locked_obs: List[NeutralObstacleSpec] = []
-    pour_nets: set[str] = set()
+    via_exclude_extra: List[sh.Geometry] = []
+    pours_by_net: Dict[str, List[Tuple[sh.Geometry, List[str]]]] = defaultdict(list)
 
-    conn_names: set[str] = set()
+    conn_names: Set[str] = set()
     point_owner_to_net: Dict[str, str] = {}
     for ci, conn in enumerate(srj.get("connections") or ()):
         if not isinstance(conn, Mapping):
@@ -194,6 +369,7 @@ def srj_to_extracted_board(
             cu_by_layer = {ln: sh.box(px - pad_half, py - pad_half, px + pad_half, py + pad_half) for ln in players}
             pkey = str(pt.get("pointId") or pt.get("port_selector") or f"{cname}.P{pi}")
             ref, num = (pkey.split(".", 1) if "." in pkey else (cname, str(pi)))
+            is_pth = len(players) > 1
             pads.append(
                 NeutralPadSpec(
                     key=pkey,
@@ -203,10 +379,12 @@ def srj_to_extracted_board(
                     xy_mm=(px, py),
                     layer_names=players,
                     cu_polys_by_layer=cu_by_layer,
-                    is_pth=len(players) > 1,
+                    is_pth=is_pth,
                     clearance_mm=clr_mm,
                 )
             )
+            if allow_via_in_pad is False and not is_pth:
+                via_exclude_extra.extend(cu_by_layer.values())
 
     # Map obstacles (connected pads, non-plated holes, copper pours, generic barriers)
     for oi, obs in enumerate(srj.get("obstacles") or ()):
@@ -215,11 +393,19 @@ def srj_to_extracted_board(
         og = _obstacle_geom(obs)
         if og.is_empty:
             continue
-        raw_layers = obs.get("layers") or []
-        olayers = sorted(
-            [srj_layer_to_kicad(str(ln)) for ln in raw_layers if srj_layer_to_kicad(str(ln)) in valid_set],
-            key=layer_stack_sort_key,
-        ) or list(layer_names)
+        raw_layers = obs.get("layers")
+        if raw_layers is not None and isinstance(raw_layers, Sequence) and not isinstance(raw_layers, (str, bytes)) and len(raw_layers) > 0:
+            olayers_unsorted: List[str] = []
+            for ln in raw_layers:
+                kl = srj_layer_to_kicad(str(ln))
+                if kl not in valid_set:
+                    raise ValueError(f"SRJ obstacle {oi} layer {ln!r} is outside stackup {layer_names}")
+                if kl not in olayers_unsorted:
+                    olayers_unsorted.append(kl)
+            olayers = sorted(olayers_unsorted, key=layer_stack_sort_key)
+        else:
+            olayers = list(layer_names)
+
         connected = [str(x) for x in (obs.get("connectedTo") or ())]
         if obs.get("isNonPlatedHole"):
             holes.append(og)
@@ -235,12 +421,24 @@ def srj_to_extracted_board(
                 break
         if obs.get("isCopperPour"):
             if matched_net:
-                pour_nets.add(matched_net)
+                # Preserve copper pour geometry as a net-aware obstacle for foreign nets,
+                # and verify actual layer-aware polygon connectivity before skipping net routing!
+                locked_obs.append(
+                    NeutralObstacleSpec(
+                        geom=og,
+                        layer_names=olayers,
+                        net=matched_net,
+                        blocks_vias=True,
+                        clearance_mm=clr_mm,
+                    )
+                )
+                pours_by_net[matched_net].append((og, olayers))
             else:
                 keepouts.append(NeutralKeepoutSpec(poly=og, layer_names=olayers, block_tracks=True, block_vias=True))
             continue
         if matched_net:
             center = obs.get("center") or {"x": og.centroid.x, "y": og.centroid.y}
+            is_pth_obs = len(olayers) > 1
             pads.append(
                 NeutralPadSpec(
                     key=str(obs.get("obstacleId") or f"OBS_{oi}"),
@@ -250,24 +448,66 @@ def srj_to_extracted_board(
                     xy_mm=(float(center["x"]), float(center["y"])),
                     layer_names=olayers,
                     cu_polys_by_layer={ln: og for ln in olayers},
-                    is_pth=len(olayers) > 1,
+                    is_pth=is_pth_obs,
                     clearance_mm=clr_mm,
                 )
             )
+            if allow_via_in_pad is False and not is_pth_obs:
+                via_exclude_extra.append(og)
         else:
+            # Unowned obstacles ALWAYS block vias regardless of allowViaInPad.
             locked_obs.append(
                 NeutralObstacleSpec(
                     geom=og,
                     layer_names=olayers,
                     net="",
-                    blocks_vias=not bool(srj.get("allowViaInPad")),
+                    blocks_vias=True,
                     clearance_mm=clr_mm,
                 )
             )
 
+    # Lock pre-existing SRJ traces when lock_existing_copper is requested
+    if rc.lock_existing_copper and srj.get("traces"):
+        ex_tracks, ex_vias = _extract_srj_trace_segments(srj, layer_names, default_width_mm=min_trace_mm)
+        for net, kl, w_mm, p0, p1 in ex_tracks:
+            if math.hypot(p1[0] - p0[0], p1[1] - p0[1]) >= 1e-6:
+                locked_obs.append(
+                    NeutralObstacleSpec(
+                        geom=sh.LineString([p0, p1]).buffer(max(0.01, w_mm / 2.0), quad_segs=8),
+                        layer_names=[kl],
+                        net=net,
+                        blocks_vias=True,
+                        clearance_mm=clr_mm,
+                    )
+                )
+        for net, vx, vy in ex_vias:
+            locked_obs.append(
+                NeutralObstacleSpec(
+                    geom=sh.Point(vx, vy).buffer(via_od_mm / 2.0, quad_segs=12),
+                    layer_names=list(layer_names),
+                    net=net,
+                    blocks_vias=True,
+                    clearance_mm=clr_mm,
+                )
+            )
+
+    # Only mark a net in pour_nets when its copper pours ACTUALLY establish layer-aware
+    # polygon connectivity across ALL of that net's pads! Never suppress disconnected GND routing.
+    pour_nets: Set[str] = set()
+    pads_by_net: Dict[str, List[NeutralPadSpec]] = defaultdict(list)
+    for p in pads:
+        if p.net:
+            pads_by_net[p.net].append(p)
+    for net_name, net_pours in pours_by_net.items():
+        if _verify_pour_connectivity(pads_by_net.get(net_name, ()), net_pours):
+            pour_nets.add(net_name)
+
     min_w_um = max(50, round(min_trace_mm * 1000.0))
     nom_w_um = max(min_w_um, round(nominal_trace_mm * 1000.0))
-    width_um = sorted({min_w_um, nom_w_um, max(nom_w_um, 200), max(nom_w_um, 300), max(nom_w_um, 450)})
+    width_set = {min_w_um, nom_w_um, max(nom_w_um, 200), max(nom_w_um, 300), max(nom_w_um, 450)}
+    for tw in rc.target_widths_mm.values():
+        width_set.add(max(min_w_um, round(float(tw) * 1000.0)))
+    width_um = sorted(width_set)
 
     spec = NeutralBoardSpec(
         source_path=Path("inline.srj.json"),
@@ -277,6 +517,7 @@ def srj_to_extracted_board(
         holes=holes,
         keepouts=keepouts,
         locked_obstacles=locked_obs,
+        via_exclude_extra=via_exclude_extra,
         pour_nets=pour_nets,
         min_track_um=min_w_um,
         clearance_um=max(50, round(clr_mm * 1000.0)),
@@ -286,7 +527,7 @@ def srj_to_extracted_board(
         edge_clr_um=max(100, round(edge_clr_mm * 1000.0)),
         width_um=width_um,
     )
-    return build_extracted_board(spec, cfg)
+    return build_extracted_board(spec, rc)
 
 
 def result_to_srj_traces(
@@ -294,122 +535,246 @@ def result_to_srj_traces(
     *,
     tol_mm: float = 1e-3,
 ) -> List[Dict[str, Any]]:
-    """Convert `InMemRouteResult` into `tscircuit` `SimplifiedPcbTrace[]` in O(N) time."""
-    inv_tol = 1.0 / max(tol_mm, 1e-6)
+    """Convert `InMemRouteResult` into topology-faithful `tscircuit` `SimplifiedPcbTrace[]`.
+
+    Builds a per-net `(point_id, layer)` adjacency graph where vias act as explicit interlayer
+    transition edges, decomposing walks and T-branches cleanly with zero layer or position teleports.
+    """
+    tol = max(float(tol_mm), 1e-6)
+    inv_tol = 1.0 / tol
 
     def _bucket(pt: Tuple[float, float]) -> Tuple[int, int]:
         return (round(pt[0] * inv_tol), round(pt[1] * inv_tol))
 
+    def _srj_layer_sort_key(s_layer: str) -> Tuple[int, int, str]:
+        k0, k1 = layer_stack_sort_key(srj_layer_to_kicad(s_layer))
+        return (k0, k1, s_layer)
+
     tracks_by_net: Dict[str, List[Tuple[str, float, Tuple[float, float], Tuple[float, float]]]] = defaultdict(list)
-    endpoint_layers: Dict[Tuple[str, Tuple[int, int]], List[str]] = defaultdict(list)
     for net, li, w_mm, p0, p1 in result.tracks:
+        if math.hypot(p1[0] - p0[0], p1[1] - p0[1]) < 1e-6:
+            continue
         k_layer = result.route_layers[li] if li < len(result.route_layers) else f"L{li}"
         s_layer = kicad_layer_to_srj(k_layer)
-        tracks_by_net[net].append((s_layer, float(w_mm), p0, p1))
-        for ep in (p0, p1):
-            el = endpoint_layers[(net, _bucket(ep))]
-            if s_layer not in el:
-                el.append(s_layer)
+        tracks_by_net[net].append((s_layer, round(float(w_mm), 6), (float(p0[0]), float(p0[1])), (float(p1[0]), float(p1[1]))))
 
     vias_by_net: Dict[str, List[Tuple[float, float]]] = defaultdict(list)
     for net, vx, vy in result.vias:
         vias_by_net[net].append((float(vx), float(vy)))
 
-    def _layers_at(net: str, x: float, y: float) -> List[str]:
-        bx, by = _bucket((x, y))
-        found: List[str] = []
-        for dx in (-1, 0, 1):
-            for dy in (-1, 0, 1):
-                for sl in endpoint_layers.get((net, (bx + dx, by + dy)), ()):
-                    if sl not in found:
-                        found.append(sl)
-        return found
-
     traces: List[Dict[str, Any]] = []
     all_nets = sorted(set(tracks_by_net.keys()) | set(vias_by_net.keys()))
     default_from = kicad_layer_to_srj(result.route_layers[0]) if result.route_layers else "top"
     default_to = kicad_layer_to_srj(result.route_layers[-1]) if result.route_layers else "bottom"
+    via_diam = round(float(result.via_od_mm), 6)
+    via_drill = round(float(result.via_drill_mm), 6)
 
     for ni, net in enumerate(all_nets):
-        route_entries: List[Dict[str, Any]] = []
-        # Group wires into contiguous chains per layer in O(N) via endpoint hash
-        by_layer: Dict[str, List[Tuple[float, Tuple[float, float], Tuple[float, float]]]] = defaultdict(list)
-        for s_layer, w_mm, p0, p1 in tracks_by_net.get(net, ()):
-            by_layer[s_layer].append((w_mm, p0, p1))
+        net_segs = tracks_by_net.get(net, [])
+        net_vias = vias_by_net.get(net, [])
 
-        for s_layer, segs in sorted(by_layer.items()):
-            adj: Dict[Tuple[int, int], List[int]] = defaultdict(list)
-            for idx, (_w, a, b) in enumerate(segs):
-                adj[_bucket(a)].append(idx)
-                adj[_bucket(b)].append(idx)
-            used = [False] * len(segs)
+        # Canonicalize 2D points within `tol` (anchoring on vias first so wire & via coords align exactly)
+        pts_xy: List[Tuple[float, float]] = []
+        pt_buckets: Dict[Tuple[int, int], List[int]] = defaultdict(list)
 
-            def _take(pt: Tuple[float, float]) -> Optional[Tuple[float, float, float]]:
-                bx, by = _bucket(pt)
-                for dx in (-1, 0, 1):
-                    for dy in (-1, 0, 1):
-                        for idx in adj.get((bx + dx, by + dy), ()):
-                            if used[idx]:
-                                continue
-                            w_i, a, b = segs[idx]
-                            if math.hypot(a[0] - pt[0], a[1] - pt[1]) <= tol_mm:
-                                used[idx] = True
-                                return (b[0], b[1], w_i)
-                            if math.hypot(b[0] - pt[0], b[1] - pt[1]) <= tol_mm:
-                                used[idx] = True
-                                return (a[0], a[1], w_i)
-                return None
+        def _intern_pt(x: float, y: float) -> int:
+            bx, by = _bucket((x, y))
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for pid in pt_buckets.get((bx + dx, by + dy), ()):
+                        px, py = pts_xy[pid]
+                        if math.hypot(px - x, py - y) <= tol:
+                            return pid
+            pid = len(pts_xy)
+            pts_xy.append((round(x, 6), round(y, 6)))
+            pt_buckets[(bx, by)].append(pid)
+            return pid
 
-            for start_idx, (w0, a, b) in enumerate(segs):
-                if used[start_idx]:
-                    continue
-                used[start_idx] = True
-                chain: deque[Tuple[float, float, float]] = deque(((a[0], a[1], w0), (b[0], b[1], w0)))
-                while True:
-                    nxt = _take((chain[-1][0], chain[-1][1]))
-                    if nxt is None:
-                        break
-                    chain.append(nxt)
-                while True:
-                    prv = _take((chain[0][0], chain[0][1]))
-                    if prv is None:
-                        break
-                    chain.appendleft(prv)
-                for x, y, w in chain:
-                    route_entries.append(
-                        {
-                            "route_type": "wire",
-                            "x": round(x, 6),
-                            "y": round(y, 6),
-                            "width": round(w, 6),
-                            "layer": s_layer,
-                        }
-                    )
+        via_pids: List[int] = [_intern_pt(vx, vy) for vx, vy in net_vias]
+        vias_at_pid: Dict[int, List[int]] = defaultdict(list)
+        for v_idx, vpid in enumerate(via_pids):
+            vias_at_pid[vpid].append(v_idx)
 
-        for vx, vy in vias_by_net.get(net, ()):
-            vlayers = _layers_at(net, vx, vy)
-            from_l = vlayers[0] if len(vlayers) >= 1 else default_from
-            to_l = vlayers[1] if len(vlayers) >= 2 else (default_to if default_to != from_l else default_from)
-            route_entries.append(
+        edges: List[Tuple[int, int, str, float]] = []
+        adj: Dict[Tuple[int, str], List[int]] = defaultdict(list)
+        layers_at_pid: Dict[int, Set[str]] = defaultdict(set)
+        for s_layer, w_mm, p0, p1 in net_segs:
+            pa = _intern_pt(p0[0], p0[1])
+            pb = _intern_pt(p1[0], p1[1])
+            if pa == pb:
+                continue
+            e_idx = len(edges)
+            edges.append((pa, pb, s_layer, w_mm))
+            adj[(pa, s_layer)].append(e_idx)
+            adj[(pb, s_layer)].append(e_idx)
+            layers_at_pid[pa].add(s_layer)
+            layers_at_pid[pb].add(s_layer)
+
+        edge_used = [False] * len(edges)
+        via_used = [False] * len(via_pids)
+
+        def _unused_edges(pid: int, layer: str) -> List[int]:
+            return [ei for ei in adj.get((pid, layer), ()) if not edge_used[ei]]
+
+        def _unused_via_at(pid: int) -> Optional[int]:
+            for v_idx in vias_at_pid.get(pid, ()):
+                if not via_used[v_idx]:
+                    return v_idx
+            return None
+
+        def _has_cross_layer_unused(pid: int, layer: str) -> bool:
+            if _unused_via_at(pid) is None:
+                return False
+            for other_l in layers_at_pid.get(pid, ()):
+                if other_l != layer and _unused_edges(pid, other_l):
+                    return True
+            return False
+
+        def _unit_dir(pa: int, pb: int) -> Tuple[float, float]:
+            dx = pts_xy[pb][0] - pts_xy[pa][0]
+            dy = pts_xy[pb][1] - pts_xy[pa][1]
+            mag = math.hypot(dx, dy)
+            return (dx / mag, dy / mag) if mag > 1e-9 else (0.0, 0.0)
+
+        def _wire_entry(pid: int, w: float, layer: str) -> Dict[str, Any]:
+            x, y = pts_xy[pid]
+            return {
+                "route_type": "wire",
+                "x": x,
+                "y": y,
+                "width": w,
+                "layer": layer,
+            }
+
+        def _via_entry(pid: int, from_l: str, to_l: str) -> Dict[str, Any]:
+            x, y = pts_xy[pid]
+            return {
+                "route_type": "via",
+                "x": x,
+                "y": y,
+                "from_layer": from_l,
+                "to_layer": to_l,
+                "via_diameter": via_diam,
+                "via_hole_diameter": via_drill,
+            }
+
+        branch_idx = 0
+
+        def _emit_trace(route_entries: List[Dict[str, Any]]) -> None:
+            nonlocal branch_idx
+            if not route_entries:
+                return
+            tid = f"pcb_trace_{ni}_{net}" if branch_idx == 0 else f"pcb_trace_{ni}_{net}_{branch_idx}"
+            branch_idx += 1
+            traces.append(
                 {
-                    "route_type": "via",
-                    "x": round(vx, 6),
-                    "y": round(vy, 6),
-                    "from_layer": from_l,
-                    "to_layer": to_l,
-                    "via_diameter": round(result.via_od_mm, 6),
-                    "via_hole_diameter": round(result.via_drill_mm, 6),
+                    "type": "pcb_trace",
+                    "pcb_trace_id": tid,
+                    "connection_name": net,
+                    "route": route_entries,
                 }
             )
 
-        traces.append(
-            {
-                "type": "pcb_trace",
-                "pcb_trace_id": f"pcb_trace_{ni}_{net}",
-                "connection_name": net,
-                "route": route_entries,
-            }
-        )
+        # Decompose all wire edges (and interconnecting vias) into maximal teleport-free walks.
+        while True:
+            active_verts: List[Tuple[int, str, int, bool]] = []
+            for (pid, layer), elist in adj.items():
+                deg = sum(1 for ei in elist if not edge_used[ei])
+                if deg > 0:
+                    active_verts.append((pid, layer, deg, _has_cross_layer_unused(pid, layer)))
+            if not active_verts:
+                break
+
+            # Prefer true terminal endpoints (deg == 1 and not an active via-bridge), then odd-degree junctions, then cycles.
+            def _start_key(item: Tuple[int, str, int, bool]) -> Tuple[int, Tuple[int, int, str], float, float]:
+                pid, layer, deg, has_via_bridge = item
+                if deg == 1 and not has_via_bridge:
+                    prio = 0
+                elif deg == 1:
+                    prio = 1
+                elif deg % 2 == 1:
+                    prio = 2
+                else:
+                    prio = 3
+                x, y = pts_xy[pid]
+                return (prio, _srj_layer_sort_key(layer), x, y)
+
+            start_pid, cur_layer, _, _ = min(active_verts, key=_start_key)
+            first_candidates = _unused_edges(start_pid, cur_layer)
+            e0 = first_candidates[0]
+            edge_used[e0] = True
+            pa0, pb0, _, cur_w = edges[e0]
+            next_pid = pb0 if pa0 == start_pid else pa0
+
+            route_entries: List[Dict[str, Any]] = [
+                _wire_entry(start_pid, cur_w, cur_layer),
+                _wire_entry(next_pid, cur_w, cur_layer),
+            ]
+            prev_dir = _unit_dir(start_pid, next_pid)
+            cur_pid = next_pid
+
+            while True:
+                # 1. Continue on same layer with same width (prefer collinear continuation at junctions).
+                same_layer_cands = [
+                    ei for ei in _unused_edges(cur_pid, cur_layer) if abs(edges[ei][3] - cur_w) <= 1e-6
+                ]
+                if same_layer_cands:
+                    def _cand_score(ei: int) -> Tuple[float, int]:
+                        ea, eb, _, _ = edges[ei]
+                        npid = eb if ea == cur_pid else ea
+                        d = _unit_dir(cur_pid, npid)
+                        dot = prev_dir[0] * d[0] + prev_dir[1] * d[1]
+                        return (-dot, ei)
+
+                    best_e = min(same_layer_cands, key=_cand_score)
+                    edge_used[best_e] = True
+                    ea, eb, _, _ = edges[best_e]
+                    npid = eb if ea == cur_pid else ea
+                    route_entries.append(_wire_entry(npid, cur_w, cur_layer))
+                    prev_dir = _unit_dir(cur_pid, npid)
+                    cur_pid = npid
+                    continue
+
+                # 2. Cross an unused via at cur_pid onto another layer that has an unused wire edge.
+                v_idx = _unused_via_at(cur_pid)
+                if v_idx is not None:
+                    other_layers = sorted(
+                        (
+                            ol
+                            for ol in layers_at_pid.get(cur_pid, ())
+                            if ol != cur_layer and _unused_edges(cur_pid, ol)
+                        ),
+                        key=_srj_layer_sort_key,
+                    )
+                    if other_layers:
+                        next_layer = other_layers[0]
+                        next_e = _unused_edges(cur_pid, next_layer)[0]
+                        via_used[v_idx] = True
+                        edge_used[next_e] = True
+                        ea, eb, _, next_w = edges[next_e]
+                        npid = eb if ea == cur_pid else ea
+                        route_entries.append(_via_entry(cur_pid, cur_layer, next_layer))
+                        route_entries.append(_wire_entry(cur_pid, next_w, next_layer))
+                        route_entries.append(_wire_entry(npid, next_w, next_layer))
+                        prev_dir = _unit_dir(cur_pid, npid)
+                        cur_pid = npid
+                        cur_layer = next_layer
+                        cur_w = next_w
+                        continue
+                break
+
+            _emit_trace(route_entries)
+
+        # Emit any remaining standalone vias (stitching / plane-drop vias not traversed during wire walks).
+        for v_idx, vpid in enumerate(via_pids):
+            if via_used[v_idx]:
+                continue
+            via_used[v_idx] = True
+            inc = sorted(layers_at_pid.get(vpid, ()), key=_srj_layer_sort_key)
+            from_l = inc[0] if len(inc) >= 1 else default_from
+            to_l = inc[1] if len(inc) >= 2 else (default_to if default_to != from_l else default_from)
+            _emit_trace([_via_entry(vpid, from_l, to_l)])
+
     return traces
 
 
@@ -422,8 +787,9 @@ def route_srj(
 ) -> Dict[str, Any]:
     """Route a `SimpleRouteJson` dict through `route_inmem()` and emit SRJ + `SimplifiedPcbTrace[]`."""
     warnings = _collect_warnings(srj)
-    eb = srj_to_extracted_board(srj, cfg)
-    result = call_route_inmem(eb, cfg, on_progress=on_progress, cancel_event=cancel_event)
+    eff_cfg = resolve_srj_route_config(srj, cfg)
+    eb = srj_to_extracted_board(srj, eff_cfg)
+    result = call_route_inmem(eb, eff_cfg, on_progress=on_progress, cancel_event=cancel_event)
     traces = result_to_srj_traces(result)
     out_srj = dict(srj)
     out_srj["traces"] = traces

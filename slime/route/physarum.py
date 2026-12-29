@@ -10,7 +10,7 @@ import logging
 import math
 import struct
 import time
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 import scipy.sparse as sp
@@ -79,12 +79,18 @@ class PhysarumGuide:
         return np.ascontiguousarray(mod.ravel())
 
 
-def infer_board_net_currents(eb: ExtractedBoard) -> Dict[str, List[Tuple[str, float]]]:
+def infer_board_net_currents(
+    eb: ExtractedBoard,
+    *,
+    eligible_nets: Optional[Set[str]] = None,
+) -> Dict[str, List[Tuple[str, float]]]:
     """Infer signed Kirchhoff current injections (Amps, balanced per net) for all multi-pad non-plane nets."""
     out: Dict[str, List[Tuple[str, float]]] = {}
     skip = set(eb.plane_nets.keys())
 
     for net_name, pks_all in sorted(eb.net_pads.items()):
+        if eligible_nets is not None and net_name not in eligible_nets:
+            continue
         if net_name in skip or is_ground_net(net_name) or net_name.startswith("unconnected-"):
             continue
         pks = [pk for pk in pks_all if pk in eb.pin_nodes]
@@ -125,19 +131,65 @@ def infer_board_net_currents(eb: ExtractedBoard) -> Dict[str, List[Tuple[str, fl
 # Binary PH01/PHR1 Codec for Optional Remote CUDA Physarum Worker (op=2)
 # ---------------------------------------------------------------------------
 
-def _validate_ph_dims(nx: int, ny: int, n_layers: int, K: int) -> None:
-    if isinstance(nx, bool) or isinstance(ny, bool) or nx <= 0 or ny <= 0:
-        raise ValueError(f"Invalid Physarum grid dims nx={nx!r}, ny={ny!r}")
+# Cap K * M float elements at 16M (matching slime/cpp/slime_proto.h kMaxPhysarumElements).
+MAX_PHYSARUM_ELEMENTS = 16 * 1024 * 1024
+
+
+def _validate_ph_dims(
+    nx: int,
+    ny: int,
+    n_layers: int,
+    K: int,
+    *,
+    require_commodities: bool = True,
+) -> None:
+    for name, val in (("nx", nx), ("ny", ny), ("n_layers", n_layers), ("K", K)):
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise ValueError(f"Physarum {name} must be an int, got {val!r}")
+    if nx < 2 or ny < 2:
+        raise ValueError(f"Invalid Physarum grid dims nx={nx!r}, ny={ny!r} (require >= 2)")
     if nx > PHYSARUM.max_grid_dim or ny > PHYSARUM.max_grid_dim:
         raise ValueError(
-            f"Physarum grid dims ({nx}x{ny}) exceed max_grid_dim={PHYSARUM.max_grid_dim}"
+            f"Physarum grid dims ({nx}x{ny}) exceed max_grid_dim={PHYSARUM.max_grid_dim}; "
+            f"increase physarum_pitch_mm"
         )
-    if isinstance(n_layers, bool) or n_layers not in (1, 2):
+    if n_layers not in (1, 2):
         raise ValueError(f"Physarum n_layers must be 1 or 2, got {n_layers!r}")
-    if isinstance(K, bool) or K < 0 or K > PHYSARUM.max_commodities:
+    min_k = 1 if require_commodities else 0
+    if K < min_k or K > PHYSARUM.max_commodities:
         raise ValueError(
-            f"Physarum commodity count K={K!r} out of range [0, {PHYSARUM.max_commodities}]"
+            f"Physarum commodity count K={K!r} out of range [{min_k}, {PHYSARUM.max_commodities}]"
         )
+    m_cells = n_layers * ny * nx
+    if K > 0 and K * m_cells > MAX_PHYSARUM_ELEMENTS:
+        raise ValueError(
+            f"Physarum K*M={K * m_cells:,} ({K}x{n_layers}x{ny}x{nx}) exceeds "
+            f"MAX_PHYSARUM_ELEMENTS={MAX_PHYSARUM_ELEMENTS:,}; increase physarum_pitch_mm"
+        )
+
+
+def _validate_ph_scalars(
+    pitch_mm: float,
+    n_iters: int,
+    gamma: float,
+    dt: float,
+    via_len_mm: float,
+) -> None:
+    if isinstance(n_iters, bool) or not isinstance(n_iters, int) or n_iters < 0 or n_iters > PHYSARUM.max_iters:
+        raise ValueError(f"n_iters={n_iters!r} out of range [0, {PHYSARUM.max_iters}]")
+    for name, val in (("pitch_mm", pitch_mm), ("gamma", gamma), ("dt", dt), ("via_len_mm", via_len_mm)):
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ValueError(f"{name} must be a finite positive number, got {val!r}")
+        fv = float(val)
+        if not math.isfinite(fv) or fv <= 0.0:
+            raise ValueError(f"{name} must be finite and positive, got {val!r}")
+        f32 = float(np.float32(fv))
+        if not math.isfinite(f32) or f32 <= 0.0:
+            raise ValueError(f"{name} overflows/underflows float32, got {val!r}")
+    if float(gamma) > 4.0:
+        raise ValueError(f"gamma must be in (0, 4], got {gamma!r}")
+    if float(dt) > 1.0:
+        raise ValueError(f"dt must be in (0, 1], got {dt!r}")
 
 
 def encode_physarum_request(
@@ -158,47 +210,49 @@ def encode_physarum_request(
     if src_arr.ndim != 4:
         raise ValueError(f"sources must be 4D [K,L,ny,nx], got shape {src_arr.shape}")
     K = int(src_arr.shape[0])
-    _validate_ph_dims(int(nx), int(ny), int(n_layers), K)
+    _validate_ph_dims(nx, ny, n_layers, K, require_commodities=True)
+    _validate_ph_scalars(pitch_mm, n_iters, gamma, dt, via_len_mm)
 
-    if isinstance(n_iters, bool) or n_iters < 0 or n_iters > PHYSARUM.max_iters:
-        raise ValueError(f"n_iters={n_iters!r} out of range [0, {PHYSARUM.max_iters}]")
-    for name, val in (("pitch_mm", pitch_mm), ("gamma", gamma), ("dt", dt), ("via_len_mm", via_len_mm)):
-        if isinstance(val, bool) or not math.isfinite(float(val)) or float(val) <= 0.0:
-            raise ValueError(f"{name} must be finite and positive, got {val!r}")
-    if float(dt) > 1.0:
-        raise ValueError(f"dt must be in (0, 1], got {dt!r}")
+    m_cells = n_layers * ny * nx
+    expected_bytes = 40 + m_cells + m_cells * 4 + K * m_cells * 4
+    if expected_bytes > MAX_WIRE_FRAME_BYTES:
+        raise ValueError(
+            f"PH01 frame size ({expected_bytes} bytes) exceeds MAX_WIRE_FRAME_BYTES ({MAX_WIRE_FRAME_BYTES})"
+        )
 
-    expected_grid = (int(n_layers), int(ny), int(nx))
-    v_arr = np.ascontiguousarray(valid, dtype=np.uint8)
-    r_arr = np.ascontiguousarray(resist, dtype="<f4")
+    expected_grid = (n_layers, ny, nx)
+    v_in = np.asarray(valid)
+    r_in = np.asarray(resist)
+    if v_in.shape != expected_grid:
+        raise ValueError(f"valid shape {v_in.shape} != expected {expected_grid}")
+    if r_in.shape != expected_grid:
+        raise ValueError(f"resist shape {r_in.shape} != expected {expected_grid}")
+    if src_arr.shape[1:] != expected_grid:
+        raise ValueError(f"sources grid shape {src_arr.shape[1:]} != expected {expected_grid}")
+
+    v_arr = np.ascontiguousarray(v_in, dtype=np.uint8)
+    r_arr = np.ascontiguousarray(r_in, dtype="<f4")
     s_arr = np.ascontiguousarray(src_arr, dtype="<f4")
-    if v_arr.shape != expected_grid:
-        raise ValueError(f"valid shape {v_arr.shape} != expected {expected_grid}")
-    if r_arr.shape != expected_grid:
-        raise ValueError(f"resist shape {r_arr.shape} != expected {expected_grid}")
-    if s_arr.shape[1:] != expected_grid:
-        raise ValueError(f"sources grid shape {s_arr.shape[1:]} != expected {expected_grid}")
     if not np.isfinite(r_arr).all():
         raise ValueError("resist contains NaN or Inf")
+    active_mask = v_arr > 0
+    if active_mask.any() and not np.all(r_arr[active_mask] > 0.0):
+        raise ValueError("resist must be strictly positive on all valid cells")
     if not np.isfinite(s_arr).all():
         raise ValueError("sources contains NaN or Inf")
 
     hdr = struct.pack(
         "<4sIIIIIffff",
-        b"PH01", int(nx), int(ny), int(n_layers), K, int(n_iters),
+        b"PH01", nx, ny, n_layers, K, n_iters,
         float(pitch_mm), float(gamma), float(dt), float(via_len_mm),
     )
     payload = hdr + v_arr.tobytes() + r_arr.tobytes() + s_arr.tobytes()
-    if len(payload) > MAX_WIRE_FRAME_BYTES:
-        raise ValueError(
-            f"PH01 frame size ({len(payload)} bytes) exceeds MAX_WIRE_FRAME_BYTES ({MAX_WIRE_FRAME_BYTES})"
-        )
     return payload
 
 
 def decode_physarum_response(data: bytes, nx: int, ny: int, n_layers: int, K: int) -> Tuple[np.ndarray, np.ndarray, float]:
     """Decode PHR1 binary frame -> (total_vein[L,ny,nx], comm_flow[K,L,ny,nx], gpu_ms)."""
-    _validate_ph_dims(int(nx), int(ny), int(n_layers), int(K))
+    _validate_ph_dims(nx, ny, n_layers, K, require_commodities=True)
     if len(data) < 12:
         raise ValueError("truncated PHR1 header")
     if len(data) > MAX_WIRE_FRAME_BYTES:
@@ -209,8 +263,10 @@ def decode_physarum_response(data: bytes, nx: int, ny: int, n_layers: int, K: in
     if status != 0:
         msg = data[12:].decode("utf-8", errors="replace")
         raise RuntimeError(f"CUDA Physarum server error: {msg}")
-    n_cells = int(n_layers) * int(ny) * int(nx)
-    expected = 12 + (1 + int(K)) * n_cells * 4
+    n_cells = n_layers * ny * nx
+    expected = 12 + (1 + K) * n_cells * 4
+    if expected > MAX_WIRE_FRAME_BYTES:
+        raise ValueError(f"PHR1 expected size ({expected} bytes) exceeds MAX_WIRE_FRAME_BYTES ({MAX_WIRE_FRAME_BYTES})")
     if len(data) != expected:
         raise ValueError(f"PHR1 length mismatch: got {len(data)}, expected {expected}")
     arr = np.frombuffer(data, dtype="<f4", offset=12)
@@ -381,6 +437,7 @@ def solve_physarum_2layer(
     dt: float = 0.45,
     via_len_mm: float = DEFAULT_VIA_MM,
     remote_url: Optional[str] = None,
+    eligible_nets: Optional[Set[str]] = None,
 ) -> PhysarumGuide:
     """Solve 2-layer multi-commodity Physarum global corridors for a KiCad board.
 
@@ -389,11 +446,19 @@ def solve_physarum_2layer(
     with explicit logging and `fallback_reason` populated.
     """
     t0 = time.perf_counter()
-    currents = net_currents if net_currents is not None else infer_board_net_currents(eb)
+    _validate_ph_scalars(pitch_mm, n_iters, gamma, dt, via_len_mm)
+    currents = (
+        net_currents
+        if net_currents is not None
+        else infer_board_net_currents(eb, eligible_nets=eligible_nets)
+    )
+    net_names = sorted(k for k, v in currents.items() if len(v) >= 2)
+    K = len(net_names)
     bx0, by0, bx1, by1 = eb.board_poly.bounds
     nx = max(6, int(math.ceil((bx1 - bx0) / pitch_mm)))
     ny = max(6, int(math.ceil((by1 - by0) / pitch_mm)))
     n_layers = 2
+    _validate_ph_dims(nx, ny, n_layers, K, require_commodities=False)
     xs = bx0 + (np.arange(nx) + 0.5) * pitch_mm
     ys = by0 + (np.arange(ny) + 0.5) * pitch_mm
     gx, gy = np.meshgrid(xs, ys, indexing="xy")
@@ -417,8 +482,6 @@ def solve_physarum_2layer(
     valid[0] = (interior & (~keep_mask)).astype(np.uint8)
     valid[1] = (interior & (~keep_mask)).astype(np.uint8)
 
-    net_names = sorted(k for k, v in currents.items() if len(v) >= 2)
-    K = len(net_names)
     sources = np.zeros((K, n_layers, ny, nx), dtype=np.float32)
     for k_i, nn in enumerate(net_names):
         for pk, cur in currents[nn]:

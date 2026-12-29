@@ -117,26 +117,36 @@ struct Reader {
         pos += len;
         return s;
     }
+    static bool coord_in_bounds(int64_t v) noexcept {
+        return v >= -proto::kMaxCoordNm && v <= proto::kMaxCoordNm;
+    }
+    std::vector<Pt> read_ring() {
+        std::vector<Pt> ring;
+        uint32_t np = u32();
+        if (!ok || np > 1'000'000 || !reserve_count(np, 16)) { ok = false; return ring; }
+        ring.resize(np);
+        for (uint32_t i = 0; i < np; ++i) {
+            const int64_t x = i64();
+            const int64_t y = i64();
+            if (!ok) return ring;
+            if (!coord_in_bounds(x) || !coord_in_bounds(y)) {
+                ok = false;
+                throw std::runtime_error("coordinate out of bounds");
+            }
+            ring[i] = {x, y};
+        }
+        return ring;
+    }
     Poly poly() {
         Poly g;
-        uint32_t no = u32();
-        if (!ok || no > 1'000'000 || !reserve_count(no, 16)) { ok = false; return g; }
-        g.outer.resize(no);
-        for (uint32_t i = 0; i < no; ++i) {
-            g.outer[i].x = i64();
-            g.outer[i].y = i64();
-        }
+        g.outer = read_ring();
+        if (!ok) return g;
         uint32_t nh = u32();
         if (!ok || nh > 100'000 || !reserve_count(nh, 4)) { ok = false; return g; }
         g.holes.resize(nh);
         for (uint32_t h = 0; h < nh; ++h) {
-            uint32_t np = u32();
-            if (!ok || np > 1'000'000 || !reserve_count(np, 16)) { ok = false; return g; }
-            g.holes[h].resize(np);
-            for (uint32_t i = 0; i < np; ++i) {
-                g.holes[h][i].x = i64();
-                g.holes[h][i].y = i64();
-            }
+            g.holes[h] = read_ring();
+            if (!ok) return g;
         }
         if (ok) compute_poly_meta(g);
         return g;
@@ -181,6 +191,7 @@ inline bool decode_solve_request_with_mode(
     uint32_t& out_mode, BoardData& b, SolverConfig& cfg, std::string& err
 ) {
     if (!data || len < 8) { err = "truncated header"; return false; }
+    if (len > proto::kMaxFrameBytes) { err = "SL01 frame exceeds maximum size"; return false; }
     if (std::memcmp(data, SLIME_MAGIC_SL01, 4) != 0) { err = "bad magic (expected SL01)"; return false; }
     wire::Reader r{data, len, 4, true};
     out_mode = r.u32();
@@ -188,6 +199,7 @@ inline bool decode_solve_request_with_mode(
 
     auto fail = [&](const char* msg) { err = msg; return false; };
 
+    try {
     b = BoardData{};
     b.name = r.str();
     b.face = static_cast<char>(r.u8());
@@ -227,6 +239,7 @@ inline bool decode_solve_request_with_mode(
 
     uint32_t nparts = r.u32();
     // Minimum PartSpec size: id(4)+ref(4)+flags(1)+x0(8)+y0(8)+ang0(8)+role(4)+court0(8)+na(4)+npads(4) = 53
+    if (nparts > proto::kMaxParts) return fail("too many parts in SL01 request");
     if (!r.reserve_count(nparts, 53)) return fail("truncated or malformed SL01 request");
     b.parts.resize(nparts);
     for (uint32_t i = 0; i < nparts && r.ok; ++i) {
@@ -345,6 +358,7 @@ inline bool decode_solve_request_with_mode(
     cfg.num_threads = r.i32();
 
     uint32_t nen = r.u32();
+    if (nen > proto::kMaxNuclei) return fail("too many explicit nuclei in SL01 request");
     if (!r.reserve_count(nen, 4)) return fail("truncated or malformed SL01 request");
     cfg.explicit_nuclei.resize(nen);
     for (uint32_t i = 0; i < nen; ++i) cfg.explicit_nuclei[i] = r.i32();
@@ -376,6 +390,9 @@ inline bool decode_solve_request_with_mode(
     if (!r.ok) return fail("truncated or malformed SL01 request");
     if (r.pos != len) return fail("trailing bytes in SL01 request");
     return true;
+    } catch (const std::runtime_error& e) {
+        return fail(e.what());
+    }
 }
 
 inline bool decode_solve_request(const uint8_t* data, size_t len, BoardData& out_board, SolverConfig& out_cfg, std::string& err) {

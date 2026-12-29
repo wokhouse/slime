@@ -2,20 +2,35 @@
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import dataclass, field
 import hashlib
 import math
 from pathlib import Path
 import re
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
+import shapely as sh
 
-from slime._kicad import pcbnew, run_kicad_drc
+from slime._kicad import pcbnew, run_kicad_drc, shape_poly_set_to_shapely
 from slime.config import NM
-from slime.nets import classify_part_role, is_ground_net
+from slime.nets import classify_part_role
 from slime.route.extract import ExtractedBoard
 from slime.route.kernel import KernelHandle
 from slime.route.widen import TrackSeg, ViaPt
+
+
+@dataclass
+class PreservedCopper:
+    """Immutable snapshot of pre-existing KiCad copper (tracks, arcs, vias) preserved by UUID."""
+
+    uuids: Set[str] = field(default_factory=set)
+    tracks: List[TrackSeg] = field(default_factory=list)
+    vias: List[ViaPt] = field(default_factory=list)
+    arc_polys: List[Tuple[str, int, sh.Geometry]] = field(default_factory=list)
+    via_specs: List[Tuple[str, float, float, float, float, Optional[Set[int]]]] = field(default_factory=list)
+    nets: Set[str] = field(default_factory=set)
+    arc_count: int = 0
 
 PAD_DESC_RE = re.compile(r"Pad\s+([^\s]+)\s+\[([^\]]+)\]\s+of\s+([^\s]+)")
 VIA_DESC_RE = re.compile(r"Via\s+\[([^\]]+)\]")
@@ -94,11 +109,13 @@ def emit_and_refill_kicad(
     *,
     run_drc: bool = True,
     verify_readonly: bool = True,
+    preserve_uuids: Optional[Set[str]] = None,
 ) -> Dict:
     """Emit all tracks and vias natively into KiCad 10 and optionally run canonical zone-refill DRC.
 
     Set `verify_readonly=False` with `double_refill=False` on intermediate self-heal rounds to parse
     `drc-refill1.json` directly and skip the redundant `drc-readonly` invocation until the final pass.
+    Pass `preserve_uuids` to leave existing KiCad tracks/arcs/vias untouched in place by UUID.
     """
     k = pcbnew()
     pcb_path = Path(eb.pcb_path)
@@ -109,6 +126,11 @@ def emit_and_refill_kicad(
     b = k.LoadBoard(str(pcb_path))
 
     for tr in list(b.GetTracks()):
+        if preserve_uuids:
+            uid_obj = getattr(tr, "m_Uuid", None)
+            uid = uid_obj.AsString() if uid_obj is not None and hasattr(uid_obj, "AsString") else ""
+            if uid and uid in preserve_uuids:
+                continue
         b.Delete(tr)
 
     net_by_name = _nets_by_name(b)
@@ -117,6 +139,8 @@ def emit_and_refill_kicad(
     for net, lay_idx, w_mm, u, v in tracks:
         if math.hypot(u[0] - v[0], u[1] - v[1]) < 1e-5:
             continue
+        if net and net not in net_by_name:
+            raise ValueError(f"Cannot emit track on unknown board net {net!r}")
         seg = k.PCB_TRACK(b)
         seg.SetStart(k.VECTOR2I(round(u[0] * NM), round(u[1] * NM)))
         seg.SetEnd(k.VECTOR2I(round(v[0] * NM), round(v[1] * NM)))
@@ -133,6 +157,8 @@ def emit_and_refill_kicad(
     seen_vias: Set[Tuple[str, int, int]] = set()
     via_count = 0
     for net, vx, vy in vias:
+        if net and net not in net_by_name:
+            raise ValueError(f"Cannot emit via on unknown board net {net!r}")
         vk = (net, round(vx * NM), round(vy * NM))
         if vk in seen_vias:
             continue
@@ -159,11 +185,11 @@ def emit_and_refill_kicad(
             "byte_stable_refill": None,
             "emitted_tracks": emitted_tracks,
             "emitted_vias": via_count,
-            "violations": 0,
+            "violations": None,
             "violation_types": {},
-            "unconnected": 0,
-            "schematic_parity": 0,
-            "ignored": 0,
+            "unconnected": None,
+            "schematic_parity": None,
+            "ignored": None,
             "drc_skipped": True,
         }
 
@@ -230,10 +256,15 @@ def place_local_gnd_return_vias(
     max_dist_mm: float = 2.0,
     skip_if_within_mm: float = 1.85,
 ) -> List[ViaPt]:
-    """Place low-inductance local GND return vias (<= 2.0 mm) near IC and bypass-cap GND pads."""
-    if gnd_net_id <= 0 or not (any(is_ground_net(pn) for pn in eb.pour_nets) or any(is_ground_net(pn) for pn in eb.plane_nets)):
+    """Place low-inductance local return vias (<= 2.0 mm) near IC and bypass-cap SMD pads of `gnd_net_id`."""
+    if gnd_net_id <= 0:
         return []
-    gnd_name = eb.id_to_net.get(gnd_net_id, "GND")
+    gnd_name = eb.id_to_net.get(gnd_net_id, "")
+    if not gnd_name or (gnd_name not in eb.pour_nets and gnd_name not in eb.plane_nets):
+        return []
+    pour_poly = eb.pour_polys.get(gnd_name) if gnd_name not in eb.plane_nets else None
+    if pour_poly is not None and pour_poly.is_empty:
+        pour_poly = None
     avail = kh.available(gnd_net_id, kh.K).reshape(eb.H, eb.W)
     step_mm = eb.step_um / 1000.0
     rad_cells = max(2, int(math.ceil(max_dist_mm / step_mm)))
@@ -248,23 +279,23 @@ def place_local_gnd_return_vias(
     for pinfo in eb.pads.values():
         fp_pad_counts[pinfo.ref] = fp_pad_counts.get(pinfo.ref, 0) + 1
 
-    # Seed existing GND return points: existing GND vias + GND PTH pads
+    # Seed existing return points strictly for this exact net: existing vias + PTH pads
     gnd_returns_xy: List[Tuple[float, float]] = [
-        (vx, vy) for vn, vx, vy in existing_vias if is_ground_net(vn)
+        (vx, vy) for vn, vx, vy in existing_vias if vn == gnd_name
     ]
     all_vias_xy: List[Tuple[float, float]] = [(vx, vy) for _, vx, vy in existing_vias]
     for pinfo in eb.pads.values():
-        if pinfo.is_pth and is_ground_net(pinfo.net):
+        if pinfo.is_pth and pinfo.net == gnd_name:
             gnd_returns_xy.append(pinfo.xy_mm)
 
     gnd_tr_pts: List[Tuple[float, float]] = []
     if existing_tracks:
         for nn, _, _, u, v in existing_tracks:
-            if is_ground_net(nn):
+            if nn == gnd_name:
                 gnd_tr_pts.append(u)
                 gnd_tr_pts.append(v)
 
-    # Prioritize IC GND pads first, then capacitor (C*) bypass-cap GND pads
+    # Prioritize IC pads first, then capacitor (C*) bypass-cap pads on this exact net
     target_pads: List[Tuple[int, str, Tuple[float, float]]] = []
     for key, pinfo in sorted(eb.pads.items()):
         if pinfo.net_id != gnd_net_id or pinfo.is_pth:
@@ -301,6 +332,8 @@ def place_local_gnd_return_vias(
         for hi in order.tolist():
             vx = round(float(cxs[hi]), 6)
             vy = round(float(cys[hi]), 6)
+            if pour_poly is not None and not sh.contains_xy(pour_poly, vx, vy):
+                continue
             if any(math.hypot(vx - ox, vy - oy) < min_via_sep_mm for ox, oy in all_vias_xy):
                 continue
             if any(math.hypot(vx - tx, vy - ty) < 0.45 for tx, ty in gnd_tr_pts):
@@ -322,10 +355,15 @@ def place_gnd_stitching_vias(
     existing_tracks: Optional[List[TrackSeg]] = None,
     pitch_mm: float = 3.5,
 ) -> List[ViaPt]:
-    """Place clean GND pour stitching vias on open grid sites away from tracks, pads, drills, keepouts, artwork, and GND endpoints."""
-    if gnd_net_id <= 0 or not any(is_ground_net(pn) for pn in eb.pour_nets):
+    """Place clean pour stitching vias strictly for `gnd_net_id` inside its actual pour region."""
+    if gnd_net_id <= 0:
         return []
-    gnd_name = eb.id_to_net.get(gnd_net_id, "GND")
+    gnd_name = eb.id_to_net.get(gnd_net_id, "")
+    if not gnd_name or gnd_name not in eb.pour_nets:
+        return []
+    pour_poly = eb.pour_polys.get(gnd_name)
+    if pour_poly is not None and pour_poly.is_empty:
+        pour_poly = None
     avail = kh.available(gnd_net_id, kh.K).reshape(eb.H, eb.W)
     step_mm = eb.step_um / 1000.0
     pitch_cells = max(4, int(round(pitch_mm / step_mm)))
@@ -334,7 +372,7 @@ def place_gnd_stitching_vias(
     gnd_tr_pts: List[Tuple[float, float]] = []
     if existing_tracks:
         for nn, _, _, u, v in existing_tracks:
-            if is_ground_net(nn):
+            if nn == gnd_name:
                 gnd_tr_pts.append(u)
                 gnd_tr_pts.append(v)
     added: List[ViaPt] = []
@@ -345,6 +383,8 @@ def place_gnd_stitching_vias(
                 continue
             vx = round(eb.x0_mm + ix * step_mm, 6)
             vy = round(eb.y0_mm + iy * step_mm, 6)
+            if pour_poly is not None and not sh.contains_xy(pour_poly, vx, vy):
+                continue
             if any(math.hypot(vx - ox, vy - oy) < min_d_mm for ox, oy in placed_xy):
                 continue
             if any(math.hypot(vx - tx, vy - ty) < 0.50 for tx, ty in gnd_tr_pts):
@@ -393,12 +433,16 @@ def prune_dangling_tracks(
     vias: List[ViaPt],
     eb: ExtractedBoard,
     known_nets: Set[str],
+    *,
+    extra_tracks: Sequence[TrackSeg] = (),
+    extra_cu_geoms: Sequence[Tuple[str, int, sh.Geometry]] = (),
+    preserve_uuids: Optional[Set[str]] = None,
 ) -> Tuple[List[TrackSeg], int]:
     """Remove dead-end track segments flagged as `track_dangling` by KiCad DRC.
 
     Matches strictly by `(net, layer)` plus exact endpoint/segment proximity and optional DRC
     length, and only removes segments that actually have a floating degree-1 tip (not touching
-    any same-net pad or via) so connectivity is never broken.
+    any same-net pad, via, or preserved copper) so connectivity is never broken.
     """
     layer_name_to_ridx = {lname: idx for idx, lname in enumerate(eb.route_layers)}
     targets: List[Tuple[str, Optional[int], float, float, Optional[float]]] = []
@@ -406,7 +450,11 @@ def prune_dangling_tracks(
         if v.get("type") != "track_dangling":
             continue
         for it_o in v.get("items", []):
+            if preserve_uuids and it_o.get("uuid") in preserve_uuids:
+                continue
             desc = it_o.get("description", "")
+            if desc.startswith("Track (arc)"):
+                continue
             pos = it_o.get("pos", {})
             if "x" not in pos or "y" not in pos:
                 continue
@@ -428,6 +476,16 @@ def prune_dangling_tracks(
     for nn, li, _, u, v_pt in tracks:
         deg[(nn, li, round(u[0], 3), round(u[1], 3))] += 1
         deg[(nn, li, round(v_pt[0], 3), round(v_pt[1], 3))] += 1
+    for nn, li, _, u, v_pt in extra_tracks:
+        deg[(nn, li, round(u[0], 3), round(u[1], 3))] += 1
+        deg[(nn, li, round(v_pt[0], 3), round(v_pt[1], 3))] += 1
+    extra_geoms_by_nl: Dict[Tuple[str, int], List[sh.Geometry]] = {}
+    for nn, li, w_e, u_e, v_e in extra_tracks:
+        if math.hypot(v_e[0] - u_e[0], v_e[1] - u_e[1]) >= 1e-6:
+            extra_geoms_by_nl.setdefault((nn, li), []).append(sh.LineString([u_e, v_e]).buffer(max(0.5 * w_e, 0.02)))
+    for nn, li, ag in extra_cu_geoms:
+        if ag is not None and not ag.is_empty:
+            extra_geoms_by_nl.setdefault((nn, li), []).append(ag.buffer(0.02))
     via_pts = {(vn, round(vx, 3), round(vy, 3)) for vn, vx, vy in vias}
     pad_pts_by_net: Dict[Tuple[str, int], List[Tuple[float, float]]] = {}
     for pinfo in eb.pads.values():
@@ -441,7 +499,14 @@ def prune_dangling_tracks(
             return True
         if (nn, rk[0], rk[1]) in via_pts:
             return True
-        return any(math.hypot(pt[0] - px, pt[1] - py) <= 0.15 for px, py in pad_pts_by_net.get((nn, li), ()))
+        if any(math.hypot(pt[0] - px, pt[1] - py) <= 0.15 for px, py in pad_pts_by_net.get((nn, li), ())):
+            return True
+        eg_list = extra_geoms_by_nl.get((nn, li))
+        if eg_list:
+            pt_g = sh.Point(pt)
+            if any(eg.intersects(pt_g) for eg in eg_list):
+                return True
+        return False
 
     def _pt_seg_dist(px: float, py: float, u: Tuple[float, float], v_pt: Tuple[float, float]) -> float:
         dx, dy = v_pt[0] - u[0], v_pt[1] - u[1]
@@ -582,34 +647,76 @@ def heal_starved_thermals(
     return healed
 
 
-def extract_existing_copper(
-    pcb_path: Path,
+def extract_preserved_copper_from_board(
+    board: Any,
     eb: ExtractedBoard,
-) -> Tuple[List[TrackSeg], List[ViaPt], Set[str]]:
-    """Read existing track segments and through vias on `eb.route_layer_ids` from a KiCad board."""
+) -> PreservedCopper:
+    """Inspect all existing tracks, arcs, and vias on a loaded KiCad board without mutating them."""
     k = pcbnew()
-    b = k.LoadBoard(str(pcb_path))
     lid_to_r = {klid: idx for idx, klid in enumerate(eb.route_layer_ids)}
-    ex_tracks: List[TrackSeg] = []
-    ex_vias: List[ViaPt] = []
-    ex_nets: Set[str] = set()
-    for tr in b.GetTracks():
+    arc_t = getattr(k, "PCB_ARC_T", None)
+    through_t = getattr(k, "VIATYPE_THROUGH", None)
+    res = PreservedCopper()
+    for tr in board.GetTracks():
+        uid_obj = getattr(tr, "m_Uuid", None)
+        uid = uid_obj.AsString() if uid_obj is not None and hasattr(uid_obj, "AsString") else ""
+        if uid:
+            res.uuids.add(uid)
         nn = tr.GetNetname()
         if tr.Type() == k.PCB_TRACE_T:
             t = k.Cast_to_PCB_TRACK(tr)
             klid = t.GetLayer()
+            if nn:
+                res.nets.add(nn)
             if klid not in lid_to_r:
                 continue
             u_pt = (round(t.GetStart().x / NM, 6), round(t.GetStart().y / NM, 6))
             v_pt = (round(t.GetEnd().x / NM, 6), round(t.GetEnd().y / NM, 6))
             w_mm = round(t.GetWidth() / NM, 6)
-            ex_tracks.append((nn, lid_to_r[klid], w_mm, u_pt, v_pt))
+            res.tracks.append((nn, lid_to_r[klid], w_mm, u_pt, v_pt))
+        elif arc_t is not None and tr.Type() == arc_t:
+            a = k.Cast_to_PCB_ARC(tr) if hasattr(k, "Cast_to_PCB_ARC") else tr
+            klid = a.GetLayer()
+            res.arc_count += 1
             if nn:
-                ex_nets.add(nn)
+                res.nets.add(nn)
+            if klid not in lid_to_r:
+                continue
+            ps = k.SHAPE_POLY_SET()
+            a.TransformShapeToPolygon(ps, klid, 0, 10_000, k.ERROR_OUTSIDE)
+            ag = shape_poly_set_to_shapely(ps, unit="mm", fix_invalid=True, allow_empty=True)
+            if not ag.is_empty:
+                res.arc_polys.append((nn, lid_to_r[klid], ag))
         elif tr.Type() == k.PCB_VIA_T:
             v = k.Cast_to_PCB_VIA(tr)
             pos = v.GetPosition()
-            ex_vias.append((nn, round(pos.x / NM, 6), round(pos.y / NM, 6)))
+            vx, vy = round(pos.x / NM, 6), round(pos.y / NM, 6)
+            od_nm = v.GetWidth(v.TopLayer()) if hasattr(v, "TopLayer") else v.GetWidth(k.F_Cu)
+            drill_nm = v.GetDrill() if hasattr(v, "GetDrill") else eb.via_drill_um * 1000
+            v_lays: Optional[Set[int]] = None
+            if through_t is not None and hasattr(v, "GetViaType") and v.GetViaType() != through_t:
+                v_lays = {rli for rli, klid in enumerate(eb.route_layer_ids) if v.IsOnLayer(klid)}
+            res.vias.append((nn, vx, vy))
+            res.via_specs.append((nn, vx, vy, od_nm / NM, drill_nm / NM, v_lays))
             if nn:
-                ex_nets.add(nn)
-    return ex_tracks, ex_vias, ex_nets
+                res.nets.add(nn)
+    return res
+
+
+def extract_preserved_copper(
+    pcb_path: Path,
+    eb: ExtractedBoard,
+) -> PreservedCopper:
+    """Read all existing KiCad tracks, arcs, and vias with UUIDs and exact dimensions."""
+    k = pcbnew()
+    b = k.LoadBoard(str(pcb_path))
+    return extract_preserved_copper_from_board(b, eb)
+
+
+def extract_existing_copper(
+    pcb_path: Path,
+    eb: ExtractedBoard,
+) -> Tuple[List[TrackSeg], List[ViaPt], Set[str]]:
+    """Read existing track segments and through vias on `eb.route_layer_ids` from a KiCad board."""
+    pc = extract_preserved_copper(pcb_path, eb)
+    return pc.tracks, pc.vias, pc.nets

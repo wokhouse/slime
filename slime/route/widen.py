@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import Counter
 import math
-from typing import Dict, List, Optional, Sequence, Tuple, TypeVar
+from typing import Dict, List, Optional, Sequence, Set, Tuple, TypeVar
 
 import shapely as sh
 
@@ -60,6 +60,10 @@ def widen_tracks_continuous(
     target_widths_mm: Dict[str, float],
     *,
     protect_nets: Sequence[str] = (),
+    extra_tracks: Sequence[TrackSeg] = (),
+    extra_vias: Sequence[ViaPt] = (),
+    extra_cu_geoms: Sequence[Tuple[str, int, sh.Geometry]] = (),
+    extra_via_specs: Sequence[Tuple[str, float, float, float, float, Optional[Set[int]]]] = (),
 ) -> Tuple[List[TrackSeg], int]:
     """Continuously widen tracks on target nets up to exact Shapely clearance against pads, drills, keepouts, edge, and neighbors."""
     if not target_widths_mm:
@@ -69,6 +73,7 @@ def widen_tracks_continuous(
     hclr = eb.hole_clr_um / 1000.0
     eclr = eb.edge_clr_um / 1000.0
     vrad = (eb.via_od_um / 1000.0) / 2.0
+    min_w_floor = eb.width_um[0] / 1000.0
     cush = DEFAULT_MARGINS.widen_cushion_mm
     changes = 0
     protected = set(protect_nets)
@@ -79,8 +84,21 @@ def widen_tracks_continuous(
         for idx, (net, lay, w, u, v) in enumerate(tr):
             if lay == li:
                 items.append((net, sh.LineString([u, v]), w / 2.0, clr, idx))
+        for net, lay, w, u, v in extra_tracks:
+            if lay == li and math.hypot(u[0] - v[0], u[1] - v[1]) >= 1e-6:
+                items.append((net, sh.LineString([u, v]), w / 2.0, clr, None))
+        for net, g_li, geom in extra_cu_geoms:
+            if g_li == li and geom is not None and not geom.is_empty:
+                items.append((net, geom, 0.0, clr, None))
         for net, vx, vy in vias:
             items.append((net, sh.Point(vx, vy), vrad, clr, None))
+        for net, vx, vy in extra_vias:
+            items.append((net, sh.Point(vx, vy), vrad, clr, None))
+        for net, vx, vy, v_od, v_drill, v_lays in extra_via_specs:
+            if v_lays is None or li in v_lays:
+                vr_i = max(vrad, 0.5 * v_od)
+                vclr_i = max(clr, hclr + 0.5 * v_drill - vr_i)
+                items.append((net, sh.Point(vx, vy), vr_i, vclr_i, None))
         for pinfo in eb.pads.values():
             if li in pinfo.cu_polys:
                 items.append((pinfo.net, pinfo.cu_polys[li], 0.0, max(clr, pinfo.clearance_mm), None))
@@ -104,7 +122,7 @@ def widen_tracks_continuous(
             if net in protected or net.rsplit("/", 1)[-1] in protected_leaves:
                 continue
             target = lookup_target_width(net, target_widths_mm)
-            if target is None or rad * 2.0 >= target - 1e-4:
+            if target is None or target < min_w_floor - 1e-6 or rad * 2.0 >= target - 1e-4:
                 continue
             limit = target
             q_dist = target * 0.5 + max_neighbor_pad + 0.02
@@ -114,8 +132,11 @@ def widen_tracks_continuous(
                     continue
                 d = geom.distance(hgeom)
                 limit = min(limit, 2.0 * (d - bclr - radii[q] - cush - 0.001))
-            steps = [w for w in (1.50, 1.20, 1.00, 0.85, 0.70, 0.55, 0.45, 0.38, 0.32, 0.28, 0.24, 0.20) if w <= target + 1e-4]
-            if target not in steps:
+            steps = [
+                w for w in (1.50, 1.20, 1.00, 0.85, 0.70, 0.55, 0.45, 0.38, 0.32, 0.28, 0.24, 0.20)
+                if min_w_floor - 1e-6 <= w <= target + 1e-4
+            ]
+            if target >= min_w_floor - 1e-6 and target not in steps:
                 steps.insert(0, target)
             for cand_w in sorted(steps, reverse=True):
                 if cand_w <= limit and cand_w > radii[j] * 2.0 + 0.005:

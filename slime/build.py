@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 import hashlib
 import json
@@ -24,7 +25,13 @@ from slime._kicad import (
 )
 from slime.audit import audit_board
 from slime.config import NM
-from slime.io_utils import atomic_write_json, atomic_write_text, copy_kicad_sidecars
+from slime.io_utils import (
+    assert_safe_output_dir,
+    atomic_write_json,
+    atomic_write_text,
+    copy_kicad_sidecars,
+    copy_project_dir_safely,
+)
 from slime.model import Pose, part_court_at
 from slime.nets import is_power_net, signal_basename
 from slime.overrides import BoardOverrides
@@ -43,20 +50,43 @@ _CTRL_SIGNAL_RE = re.compile(
 @dataclass
 class BuildArtifacts:
     out_dir: Path
-    final_pcb: Path
+    final_pcb: Path | None
     report_json: Path
     ok: bool
     report: dict[str, Any]
     placement_action: str
     plan_report: dict[str, Any] | None
-    route_summary: dict[str, Any]
+    route_summary: dict[str, Any] | None
     silk_report: dict[str, Any] | None
     drc: dict[str, Any] | None
-    audit: dict[str, Any]
+    audit: dict[str, Any] | None
     render: RenderArtifacts | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return dict(self.report)
+
+
+def route_summary_ok(res: Mapping[str, Any]) -> bool:
+    """Authoritative success predicate for `route_board()` summaries across CLIs and `build_board`.
+
+    When DRC was skipped (`drc` is None or `drc.get("drc_skipped")`), never treats placeholder
+    zero counts as success: requires a completed, non-cancelled clean grid with zero
+    `unrouted_net_failures`.
+    """
+    if res.get("cancelled"):
+        return False
+    drc = res.get("drc")
+    if drc is None or drc.get("drc_skipped"):
+        return bool(
+            res.get("grid_solved_clean")
+            and not res.get("cancelled")
+            and not res.get("unrouted_net_failures")
+        )
+    return bool(
+        drc.get("violations") == 0
+        and drc.get("unconnected") == 0
+        and drc.get("schematic_parity") == 0
+    )
 
 
 def _resolve_input(board: str | Path) -> tuple[Path, Path | None]:
@@ -70,14 +100,6 @@ def _resolve_input(board: str | Path) -> tuple[Path, Path | None]:
     if p.suffix != ".kicad_pcb":
         raise ValueError(f"expected a .kicad_pcb file or KiCad project directory, got {p}")
     return p, None
-
-
-def _ensure_not_inside(child: Path, parent: Path) -> None:
-    try:
-        child.resolve().relative_to(parent.resolve())
-    except ValueError:
-        return
-    raise ValueError(f"out_dir ({child}) must not reside inside input directory ({parent})")
 
 
 def _preflight_check(pcb_path: Path, face: str = "F") -> dict[str, Any]:
@@ -243,6 +265,7 @@ def build_board(
     overrides: BoardOverrides | str | Path | None = None,
     route_cfg: RouteConfig | str | Path | None = None,
     silk: bool = True,
+    allow_partial_silk: bool = False,
     render: bool = False,
     remote_url: str | None = None,
     verify_double_refill: bool = True,
@@ -276,14 +299,12 @@ def build_board(
     t_total = time.perf_counter()
     timings: dict[str, float] = {}
     src_pcb, src_proj_dir = _resolve_input(board)
-    dest = Path(out_dir).resolve()
-    if src_proj_dir is not None:
-        _ensure_not_inside(dest, src_proj_dir)
-    if dest == src_pcb.parent.resolve():
-        raise ValueError(f"out_dir ({dest}) must not be the same directory as input board ({src_pcb.parent})")
-    dest.mkdir(parents=True, exist_ok=True)
+    src_root = src_proj_dir if src_proj_dir is not None else src_pcb
+    _, dest = assert_safe_output_dir(src_root, out_dir)
+    if donor_pcb is not None:
+        assert_safe_output_dir(donor_pcb, out_dir)
 
-    # Resolve RouteConfig cleanly before heavy work
+    # Resolve RouteConfig cleanly before touching output directory or heavy work
     if route_cfg is None:
         rcfg = RouteConfig(self_heal=True, heal_starved_thermals=True)
     elif isinstance(route_cfg, (str, Path)):
@@ -303,14 +324,17 @@ def build_board(
     else:
         rcfg_run = rcfg
 
+    dest.mkdir(parents=True, exist_ok=True)
+
     plan_report: dict[str, Any] | None = None
     placement_action = "skipped_off"
     placement_reason = "placement disabled (--place off)"
 
-    with tempfile.TemporaryDirectory(prefix=".build-stage-", dir=str(dest)) as stage_tmp:
+    # Stage in a separate temporary directory (never inside `dest`) so routing cannot recurse/clobber.
+    with tempfile.TemporaryDirectory(prefix="slime-build-stage-") as stage_tmp:
         stage_dir = Path(stage_tmp) / "project"
         if src_proj_dir is not None:
-            shutil.copytree(src_proj_dir, stage_dir)
+            copy_project_dir_safely(src_proj_dir, stage_dir)
             staged_pcb = stage_dir / src_pcb.name
         else:
             staged_pcb = copy_kicad_sidecars(
@@ -356,27 +380,72 @@ def build_board(
                 render=False,
             )
             plan_report = plan_art.report
-            if plan_art.placed_pcb is not None and plan_art.placed_pcb.is_file():
-                shutil.copy2(plan_art.placed_pcb, staged_pcb)
             timings["placement"] = round(time.perf_counter() - t_pl, 2)
 
-        # 3. Routing step (fallback power-rail widening when caller left target_widths_mm empty and auto_config is off)
-        rcfg_effective = rcfg_run
-        if (
-            not rcfg_effective.target_widths_mm
-            and not getattr(rcfg_effective, "auto_config", False)
-            and preflight["auto_power_target_widths_mm"]
-        ):
-            rcfg_effective = replace(
-                rcfg_effective,
-                target_widths_mm=dict(preflight["auto_power_target_widths_mm"]),
+            plan_summary = (plan_report or {}).get("summary") or {}
+            plan_hard_ok = bool(
+                plan_art.result.hard_ok
+                and plan_summary.get("hard_ok") is True
+                and plan_art.placed_pcb is not None
+                and plan_art.placed_pcb.is_file()
             )
+            plan_hard_error = str(plan_summary.get("hard_error") or plan_art.result.hard_error or "")
+            if not plan_hard_ok:
+                timings["total"] = round(time.perf_counter() - t_total, 2)
+                err_msg = plan_hard_error or "hard placement verification failed"
+                fail_report: dict[str, Any] = {
+                    "ok": False,
+                    "error": f"Placement failed hard constraints: {err_msg}",
+                    "hard_error": err_msg,
+                    "input_board": str(src_pcb),
+                    "final_pcb": None,
+                    "project_dir": None,
+                    "preflight": preflight,
+                    "placement": {
+                        "mode": place,
+                        "action": "failed",
+                        "reason": placement_reason,
+                        "hard_ok": False,
+                        "hard_error": err_msg,
+                        "report": plan_report,
+                    },
+                    "route": None,
+                    "silk": None,
+                    "drc": None,
+                    "audit": None,
+                    "render": None,
+                    "timing_seconds": timings,
+                }
+                report_json = atomic_write_json(dest / "build-report.json", fail_report, indent=2)
+                print(
+                    f"[build] FAILED placement in {timings['total']:.1f}s: {err_msg}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return BuildArtifacts(
+                    out_dir=dest,
+                    final_pcb=None,
+                    report_json=report_json,
+                    ok=False,
+                    report=fail_report,
+                    placement_action="failed",
+                    plan_report=plan_report,
+                    route_summary=None,
+                    silk_report=None,
+                    drc=None,
+                    audit=None,
+                    render=None,
+                )
+
+            shutil.copy2(plan_art.placed_pcb, staged_pcb)
+
+        # 3. Routing step
         t_rt = time.perf_counter()
         route_summary = route_board(
             stage_dir,
             dest,
             donor_pcb=Path(donor_pcb) if donor_pcb is not None else None,
-            cfg=rcfg_effective,
+            cfg=rcfg_run,
         )
         timings["route"] = round(time.perf_counter() - t_rt, 2)
 
@@ -394,7 +463,7 @@ def build_board(
             stroke_mm=silk_stroke_mm,
             allow_back_overflow=silk_allow_back_overflow,
             add_pin1_dots=silk_pin1_dots,
-            run_drc=True,
+            run_drc=rcfg.run_drc,
         )
         timings["silk"] = round(time.perf_counter() - t_sk, 2)
 
@@ -422,6 +491,11 @@ def build_board(
                 }
                 silk_report["silk_drc_violations"] = sum(silk_types.values())
                 silk_report["silk_drc_types"] = silk_types
+                silk_report["ok"] = bool(
+                    silk_report["silk_drc_violations"] == 0
+                    and len(silk_report.get("unplaced_refs") or ()) == 0
+                    and silk_report["nonzero_angle_count"] == 0
+                )
         else:
             final_drc = dict(route_drc)
             ro_path = dest / "drc-readonly.json"
@@ -451,27 +525,35 @@ def build_board(
 
     timings["total"] = round(time.perf_counter() - t_total, 2)
 
-    drc_ok = (
-        True
-        if final_drc is None
-        else (
-            final_drc["violations"] == 0
+    if rcfg.run_drc:
+        drc_ok = (
+            not route_summary.get("cancelled")
+            and final_drc is not None
+            and not final_drc.get("drc_skipped")
+            and final_drc["violations"] == 0
             and final_drc["unconnected"] == 0
             and final_drc["schematic_parity"] == 0
         )
-    )
+    else:
+        drc_ok = route_summary_ok(route_summary)
+
     refill_ok = (
         (not verify_double_refill)
-        or final_drc is None
-        or (final_drc.get("byte_stable_refill") is True)
+        or (not rcfg.run_drc)
+        or (final_drc is not None and final_drc.get("byte_stable_refill") is True)
     )
     oct_ok = audit_report["non_oct_segments"] == 0
     silk_ok = (
         (not silk)
         or (
             silk_report is not None
-            and (silk_report["silk_drc_violations"] in (0, None))
+            and (
+                silk_report["silk_drc_violations"] == 0
+                if rcfg.run_drc
+                else silk_report["silk_drc_violations"] in (0, None)
+            )
             and silk_report["nonzero_angle_count"] == 0
+            and (allow_partial_silk or len(silk_report.get("unplaced_refs") or ()) == 0)
         )
     )
     ok = bool(drc_ok and refill_ok and oct_ok and silk_ok)

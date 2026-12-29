@@ -5,14 +5,18 @@ from collections import defaultdict, deque
 from dataclasses import dataclass, field
 import math
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Set, Tuple, TYPE_CHECKING
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, TYPE_CHECKING
 
 import numpy as np
 import shapely as sh
 
-from slime.config import DEFAULT_MARGINS, VERSION
+from slime.config import DEFAULT_MARGINS, DEFAULT_STEP_UM, VERSION
 from slime.nets import is_ground_net
 from slime.route.config import InMemRouteResult, RouteConfig
+
+MAX_ROUTE_LAYERS = 31
+MAX_GRID_CELLS = 4_000_000
+MAX_STATIC_ELEMENTS = 32_000_000
 
 if TYPE_CHECKING:
     from slime.route.extract import ExtractedBoard
@@ -326,6 +330,81 @@ def _is_net_routable(net: str, ignored: Set[str], include: Optional[Set[str]]) -
     return True
 
 
+def _pick_step_um_for_pitch(min_pitch_um: int, default_step_um: int = DEFAULT_STEP_UM) -> int:
+    """Pick a routing grid pitch in [50, 125] um cleanly dividing `min_pitch_um`."""
+    fallback = max(50, min(125, int(default_step_um if default_step_um > 0 else 80)))
+    if min_pitch_um <= 0 or min_pitch_um >= 1200:
+        return fallback
+    hi_cap = 100 if min_pitch_um <= 800 else 125
+    exact = [d for d in range(50, hi_cap + 1) if (min_pitch_um % d == 0) and (min_pitch_um // d >= 5)]
+    if exact:
+        return max(exact)
+    exact_wide = [d for d in range(50, 126) if (min_pitch_um % d == 0) and (min_pitch_um // d >= 4)]
+    if exact_wide:
+        return max(exact_wide)
+    best_d = fallback
+    best_key: Optional[Tuple[float, int, int]] = None
+    for d in range(50, 126):
+        cells = round(min_pitch_um / d)
+        if cells < 4:
+            continue
+        rem = abs(min_pitch_um - cells * d)
+        key = (rem / float(d), 0 if cells >= 5 else 1, abs(d - 80))
+        if best_key is None or key < best_key:
+            best_key = key
+            best_d = d
+    return best_d
+
+
+def infer_step_um_from_neutral_pads(
+    pads: Sequence[NeutralPadSpec],
+    default_step_um: int = DEFAULT_STEP_UM,
+) -> int:
+    """Infer an automatic routing `step_um` from neutral multi-pad SMD components (never returns 0)."""
+    by_ref: Dict[str, List[NeutralPadSpec]] = defaultdict(list)
+    for p in pads:
+        if not p.is_pth and p.ref:
+            by_ref[p.ref].append(p)
+
+    pitches_um: List[int] = []
+    for fp_pads in by_ref.values():
+        if len(fp_pads) < 4:
+            continue
+        areas = []
+        for pd in fp_pads:
+            area = max((g.area for g in pd.cu_polys_by_layer.values() if g is not None and not g.is_empty), default=0.0)
+            areas.append((area, pd.xy_mm))
+        sorted_areas = sorted(a for a, _ in areas)
+        med_area = sorted_areas[len(sorted_areas) // 2]
+        row_pts = [xy for a, xy in areas if a <= max(med_area * 2.5, 0.5)]
+        if len(row_pts) < 4:
+            continue
+        fp_nn_um: List[int] = []
+        for i, (xi, yi) in enumerate(row_pts):
+            best_d = 999.0
+            for j, (xj, yj) in enumerate(row_pts):
+                if i == j:
+                    continue
+                dx = abs(xi - xj)
+                dy = abs(yi - yj)
+                if dx < 0.03 or dy < 0.03:
+                    d = max(dx, dy)
+                    if 0.20 <= d <= 1.50 and d < best_d:
+                        best_d = d
+            if best_d < 999.0:
+                fp_nn_um.append(int(round(best_d * 1000.0)))
+        if len(fp_nn_um) >= 2:
+            fp_nn_um.sort()
+            for idx_p, val in enumerate(fp_nn_um):
+                if idx_p + 1 < len(fp_nn_um) and abs(fp_nn_um[idx_p + 1] - val) <= 10:
+                    pitches_um.append(val)
+                    break
+
+    if not pitches_um:
+        return _pick_step_um_for_pitch(0, default_step_um=default_step_um)
+    return _pick_step_um_for_pitch(min(pitches_um), default_step_um=default_step_um)
+
+
 def build_extracted_board(
     spec: NeutralBoardSpec,
     cfg: Optional[RouteConfig] = None,
@@ -338,6 +417,8 @@ def build_extracted_board(
     if not all_layers:
         raise ValueError("Board must define at least one copper layer")
     copper_count = len(all_layers)
+    if copper_count > MAX_ROUTE_LAYERS:
+        raise ValueError(f"Board copper layer count {copper_count} exceeds maximum {MAX_ROUTE_LAYERS}")
 
     if rc.dedicated_plane_layers is not None:
         ded_set = set(rc.dedicated_plane_layers)
@@ -352,41 +433,83 @@ def build_extracted_board(
     route_layer_ids = [default_kicad_layer_id(ln) for ln in route_layers]
     lname_to_idx = {ln: i for i, ln in enumerate(route_layers)}
     L = len(route_layers)
+    if L <= 0 or L > MAX_ROUTE_LAYERS:
+        raise ValueError(f"Routing layer count {L} must be in 1..{MAX_ROUTE_LAYERS}")
 
     min_track_um = max(50, int(spec.min_track_um))
     clearance_um = max(50, int(spec.clearance_um))
     via_od_um = int(rc.via_od_override_um) if rc.via_od_override_um else max(150, int(spec.via_od_um))
     via_drill_um = int(rc.via_drill_override_um) if rc.via_drill_override_um else max(75, int(spec.via_drill_um))
+    if via_od_um <= via_drill_um:
+        raise ValueError(f"Via outer diameter ({via_od_um} um) must exceed drill diameter ({via_drill_um} um)")
     hole_clr_um = max(100, int(spec.hole_clr_um))
     hole_to_hole_um = max(120, int(spec.hole_to_hole_um))
     edge_clr_um = max(100, int(spec.edge_clr_um))
     slot_clr_um = max(hole_clr_um, int(spec.slot_clr_um))
 
     if spec.width_um:
-        width_um = [max(min_track_um, int(w)) for w in spec.width_um]
+        width_set = {max(min_track_um, int(w)) for w in spec.width_um}
     elif copper_count <= 2:
-        width_um = [max(min_track_um, 160), max(min_track_um, 180), max(min_track_um, 210), 280, 450]
+        width_set = {
+            max(min_track_um, 160),
+            max(min_track_um, 180),
+            max(min_track_um, 210),
+            max(min_track_um, 280),
+            max(min_track_um, 450),
+        }
     else:
-        width_um = [max(min_track_um, 120), max(min_track_um, 210), 300, 450, 700]
-    # Guarantee width_um contains target/min overrides if requested
+        width_set = {
+            max(min_track_um, 120),
+            max(min_track_um, 210),
+            max(min_track_um, 300),
+            max(min_track_um, 450),
+            max(min_track_um, 700),
+        }
+    width_set.add(min_track_um)
+    # Include ALL requested target/min net widths (e.g. wide Power class tracks) in width_um.
     for target_w in list(rc.target_widths_mm.values()) + list(rc.min_widths_mm.values()):
-        w_um = max(min_track_um, round(float(target_w) * 1000.0))
-        if w_um < width_um[0]:
-            width_um[0] = w_um
+        tw = float(target_w)
+        if not math.isfinite(tw) or tw <= 0:
+            raise ValueError(f"Invalid target/min track width: {target_w!r}")
+        w_um = max(min_track_um, round(tw * 1000.0))
+        width_set.add(w_um)
+    width_um = sorted(width_set)
     K = len(width_um)
+    if K > 1024:
+        raise ValueError(f"Distinct track width count {K} exceeds kernel limit 1024")
 
     board_poly = _fix_poly(spec.board_poly)
     if board_poly.is_empty:
         raise ValueError("Board outline polygon is empty")
 
     bx0, by0, bx1, by1 = board_poly.bounds
+    if not all(math.isfinite(v) for v in (bx0, by0, bx1, by1)) or bx1 <= bx0 or by1 <= by0:
+        raise ValueError(f"Invalid board outline bounds: {board_poly.bounds!r}")
+
     step_um = int(rc.step_um)
+    if step_um == 0:
+        step_um = infer_step_um_from_neutral_pads(spec.pads, default_step_um=DEFAULT_STEP_UM)
+    if step_um <= 0:
+        raise ValueError(f"step_um must be positive (or 0 for auto), got {rc.step_um!r}")
     step_mm = step_um / 1000.0
     margin_cells = max(4, int(spec.margin_cells))
     x0_mm = math.floor(bx0 / step_mm) * step_mm - margin_cells * step_mm
     y0_mm = math.floor(by0 / step_mm) * step_mm - margin_cells * step_mm
     W = int(math.ceil((bx1 - x0_mm) / step_mm)) + margin_cells
     H = int(math.ceil((by1 - y0_mm) / step_mm)) + margin_cells
+    if W <= 2 or H <= 2:
+        raise ValueError(f"Routing grid dimensions too small: W={W}, H={H}")
+    grid_cells = W * H * L
+    if grid_cells > MAX_GRID_CELLS:
+        raise ValueError(
+            f"Routing grid {W}x{H}x{L} ({grid_cells:,} cells) exceeds safety limit {MAX_GRID_CELLS:,}; "
+            f"increase step_um (currently {step_um} um) or reduce board bounds"
+        )
+    static_elems = (K + 1) * grid_cells
+    if static_elems > MAX_STATIC_ELEMENTS:
+        raise ValueError(
+            f"Static raster tensor ({K + 1}x{L}x{H}x{W} = {static_elems:,} elements) exceeds limit {MAX_STATIC_ELEMENTS:,}"
+        )
 
     ignored_nets = _ignored_net_set(spec, rc)
     include_nets = set(rc.include_nets) if rc.include_nets is not None else None
@@ -648,7 +771,8 @@ def build_extracted_board(
                 else:
                     cur = sub[hit]
                     sub[hit] = np.where((cur == 0) | (cur == obs_nid), obs_nid, -1)
-        if obs.blocks_vias:
+        # Unowned / non-routable obstacles ALWAYS block vias regardless of blocks_vias / allowViaInPad.
+        if obs.blocks_vias or obs_nid < 0:
             _stamp_owner_bbox(
                 static[K, 0],
                 og.buffer(oclr + via_od_mm / 2.0 + grid_pad_mm, quad_segs=8),
@@ -1053,9 +1177,26 @@ def make_internal_drc_report(
                 if j <= i:
                     continue
                 onet, ox, oy = result.vias[j]
+                dist = math.hypot(vx - ox, vy - oy)
+                # Hole-to-hole drill spacing applies to ALL via pairs regardless of net.
+                h2h_gap = dist - result.via_drill_mm
+                if h2h_gap < h2h_mm - 1e-3:
+                    violations.append(
+                        {
+                            "type": "hole_to_hole",
+                            "severity": "error",
+                            "description": (
+                                f"Via hole-to-hole clearance {h2h_gap:.4f} mm < {h2h_mm:.4f} mm "
+                                f"between [{net}] and [{onet}]"
+                            ),
+                            "items": [
+                                {"description": f"Via [{net}]", "pos": {"x": vx, "y": vy}},
+                                {"description": f"Via [{onet}]", "pos": {"x": ox, "y": oy}},
+                            ],
+                        }
+                    )
                 if onet == net:
                     continue
-                dist = math.hypot(vx - ox, vy - oy)
                 gap = dist - 2.0 * via_r
                 if gap < clr_mm - 1e-3:
                     violations.append(
@@ -1124,7 +1265,9 @@ def make_internal_drc_report(
                             }
                         )
 
+    reported_unrouted_nets: Set[str] = set()
     for fail in result.unrouted_net_failures:
+        reported_unrouted_nets.add(fail.net_name)
         unconnected_items.append(
             {
                 "type": "unconnected_items",
@@ -1133,6 +1276,132 @@ def make_internal_drc_report(
                 "items": [{"description": f"Net [{fail.net_name}]", "pos": {"x": 0.0, "y": 0.0}}],
             }
         )
+
+    # Verify actual pad-to-pad electrical connectivity across routed tracks & vias for every multi-pin net.
+    tracks_by_net: Dict[str, List[Tuple[int, float, sh.Geometry]]] = defaultdict(list)
+    for net, li, w_mm, p0, p1 in result.tracks:
+        seg = sh.LineString([p0, p1]) if math.hypot(p1[0] - p0[0], p1[1] - p0[1]) >= 1e-6 else sh.Point(p0)
+        tracks_by_net[net].append((int(li), float(w_mm), seg))
+    vias_by_net: Dict[str, List[Tuple[float, float, sh.Geometry]]] = defaultdict(list)
+    for net, vx, vy in result.vias:
+        vias_by_net[net].append((float(vx), float(vy), sh.Point(vx, vy)))
+
+    pour_nets = set(getattr(eb, "pour_nets", ()) or ())
+    route_layer_set = set(getattr(eb, "route_layers", ()) or ())
+    dedicated_plane_nets = {
+        nn
+        for nn, ls in (getattr(eb, "plane_nets", {}) or {}).items()
+        if ls and not any(ln in route_layer_set for ln in ls)
+    }
+    conn_eps = 0.015
+
+    for net_name, pad_keys in sorted((getattr(eb, "net_pads", {}) or {}).items()):
+        if len(pad_keys) < 2 or net_name in reported_unrouted_nets:
+            continue
+        if net_name in pour_nets or net_name in dedicated_plane_nets:
+            continue
+        net_pads_list = [eb.pads[pk] for pk in pad_keys if pk in eb.pads]
+        if len(net_pads_list) < 2:
+            continue
+
+        n_pads = len(net_pads_list)
+        net_tracks = tracks_by_net.get(net_name, [])
+        net_vias = vias_by_net.get(net_name, [])
+        n_tracks = len(net_tracks)
+        n_vias = len(net_vias)
+        total_nodes = n_pads + n_tracks + n_vias
+
+        parent = list(range(total_nodes))
+
+        def _uf_find(x: int) -> int:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        def _uf_union(a: int, b: int) -> None:
+            ra, rb = _uf_find(a), _uf_find(b)
+            if ra != rb:
+                parent[rb] = ra
+
+        # Direct pad-to-pad contact on shared layer
+        for i in range(n_pads):
+            pi = net_pads_list[i]
+            for j in range(i + 1, n_pads):
+                pj = net_pads_list[j]
+                for li in pi.layers:
+                    if li in pj.cu_polys and li in pi.cu_polys:
+                        if pi.cu_polys[li].distance(pj.cu_polys[li]) <= conn_eps:
+                            _uf_union(i, j)
+                            break
+
+        # Index tracks per layer for fast O(N log N) connectivity edges
+        net_tracks_by_layer: Dict[int, List[Tuple[int, float, sh.Geometry]]] = defaultdict(list)
+        for ti, (li, w_mm, seg) in enumerate(net_tracks):
+            net_tracks_by_layer[li].append((n_pads + ti, w_mm, seg))
+
+        for li, tlist in net_tracks_by_layer.items():
+            if not tlist:
+                continue
+            max_tw = max(w for _, w, _ in tlist)
+            ttree = sh.STRtree([g for _, _, g in tlist])
+            # Track-to-track contact on same layer
+            for idx_a, (node_a, wa, ga) in enumerate(tlist):
+                for idx_b in ttree.query(ga, predicate="dwithin", distance=(wa + max_tw) / 2.0 + conn_eps + 0.01):
+                    if idx_b <= idx_a:
+                        continue
+                    node_b, wb, gb = tlist[idx_b]
+                    if ga.distance(gb) <= (wa + wb) / 2.0 + conn_eps:
+                        _uf_union(node_a, node_b)
+            # Pad-to-track contact on layer li
+            for i, p in enumerate(net_pads_list):
+                pg = p.cu_polys.get(li)
+                if pg is None or pg.is_empty:
+                    continue
+                for idx_t in ttree.query(pg, predicate="dwithin", distance=max_tw / 2.0 + conn_eps + 0.01):
+                    node_t, wt, gt = tlist[idx_t]
+                    if gt.distance(pg) <= wt / 2.0 + conn_eps:
+                        _uf_union(i, node_t)
+            # Via-to-track contact (through-vias bridge all routing layers)
+            for vi_idx, (_vx, _vy, vpt) in enumerate(net_vias):
+                node_v = n_pads + n_tracks + vi_idx
+                for idx_t in ttree.query(vpt, predicate="dwithin", distance=via_r + max_tw / 2.0 + conn_eps + 0.01):
+                    node_t, wt, gt = tlist[idx_t]
+                    if vpt.distance(gt) <= via_r + wt / 2.0 + conn_eps:
+                        _uf_union(node_v, node_t)
+
+        # Via-to-pad and via-to-via contact
+        if net_vias:
+            for vi_idx, (vx, vy, vpt) in enumerate(net_vias):
+                node_v = n_pads + n_tracks + vi_idx
+                for i, p in enumerate(net_pads_list):
+                    for pg in p.cu_polys.values():
+                        if pg is not None and not pg.is_empty and vpt.distance(pg) <= via_r + conn_eps:
+                            _uf_union(node_v, i)
+                            break
+                for vj_idx in range(vi_idx + 1, n_vias):
+                    ox, oy, _ = net_vias[vj_idx]
+                    if math.hypot(vx - ox, vy - oy) <= 2.0 * via_r + conn_eps:
+                        _uf_union(node_v, n_pads + n_tracks + vj_idx)
+
+        comp_to_pad: Dict[int, Any] = {}
+        for i, p in enumerate(net_pads_list):
+            r = _uf_find(i)
+            if r not in comp_to_pad:
+                comp_to_pad[r] = p
+        if len(comp_to_pad) > 1:
+            reps = list(comp_to_pad.values())
+            unconnected_items.append(
+                {
+                    "type": "unconnected_items",
+                    "severity": "error",
+                    "description": f"Unconnected net {net_name} ({len(comp_to_pad)} disconnected pad groups)",
+                    "items": [
+                        {"description": f"Pad {reps[0].key} [{net_name}]", "pos": {"x": reps[0].xy_mm[0], "y": reps[0].xy_mm[1]}},
+                        {"description": f"Pad {reps[1].key} [{net_name}]", "pos": {"x": reps[1].xy_mm[0], "y": reps[1].xy_mm[1]}},
+                    ],
+                }
+            )
 
     return {
         "$schema": "https://schemas.kicad.org/drc.v1.json",
@@ -1154,13 +1423,26 @@ def summarize_drc_report(drc: Mapping[str, Any]) -> Dict[str, Any]:
     by_type: Dict[str, int] = defaultdict(int)
     for v in violations:
         by_type[str(v.get("type", "unknown"))] += 1
-    return {
+    checked_copper = drc.get("checked_copper", True) is not False
+    status = drc.get("status")
+    is_clean = (
+        len(violations) == 0
+        and len(unconnected) == 0
+        and checked_copper
+        and status not in ("unsupported", "incomplete", "unrouted")
+    )
+    out: Dict[str, Any] = {
         "violation_count": len(violations),
         "unconnected_count": len(unconnected),
         "schematic_parity_count": len(list(drc.get("schematic_parity") or ())),
         "by_type": dict(by_type),
-        "clean": len(violations) == 0 and len(unconnected) == 0,
+        "clean": is_clean,
     }
+    if not checked_copper:
+        out["checked_copper"] = False
+    if status is not None:
+        out["status"] = status
+    return out
 
 
 def stitch_gnd_vias(

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
+import fnmatch
+import json
 import logging
 import math
 from pathlib import Path
@@ -21,12 +23,156 @@ from slime._kicad import (
 )
 from slime.config import DEFAULT_MARGINS, NM
 from slime.io_utils import atomic_write_text
+from slime.route.config import DEFAULT_MAX_GRID_CELLS
 
 log = logging.getLogger(__name__)
 
 _INT16_MAX = 32767
-_DRU_COMMENT_RE = re.compile(r"#[^\n]*")
-_DRU_HOLE_CLR_RE = re.compile(r"hole_clearance\s*\(\s*min\s+([0-9.]+)\s*(mm|um)\b", re.IGNORECASE)
+_DRU_HOLE_CLR_RE = re.compile(r"hole_clearance\s*\(\s*min\s+([0-9]+(?:\.[0-9]+)?)\s*(mm|um)\b", re.IGNORECASE)
+_DRU_SLOT_OR_INNER_RE = re.compile(r"\b(?:slot|oval|inner)\b|in\d+\.cu", re.IGNORECASE)
+
+
+def _strip_dru_comments(text: str) -> str:
+    """Strip `#` line comments from `.kicad_dru` while preserving quoted strings."""
+    out: List[str] = []
+    in_quote = False
+    esc = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_quote:
+            out.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_quote = False
+            i += 1
+        else:
+            if ch == '"':
+                in_quote = True
+                out.append(ch)
+                i += 1
+            elif ch == "#":
+                nl = text.find("\n", i + 1)
+                if nl < 0:
+                    break
+                out.append("\n")
+                i = nl + 1
+            else:
+                out.append(ch)
+                i += 1
+    return "".join(out)
+
+
+def _iter_sexpr_blocks(text: str) -> List[str]:
+    """Return all top-level balanced `(...)` blocks in a `.kicad_dru` document."""
+    blocks: List[str] = []
+    in_quote = False
+    esc = False
+    depth = 0
+    start = -1
+    for i, ch in enumerate(text):
+        if in_quote:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_quote = False
+            continue
+        if ch == '"':
+            in_quote = True
+        elif ch == "(":
+            if depth == 0:
+                start = i
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0 and start >= 0:
+                blocks.append(text[start : i + 1])
+                start = -1
+            elif depth < 0:
+                depth = 0
+    return blocks
+
+
+def _extract_child_subforms(block: str, head_names: Set[str]) -> List[str]:
+    """Extract direct child `(head ...)` subforms from a single balanced S-expression block."""
+    found: List[str] = []
+    in_quote = False
+    esc = False
+    depth = 0
+    child_start = -1
+    for i, ch in enumerate(block):
+        if in_quote:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_quote = False
+            continue
+        if ch == '"':
+            in_quote = True
+        elif ch == "(":
+            depth += 1
+            if depth == 2:
+                child_start = i
+        elif ch == ")":
+            if depth == 2 and child_start >= 0:
+                sub = block[child_start : i + 1]
+                tok = sub[1:].lstrip().split(None, 1)[0].rstrip(")") if len(sub) > 2 else ""
+                if tok.lower() in head_names:
+                    found.append(sub)
+                child_start = -1
+            depth -= 1
+            if depth <= 0:
+                break
+    return found
+
+
+def _parse_dru_hole_clearances(dru_text: str, base_hole_um: int) -> Tuple[int, int]:
+    """Parse `.kicad_dru` `(rule ...)` hole_clearance constraints respecting actual rule scope.
+
+    Only treats a rule as `slot_clr_mm`-scoped when its `(condition ...)` or `(layer ...)` clause
+    mentions slot/oval drills or inner layers; unconditional / general `hole_clearance` rules
+    raise both `hole_clr_um` and `slot_clr_um`.
+    """
+    clean = _strip_dru_comments(dru_text)
+    dru_hole_um = base_hole_um
+    dru_slot_um = base_hole_um
+    for blk in _iter_sexpr_blocks(clean):
+        head = blk[1:].lstrip().split(None, 1)[0].rstrip(")") if len(blk) > 2 else ""
+        if head.lower() != "rule":
+            continue
+        matches = list(_DRU_HOLE_CLR_RE.finditer(blk))
+        if not matches:
+            continue
+        scope_forms = _extract_child_subforms(blk, {"condition", "layer"})
+        scope_txt = " ".join(scope_forms)
+        is_slot_or_inner = bool(scope_txt and _DRU_SLOT_OR_INNER_RE.search(scope_txt))
+        for m in matches:
+            raw_val = float(m.group(1))
+            unit = m.group(2).lower()
+            val_um = math.ceil(raw_val * 1000.0 - 1e-9) if unit == "mm" else math.ceil(raw_val - 1e-9)
+            if is_slot_or_inner:
+                dru_slot_um = max(dru_slot_um, val_um)
+            else:
+                dru_hole_um = max(dru_hole_um, val_um)
+                dru_slot_um = max(dru_slot_um, val_um)
+    return dru_hole_um, dru_slot_um
+
+
+def _parse_kicad_netclass_tokens(raw_name: str) -> Set[str]:
+    """Normalize KiCad 10 composite netclass string (e.g. `'Power,Default'` -> `{'Power'}`)."""
+    parts = [tok.strip() for tok in str(raw_name or "").split(",") if tok.strip()]
+    if not parts:
+        return {"Default"}
+    non_default = [p for p in parts if p != "Default"]
+    return set(non_default) if non_default else {"Default"}
 
 
 @dataclass
@@ -82,6 +228,8 @@ class ExtractedBoard:
     fp_bodies: List[sh.Geometry] = field(default_factory=list)
     pin_node_fallbacks: List[str] = field(default_factory=list)
     pour_layers: Dict[str, Set[str]] = field(default_factory=dict)
+    pour_polys: Dict[str, sh.Geometry] = field(default_factory=dict)
+    net_classes: Dict[str, Set[str]] = field(default_factory=dict)
 
 
 def _poly_set_to_shapely(ps) -> sh.Geometry:
@@ -394,6 +542,9 @@ def extract_board(
     via_od_override_um: Optional[int] = None,
     via_drill_override_um: Optional[int] = None,
     dedicated_plane_layers: Optional[Sequence[str]] = None,
+    *,
+    max_grid_cells: int = DEFAULT_MAX_GRID_CELLS,
+    extra_widths_um: Sequence[int] = (),
 ) -> ExtractedBoard:
     """Extract all geometry, rules, nets, and pre-rasterized multi-width obstacle maps from a KiCad 10 board."""
     pcb_path = Path(pcb_path)
@@ -435,6 +586,7 @@ def extract_board(
     # Identify copper pour nets and dedicated unbroken reference planes (e.g. In1.Cu/In4.Cu GND on 6L)
     pour_nets: Set[str] = set()
     pour_layers: Dict[str, Set[str]] = defaultdict(set)
+    pour_geom_lists: Dict[str, List[sh.Geometry]] = defaultdict(list)
     plane_nets: Dict[str, List[str]] = defaultdict(list)
     zones_by_layer: Dict[str, List[str]] = defaultdict(list)
     for z in b.Zones():
@@ -442,10 +594,16 @@ def extract_board(
             nn = z.GetNetname()
             if nn:
                 pour_nets.add(nn)
+                zp_pour = _poly_set_to_shapely(z.Outline())
+                if not zp_pour.is_empty:
+                    pour_geom_lists[nn].append(zp_pour)
                 for lid in z.GetLayerSet().Seq():
                     ln_z = b.GetLayerName(lid)
                     zones_by_layer[ln_z].append(nn)
                     pour_layers[nn].add(ln_z)
+    pour_polys: Dict[str, sh.Geometry] = {
+        nn: sh.unary_union(gs) for nn, gs in pour_geom_lists.items() if gs
+    }
 
     if dedicated_plane_layers is not None:
         ded_set = set(dedicated_plane_layers)
@@ -472,38 +630,40 @@ def extract_board(
         raise ValueError(f"No routable copper layers remain after excluding {sorted(ded_set)}")
     L = len(route_layers)
 
-    # Design rules from KiCad board settings (converted to microns)
-    min_track_um = max(100, round(ds.m_TrackMinWidth / 1000))
-    clearance_um = max(100, round(ds.GetSmallestClearanceValue() / 1000))
-    via_od_um = via_od_override_um or max(350, round(ds.m_ViasMinSize / 1000))
-    via_drill_um = via_drill_override_um or max(150, round(ds.m_MinThroughDrill / 1000))
-    hole_clr_um = max(180, round(ds.m_HoleClearance / 1000))
-    hole_to_hole_um = max(220, round(ds.m_HoleToHoleMin / 1000))
-    edge_clr_um = max(250, round(ds.m_CopperEdgeClearance / 1000))
+    # Design rules from KiCad board settings (converted to microns, rounding minima UP)
+    min_track_um = max(100, math.ceil(ds.m_TrackMinWidth / 1000.0 - 1e-9))
+    min_clr_board = int(getattr(ds, "m_MinClearance", 0) or 0)
+    clearance_um = max(
+        100,
+        math.ceil(ds.GetSmallestClearanceValue() / 1000.0 - 1e-9),
+        math.ceil(min_clr_board / 1000.0 - 1e-9),
+    )
+    via_od_um = via_od_override_um or max(350, math.ceil(ds.m_ViasMinSize / 1000.0 - 1e-9))
+    via_drill_um = via_drill_override_um or max(150, math.ceil(ds.m_MinThroughDrill / 1000.0 - 1e-9))
+    hole_clr_um = max(180, math.ceil(ds.m_HoleClearance / 1000.0 - 1e-9))
+    hole_to_hole_um = max(220, math.ceil(ds.m_HoleToHoleMin / 1000.0 - 1e-9))
+    edge_clr_um = max(250, math.ceil(ds.m_CopperEdgeClearance / 1000.0 - 1e-9))
 
-    # Parse optional .kicad_dru custom hole clearance floors conservatively (stripping # comments)
+    # Parse optional .kicad_dru custom hole clearance floors respecting actual rule conditions
     dru_path = pcb_path.with_suffix(".kicad_dru")
     dru_hole_um = hole_clr_um
     dru_slot_hole_um = hole_clr_um
     if dru_path.is_file():
-        dru_txt = _DRU_COMMENT_RE.sub("", dru_path.read_text(encoding="utf-8", errors="replace"))
-        for m in _DRU_HOLE_CLR_RE.finditer(dru_txt):
-            raw_val = float(m.group(1))
-            unit = m.group(2).lower()
-            val_um = round(raw_val * 1000.0) if unit == "mm" else round(raw_val)
-            if val_um <= 280:
-                dru_hole_um = max(dru_hole_um, val_um)
-            else:
-                dru_slot_hole_um = max(dru_slot_hole_um, val_um)
+        dru_hole_um, dru_slot_hole_um = _parse_dru_hole_clearances(
+            dru_path.read_text(encoding="utf-8", errors="replace"),
+            hole_clr_um,
+        )
     hole_clr_um = max(hole_clr_um, dru_hole_um)
 
     if width_um is None:
-        if copper_count <= 2:
-            width_um = [max(min_track_um, 160), 180, 210, 280, 450]
-        else:
-            width_um = [max(min_track_um, 120), 210, 300, 450, 700]
+        base_ladder = [160, 180, 210, 280, 450] if copper_count <= 2 else [120, 210, 300, 450, 700]
+        raw_widths = list(base_ladder) + [int(w) for w in extra_widths_um if int(w) > 0]
+        width_um = sorted({max(min_track_um, w) for w in raw_widths})
     else:
-        width_um = [int(w) for w in width_um]
+        raw_widths = [int(w) for w in width_um]
+        if not raw_widths or any(w <= 0 for w in raw_widths):
+            raise ValueError(f"width_um must contain positive ints, got {raw_widths!r}")
+        width_um = sorted({max(min_track_um, w) for w in raw_widths})
     if not width_um or any(w <= 0 for w in width_um):
         raise ValueError(f"width_um must contain positive ints, got {width_um!r}")
     K = len(width_um)
@@ -565,6 +725,26 @@ def extract_board(
     y0_mm = math.floor((by0 - phase_y_mm) / step_mm) * step_mm + phase_y_mm - margin_cells * step_mm
     W = int(math.ceil((bx1 - x0_mm) / step_mm)) + margin_cells
     H = int(math.ceil((by1 - y0_mm) / step_mm)) + margin_cells
+
+    # Enforce safe grid-cell and static-byte budgets BEFORE allocating the static obstacle grid
+    if isinstance(max_grid_cells, bool) or not isinstance(max_grid_cells, int) or max_grid_cells < 1:
+        raise ValueError(f"max_grid_cells must be a positive int, got {max_grid_cells!r}")
+    n_cells = W * H
+    total_layer_cells = L * n_cells
+    static_bytes = (K + 1) * total_layer_cells * 2  # int16
+    max_static_bytes = max(256 * 1024 * 1024, max_grid_cells * 64)
+    if W <= 0 or H <= 0:
+        raise ValueError(f"Invalid routing grid dimensions W={W}, H={H} at step_um={step_um}")
+    if (
+        n_cells > max_grid_cells
+        or static_bytes > max_static_bytes
+        or total_layer_cells > (2**31 - 1 - 4096) // 2
+    ):
+        raise ValueError(
+            f"Routing grid {W}x{H}x{L} ({n_cells:,} cells/layer, "
+            f"{static_bytes / (1024 * 1024):.1f} MiB static mask) at step_um={step_um} "
+            f"exceeds max_grid_cells={max_grid_cells:,}; increase step_um (e.g. --step-um 80)"
+        )
 
     # Net dictionary
     net_ids: Dict[str, int] = {}
@@ -683,11 +863,15 @@ def extract_board(
             if nn and pad_layers:
                 net_pads[nn].append(key)
 
-    # Rule areas (layer-scoped keepout zones for tracks and vias, preserving holes)
+    # Rule areas (layer-scoped keepout zones from BOTH board and ALL footprints, preserving holes)
     keep_tracks: Dict[int, List[sh.Geometry]] = {i: [] for i in range(L)}
     keep_vias: List[sh.Geometry] = []
     rule_keepouts: List[Tuple[Set[int], bool, bool, sh.Geometry]] = []
-    for z in b.Zones():
+    all_rule_zones = list(b.Zones())
+    for fp in footprints:
+        if hasattr(fp, "Zones"):
+            all_rule_zones.extend(fp.Zones())
+    for z in all_rule_zones:
         if not z.GetIsRuleArea():
             continue
         zp = _poly_set_to_shapely(z.Outline())
@@ -704,6 +888,52 @@ def extract_board(
                 keep_tracks[li].append(zp)
         if no_via:
             keep_vias.append(zp)
+
+    # Resolve native KiCad netclass assignments via board GetNetInfo() + optional .kicad_pro
+    net_classes: Dict[str, Set[str]] = {}
+    net_info = b.GetNetInfo() if hasattr(b, "GetNetInfo") else None
+    if net_info is not None and hasattr(net_info, "NetsByName"):
+        for raw_nm, nobj in net_info.NetsByName().items():
+            nm_s = str(raw_nm)
+            if nm_s in net_ids and nobj is not None and hasattr(nobj, "GetNetClassName"):
+                net_classes[nm_s] = _parse_kicad_netclass_tokens(nobj.GetNetClassName())
+    for fp in footprints:
+        for pd in fp.Pads():
+            nn = pd.GetNetname()
+            if nn in net_ids and nn not in net_classes and hasattr(pd, "GetNetClassName"):
+                net_classes[nn] = _parse_kicad_netclass_tokens(pd.GetNetClassName())
+    pro_path = pcb_path.with_suffix(".kicad_pro")
+    if pro_path.is_file():
+        try:
+            pro_data = json.loads(pro_path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, json.JSONDecodeError):
+            pro_data = {}
+        net_settings = pro_data.get("net_settings") if isinstance(pro_data, dict) else None
+        if isinstance(net_settings, dict):
+            nc_assign = net_settings.get("netclass_assignments")
+            if isinstance(nc_assign, dict):
+                for nn, cls_vals in nc_assign.items():
+                    if nn in net_ids and isinstance(cls_vals, list):
+                        explicit_c = {str(c).strip() for c in cls_vals if isinstance(c, str) and c.strip()}
+                        if explicit_c:
+                            cur = net_classes.get(nn, set())
+                            merged_c = (cur - {"Default"}) | explicit_c
+                            net_classes[nn] = merged_c or {"Default"}
+            nc_pats = net_settings.get("netclass_patterns")
+            if isinstance(nc_pats, list):
+                for pat_entry in nc_pats:
+                    if not isinstance(pat_entry, dict):
+                        continue
+                    pat_str = pat_entry.get("pattern")
+                    cls_nm = pat_entry.get("netclass")
+                    if isinstance(pat_str, str) and pat_str and isinstance(cls_nm, str) and cls_nm.strip():
+                        for nn in net_ids:
+                            if fnmatch.fnmatchcase(nn, pat_str):
+                                cur = net_classes.get(nn, set())
+                                merged_c = (cur - {"Default"}) | {cls_nm.strip()}
+                                net_classes[nn] = merged_c or {"Default"}
+    for nn in net_ids:
+        net_classes.setdefault(nn, {"Default"})
 
     # Protect board-level silkscreen drawings from vias and mask openings from tracks
     mask_to_rli = {}
@@ -1071,4 +1301,6 @@ def extract_board(
         fp_bodies=fp_bodies,
         pin_node_fallbacks=pin_node_fallbacks,
         pour_layers=dict(pour_layers),
+        pour_polys=pour_polys,
+        net_classes=net_classes,
     )

@@ -42,6 +42,13 @@ _SUPPLY_RAIL_RE = re.compile(
 )
 
 
+def _gap_violated(a: sh.Geometry, b: sh.Geometry, gap_nm: int) -> bool:
+    """Return True when `a` and `b` violate `gap_nm` (interior overlap when `gap_nm == 0`)."""
+    if gap_nm <= 0:
+        return bool(a.intersects(b) and not a.touches(b))
+    return bool(a.distance(b) < gap_nm - 1)
+
+
 def _is_bypass_rail(net_name: str, net_tier: int, n_pins: int) -> bool:
     """Return True if `net_name` is a power/supply/reference/charge-pump rail suitable for bypass caps."""
     if not net_name or is_ground_net(net_name):
@@ -553,9 +560,14 @@ class FastStaticEnv:
             if ob.kind in RULE_BLOCKING_KINDS:
                 self.rule_obs_geoms.append(ob.poly)
                 self.rule_obs_gaps.append(ob.gap_nm)
+        self.fixed_courts: List[Tuple[str, sh.Geometry]] = []
         for _r, p in spec.parts.items():
             if p.fixed and not p.court0.is_empty:
                 self.static_obs.append((p.court0, spec.gap_nm))
+                if p.face == spec.face:
+                    self.fixed_courts.append((_r, p.court0))
+        self.fixed_court_geoms = [g for _, g in self.fixed_courts]
+        self.fixed_court_tree = sh.STRtree(self.fixed_court_geoms) if self.fixed_court_geoms else None
         self.obs_geoms = [g for g, _ in self.static_obs]
         self.obs_gaps = [gap for _, gap in self.static_obs]
         self.obs_bounds = [g.bounds for g in self.obs_geoms]
@@ -820,7 +832,12 @@ class FastStaticEnv:
                     return False
                 if self.rule_obs_tree is not None:
                     for idx in self.rule_obs_tree.query(mpoly, predicate="dwithin", distance=mr.gap_nm + 1000):
-                        if mpoly.distance(self.rule_obs_geoms[idx]) < mr.gap_nm - 1:
+                        if _gap_violated(mpoly, self.rule_obs_geoms[idx], mr.gap_nm):
+                            return False
+                if self.fixed_court_tree is not None:
+                    for idx in self.fixed_court_tree.query(mpoly, predicate="dwithin", distance=mr.gap_nm + 1000):
+                        fref, fc = self.fixed_courts[idx]
+                        if fref not in mr.owners and _gap_violated(mpoly, fc, mr.gap_nm):
                             return False
         return True
 
@@ -876,7 +893,7 @@ def part_legal_exact(
                     continue
                 if cb2 + gap_nm < pb[0] or cb0 - gap_nm > pb[2] or cb3 + gap_nm < pb[1] or cb1 - gap_nm > pb[3]:
                     continue
-                if c.distance(placed_courts[pr]) < gap_nm - 1:
+                if _gap_violated(c, placed_courts[pr], gap_nm):
                     return False
         else:
             for pr, pc in placed_courts.items():
@@ -885,7 +902,7 @@ def part_legal_exact(
                 pb = pc.bounds
                 if cb2 + gap_nm < pb[0] or cb0 - gap_nm > pb[2] or cb3 + gap_nm < pb[1] or cb1 - gap_nm > pb[3]:
                     continue
-                if c.distance(pc) < gap_nm - 1:
+                if _gap_violated(c, pc, gap_nm):
                     return False
 
         # Against static obstacles + fixed part courtyards
@@ -1055,7 +1072,12 @@ def part_legal_exact(
                 return False
             if env.rule_obs_tree is not None:
                 for idx in env.rule_obs_tree.query(mp, predicate="dwithin", distance=mr.gap_nm + 1000):
-                    if mp.distance(env.rule_obs_geoms[idx]) < mr.gap_nm - 1:
+                    if _gap_violated(mp, env.rule_obs_geoms[idx], mr.gap_nm):
+                        return False
+            if env.fixed_court_tree is not None:
+                for idx in env.fixed_court_tree.query(mp, predicate="dwithin", distance=mr.gap_nm + 1000):
+                    fref, fc = env.fixed_courts[idx]
+                    if fref not in mr.owners and _gap_violated(mp, fc, mr.gap_nm):
                         return False
             mpb = mp.bounds
             for pr, pc in placed_courts.items():
@@ -1063,7 +1085,7 @@ def part_legal_exact(
                     pb = placed_court_bounds[pr] if placed_court_bounds is not None else pc.bounds
                     if mpb[2] + mr.gap_nm < pb[0] or mpb[0] - mr.gap_nm > pb[2] or mpb[3] + mr.gap_nm < pb[1] or mpb[1] - mr.gap_nm > pb[3]:
                         continue
-                    if mp.distance(pc) < mr.gap_nm - 1:
+                    if _gap_violated(mp, pc, mr.gap_nm):
                         return False
         elif all(o in placed_courts and o in spec.parts for o in mr.owners):
             o0 = mr.owners[0]
@@ -1086,6 +1108,6 @@ def part_legal_exact(
                     rb = rc.bounds
                     if mpb[2] + mr.gap_nm < rb[0] or mpb[0] - mr.gap_nm > rb[2] or mpb[3] + mr.gap_nm < rb[1] or mpb[1] - mr.gap_nm > rb[3]:
                         continue
-                    if rc.distance(mp) < mr.gap_nm - 1:
+                    if _gap_violated(rc, mp, mr.gap_nm):
                         return False
     return True

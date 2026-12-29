@@ -22,15 +22,14 @@ from slime.route.components import (
     ExactViaChecker,
     bridge_net_components,
     default_layer_costs,
-    stamp_copper_into_static,
+    rebuild_kh_with_copper,
 )
 from slime.route.emit import (
     extract_dangling_via_keys,
-    extract_existing_copper,
+    extract_preserved_copper_from_board,
     match_known_net,
 )
 from slime.route.extract import extract_board
-from slime.route.kernel import KernelHandle
 
 
 def _run_drc(pcb_path: Path, out_json: Path, refill: bool) -> Dict:
@@ -60,16 +59,24 @@ def repair_board_opens(
     (or `out_dir/repaired` if `out_dir == pcb_path.parent`) so the caller's input is never mutated.
     """
     k = pcbnew()
-    src_pcb = Path(pcb_path).resolve()
+    raw_src = Path(pcb_path)
+    if not raw_src.exists():
+        raise FileNotFoundError(f"Board file not found: {raw_src}")
+    src_pcb = raw_src.resolve(strict=True)
     if not src_pcb.is_file():
         raise FileNotFoundError(f"Board file not found: {src_pcb}")
-    out_dir = Path(out_dir).resolve()
+    raw_out = Path(out_dir)
+    if raw_out.is_symlink():
+        raise ValueError(f"Refusing to write into symlink output directory: {raw_out}")
+    out_dir = raw_out.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if in_place:
         work_pcb = src_pcb
     else:
         copy_dir = (out_dir / "repaired") if out_dir == src_pcb.parent else out_dir
+        if copy_dir.is_symlink():
+            raise ValueError(f"Refusing to write into symlink directory: {copy_dir}")
         work_pcb = copy_kicad_sidecars(src_pcb, copy_dir, copy_pcb=True)
 
     dr = _run_drc(work_pcb, out_dir / "drc-readonly.json", refill=False)
@@ -88,57 +95,59 @@ def repair_board_opens(
     lcosts = default_layer_costs(L)
     pad_q = DEFAULT_MARGINS.repair_cushion_mm + 0.002
 
-    # Stamp ALL existing tracks (at their actual widened widths) and vias as net-owned obstacles
-    ex_tracks, ex_vias, _ = extract_existing_copper(work_pcb, eb)
-    stamp_copper_into_static(eb, eb.static, ex_tracks, ex_vias, cushion_mm=pad_q, max_width_idx=0)
-    existing_vias_nodes: Dict[str, List[int]] = defaultdict(list)
-    for nn, vx, vy in ex_vias:
-        if eb.net_ids.get(nn, -1) > 0:
-            ix_v = max(0, min(eb.W - 1, int(round((vx - eb.x0_mm) / step_mm))))
-            iy_v = max(0, min(eb.H - 1, int(round((vy - eb.y0_mm) / step_mm))))
-            existing_vias_nodes[nn].append(iy_v * eb.W + ix_v)
-
     any_modified = False
-    with KernelHandle(
-        eb.W, eb.H, L, eb.step_um, eb.clearance_um, eb.width_um,
-        eb.via_od_um, eb.clearance_um, eb.static,
-        via_drill_um=eb.via_drill_um, hole_to_hole_um=eb.hole_to_hole_um,
-    ) as kh:
-        for rnd in range(max_rounds):
-            opens = dr.get("unconnected_items", [])
-            viols = dr.get("violations", [])
-            if not opens and not viols:
-                break
+    for rnd in range(max_rounds):
+        opens = dr.get("unconnected_items", [])
+        viols = dr.get("violations", [])
+        if not opens and not viols:
+            break
 
-            b = k.LoadBoard(str(work_pcb))
-            net_info = b.GetNetInfo() if hasattr(b, "GetNetInfo") else None
-            if net_info is not None and hasattr(net_info, "NetsByName"):
-                net_by_name = {str(nm): obj for nm, obj in net_info.NetsByName().items() if obj is not None}
-            else:
-                net_by_name = {b.FindNet(i).GetNetname(): b.FindNet(i) for i in range(b.GetNetCount()) if b.FindNet(i)}
-            added_any = False
+        b = k.LoadBoard(str(work_pcb))
+        net_info = b.GetNetInfo() if hasattr(b, "GetNetInfo") else None
+        if net_info is not None and hasattr(net_info, "NetsByName"):
+            net_by_name = {str(nm): obj for nm, obj in net_info.NetsByName().items() if obj is not None}
+        else:
+            net_by_name = {b.FindNet(i).GetNetname(): b.FindNet(i) for i in range(b.GetNetCount()) if b.FindNet(i)}
+        added_any = False
 
-            # Prune any dangling vias keyed by (net_name, round(x, 3), round(y, 3))
-            bad_v = extract_dangling_via_keys(dr, known_nets)
-            if bad_v:
-                for tr in list(b.GetTracks()):
-                    if tr.Type() == k.PCB_VIA_T:
-                        p_ = tr.GetPosition()
-                        vk = (tr.GetNetname(), round(p_.x / NM, 3), round(p_.y / NM, 3))
-                        if vk in bad_v:
-                            b.Delete(tr)
-                            added_any = True
+        # Prune dangling vias BEFORE stamping obstacle caches so pruned sites become immediately reusable
+        bad_v = extract_dangling_via_keys(dr, known_nets)
+        if bad_v:
+            for tr in list(b.GetTracks()):
+                if tr.Type() == k.PCB_VIA_T:
+                    p_ = tr.GetPosition()
+                    vk = (tr.GetNetname(), round(p_.x / NM, 3), round(p_.y / NM, 3))
+                    if vk in bad_v:
+                        b.Delete(tr)
+                        added_any = True
 
-            # Build net-tagged exact via obstacle index ONCE per round (never poisoned across nets!)
-            exact_checker = ExactViaChecker(b, eb)
+        # Rebuild BOTH ExactViaChecker and KernelHandle + own_via_nodes from surviving post-prune copper
+        live_cu = extract_preserved_copper_from_board(b, eb)
+        existing_vias_nodes: Dict[str, List[int]] = defaultdict(list)
+        for nn, vx, vy in live_cu.vias:
+            if eb.net_ids.get(nn, -1) > 0:
+                ix_v = max(0, min(eb.W - 1, int(round((vx - eb.x0_mm) / step_mm))))
+                iy_v = max(0, min(eb.H - 1, int(round((vy - eb.y0_mm) / step_mm))))
+                existing_vias_nodes[nn].append(iy_v * eb.W + ix_v)
 
-            open_nets: Set[str] = set()
-            for item in opens:
-                for it_o in item.get("items", []):
-                    nm = match_known_net(it_o.get("description", ""), known_nets)
-                    if nm is not None:
-                        open_nets.add(nm)
+        exact_checker = ExactViaChecker(b, eb)
 
+        open_nets: Set[str] = set()
+        for item in opens:
+            for it_o in item.get("items", []):
+                nm = match_known_net(it_o.get("description", ""), known_nets)
+                if nm is not None:
+                    open_nets.add(nm)
+
+        with rebuild_kh_with_copper(
+            eb,
+            live_cu.tracks,
+            (),
+            cushion_mm=pad_q,
+            max_width_idx=0,
+            extra_cu_geoms=live_cu.arc_polys,
+            extra_via_specs=live_cu.via_specs,
+        ) as kh:
             for net_nm in sorted(open_nets):
                 net_obj = net_by_name[net_nm]
 
@@ -196,20 +205,20 @@ def repair_board_opens(
                 if bridged:
                     added_any = True
 
-            if not added_any:
-                break
-            any_modified = True
-            if not k.SaveBoard(str(work_pcb), b, True):
-                raise RuntimeError(f"KiCad SaveBoard failed for {work_pcb}")
-            # Parse refilled DRC directly during intermediate rounds; run readonly once at end
-            dr = _run_drc(work_pcb, out_dir / f"drc-repair-{rnd}.json", refill=True)
-            print(
-                f"  [repair r={rnd}] DRC: viol={len(dr.get('violations', []))} "
-                f"opens={len(dr.get('unconnected_items', []))} "
-                f"parity={len(dr.get('schematic_parity', []))}",
-                file=sys.stderr,
-                flush=True,
-            )
+        if not added_any:
+            break
+        any_modified = True
+        if not k.SaveBoard(str(work_pcb), b, True):
+            raise RuntimeError(f"KiCad SaveBoard failed for {work_pcb}")
+        # Parse refilled DRC directly during intermediate rounds; run readonly once at end
+        dr = _run_drc(work_pcb, out_dir / f"drc-repair-{rnd}.json", refill=True)
+        print(
+            f"  [repair r={rnd}] DRC: viol={len(dr.get('violations', []))} "
+            f"opens={len(dr.get('unconnected_items', []))} "
+            f"parity={len(dr.get('schematic_parity', []))}",
+            file=sys.stderr,
+            flush=True,
+        )
 
     if any_modified:
         dr = _run_drc(work_pcb, out_dir / "drc-readonly.json", refill=False)

@@ -9,11 +9,15 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #if __cplusplus >= 202002L
@@ -971,7 +975,7 @@ WorkspacePool& workspace_pool() {
     return pool;
 }
 
-int emit_error(const std::string& msg, uint8_t** out_buf, size_t* out_len) {
+int emit_error(std::string_view msg, uint8_t** out_buf, size_t* out_len) noexcept {
     if (!out_buf || !out_len) return 1;
     size_t sz = 12 + msg.size();
     auto* buf = static_cast<uint8_t*>(std::malloc(sz));
@@ -987,22 +991,14 @@ int emit_error(const std::string& msg, uint8_t** out_buf, size_t* out_len) {
     return 1;
 }
 
-} // namespace
-
-extern "C" int slime_has_cuda(void) {
-    int count = 0;
-    return (cudaGetDeviceCount(&count) == cudaSuccess && count > 0) ? 1 : 0;
-}
-
-extern "C" int slime_physarum_solve_binary(
+int physarum_solve_binary_impl(
     const uint8_t* req_buf, size_t req_len,
     uint8_t** out_buf, size_t* out_len
 ) {
-    if (out_buf) *out_buf = nullptr;
-    if (out_len) *out_len = 0;
-    if (!out_buf || !out_len) return 1;
     if (!req_buf || req_len < 40)
         return emit_error("truncated PH01 header", out_buf, out_len);
+    if (req_len > SLIME_MAX_FRAME_BYTES)
+        return emit_error("PH01 frame exceeds maximum size", out_buf, out_len);
     if (std::memcmp(req_buf, SLIME_MAGIC_PH01, 4) != 0)
         return emit_error("bad PH01 magic", out_buf, out_len);
 
@@ -1034,8 +1030,14 @@ extern "C" int slime_physarum_solve_binary(
         return emit_error("PH01 grid*commodities exceeds limit", out_buf, out_len);
 
     size_t expected = 40 + M + M * 4 + size_t(K) * M * 4;
+    if (expected > SLIME_MAX_FRAME_BYTES)
+        return emit_error("PH01 frame exceeds maximum size", out_buf, out_len);
     if (req_len != expected)
         return emit_error("PH01 payload size mismatch", out_buf, out_len);
+
+    size_t out_sz = 12 + (1 + size_t(K)) * M * 4;
+    if (out_sz > SLIME_MAX_FRAME_BYTES)
+        return emit_error("PHR1 response exceeds maximum size", out_buf, out_len);
 
     // Keep raw byte pointers to avoid misaligned const float* casts when M % 4 != 0.
     const uint8_t* h_valid = req_buf + 40;
@@ -1043,14 +1045,8 @@ extern "C" int slime_physarum_solve_binary(
     const uint8_t* h_sources_bytes = req_buf + 40 + M + M * 4;
 
     // Validate local resistance multipliers on active cells and copy into aligned host buffer.
-    std::vector<float> h_resist_checked;
-    std::vector<float> h_sources_rebalanced;
-    try {
-        h_resist_checked.resize(M);
-        h_sources_rebalanced.resize(size_t(K) * M);
-    } catch (...) {
-        return 2;
-    }
+    std::vector<float> h_resist_checked(M);
+    std::vector<float> h_sources_rebalanced(size_t(K) * M);
     std::memcpy(h_resist_checked.data(), h_resist_bytes, M * 4);
     for (size_t i = 0; i < M; ++i) {
         if (!h_valid[i]) {
@@ -1094,7 +1090,6 @@ extern "C" int slime_physarum_solve_binary(
     std::string err_out;
     std::unique_ptr<uint8_t, decltype(&std::free)> out_owned(nullptr, &std::free);
     size_t KM = size_t(K) * M;
-    size_t out_sz = 12 + (1 + size_t(K)) * M * 4;
     float gpu_ms = 0.0f;
 
     int blk = 256;
@@ -1244,8 +1239,8 @@ extern "C" int slime_physarum_solve_binary(
 
     out_owned.reset(static_cast<uint8_t*>(std::malloc(out_sz)));
     if (!out_owned) {
-        err_out = "host malloc failed";
-        goto cleanup;
+        lock.unlock();
+        return 2;
     }
     {
         uint8_t* raw = out_owned.get();
@@ -1281,4 +1276,37 @@ cleanup:
         return emit_error(err_out, out_buf, out_len);
     }
     return 0;
+}
+
+} // namespace
+
+extern "C" int slime_has_cuda(void) {
+    int count = 0;
+    return (cudaGetDeviceCount(&count) == cudaSuccess && count > 0) ? 1 : 0;
+}
+
+extern "C" int slime_physarum_solve_binary(
+    const uint8_t* req_buf, size_t req_len,
+    uint8_t** out_buf, size_t* out_len
+) {
+    if (out_buf) *out_buf = nullptr;
+    if (out_len) *out_len = 0;
+    if (!out_buf || !out_len) return 1;
+    try {
+        return physarum_solve_binary_impl(req_buf, req_len, out_buf, out_len);
+    } catch (const std::bad_alloc&) {
+        *out_buf = nullptr;
+        *out_len = 0;
+        return 2;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "slime_physarum_solve_binary: unexpected exception: %s\n", e.what());
+        *out_buf = nullptr;
+        *out_len = 0;
+        return 2;
+    } catch (...) {
+        std::fprintf(stderr, "slime_physarum_solve_binary: unknown exception\n");
+        *out_buf = nullptr;
+        *out_len = 0;
+        return 2;
+    }
 }

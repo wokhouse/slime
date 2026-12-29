@@ -81,10 +81,14 @@ def enforce_octilinear_tracks(
     rule_polys: RulePolysArg = (),
     *,
     tol_deg: float = 0.05,
+    extra_tracks: Sequence[TrackSeg] = (),
+    extra_vias: Sequence[ViaPt] = (),
+    extra_cu_geoms: Sequence[Tuple[str, int, sh.Geometry]] = (),
+    extra_via_specs: Sequence[Tuple[str, float, float, float, float, Optional[Set[int]]]] = (),
 ) -> Tuple[List[TrackSeg], int]:
     """Convert any off-grid segment (e.g. rotated or fractional pad escape stub) into two exact
-    0/45/90-degree legs, picking whichever elbow maximizes clearance to board edge, holes, slots,
-    keepouts, vias, foreign pads, and foreign tracks.
+    0/45/90-degree legs, accepting a miter ONLY when edge-contained with nonnegative clearance
+    against current geometry (including earlier replacements in this pass).
     """
     n_layers = len(eb.route_layers)
     clr_mm = eb.clearance_um / 1000.0
@@ -121,9 +125,29 @@ def enforce_octilinear_tracks(
         vg = sh.Point(vx, vy).buffer(via_r_mm, quad_segs=8)
         for li in range(n_layers):
             obs_by_layer[li].append((vnet, via_eff_clr_mm, 0.0, vg))
+    for vnet, vx, vy in extra_vias:
+        vg = sh.Point(vx, vy).buffer(via_r_mm, quad_segs=8)
+        for li in range(n_layers):
+            obs_by_layer[li].append((vnet, via_eff_clr_mm, 0.0, vg))
+    for vnet, vx, vy, v_od, v_drill, v_lays in extra_via_specs:
+        vr_i = max(via_r_mm, 0.5 * v_od)
+        veff_i = max(clr_mm, hole_clr_mm + 0.5 * v_drill - vr_i)
+        vg = sh.Point(vx, vy).buffer(vr_i, quad_segs=8)
+        for li in range(n_layers):
+            if v_lays is None or li in v_lays:
+                obs_by_layer[li].append((vnet, veff_i, 0.0, vg))
 
-    for _idx_t, (nn, li, w, u, v) in enumerate(tracks):
+    for nn, li, w, u, v in extra_tracks:
         if li in obs_by_layer and math.hypot(v[0] - u[0], v[1] - u[1]) >= 1e-5:
+            obs_by_layer[li].append((nn, clr_mm, 0.5 * w, sh.LineString([u, v])))
+    for nn, li, geom in extra_cu_geoms:
+        if li in obs_by_layer and geom is not None and not geom.is_empty:
+            obs_by_layer[li].append((nn, clr_mm, 0.0, geom))
+
+    track_obs_pos: Dict[int, Tuple[int, int]] = {}
+    for idx_t, (nn, li, w, u, v) in enumerate(tracks):
+        if li in obs_by_layer and math.hypot(v[0] - u[0], v[1] - u[1]) >= 1e-5:
+            track_obs_pos[idx_t] = (li, len(obs_by_layer[li]))
             obs_by_layer[li].append((nn, clr_mm, 0.5 * w, sh.LineString([u, v])))
 
     obs_trees: Dict[int, Optional[sh.STRtree]] = {}
@@ -132,9 +156,17 @@ def enforce_octilinear_tracks(
         obs_trees[li] = sh.STRtree([x[3] for x in lst]) if lst else None
         max_obs_pad[li] = max((x[1] + x[2] for x in lst), default=clr_mm)
 
+    superseded_obs: Dict[int, Set[int]] = {li: set() for li in range(n_layers)}
+    recent_obs: Dict[int, List[Tuple[str, float, float, sh.Geometry]]] = {li: [] for li in range(n_layers)}
     edge_inset_cache: Dict[float, sh.Geometry] = {}
 
-    def score_elbow(nn: str, li: int, hw: float, cand_pts: List[Tuple[float, float]]) -> Tuple[int, float]:
+    def score_elbow(
+        nn: str,
+        li: int,
+        hw: float,
+        cand_pts: List[Tuple[float, float]],
+        own_obs_qi: Optional[int],
+    ) -> Tuple[int, float]:
         line = sh.LineString(cand_pts)
         key_hw = round(hw, 4)
         if key_hw not in edge_inset_cache:
@@ -142,21 +174,30 @@ def enforce_octilinear_tracks(
         edge_ok = 1 if edge_inset_cache[key_hw].covers(line) else 0
         min_margin = 10.0
         tree = obs_trees.get(li)
+        sup_li = superseded_obs.get(li, set())
         if tree is not None:
             lst = obs_by_layer[li]
             q_dist = hw + max_obs_pad[li] + 0.02
             for qi in tree.query(line, predicate="dwithin", distance=q_dist):
+                if qi == own_obs_qi or qi in sup_li:
+                    continue
                 onet, oclr, ohw, og = lst[qi]
                 if onet and onet == nn:
                     continue
                 d = line.distance(og) - (oclr + ohw + hw)
                 if d < min_margin:
                     min_margin = d
+        for onet, oclr, ohw, og in recent_obs.get(li, ()):
+            if onet and onet == nn:
+                continue
+            d = line.distance(og) - (oclr + ohw + hw)
+            if d < min_margin:
+                min_margin = d
         return (edge_ok, min_margin)
 
     out: List[TrackSeg] = []
     converted = 0
-    for nn, li, w, u, v in tracks:
+    for idx_t, (nn, li, w, u, v) in enumerate(tracks):
         dx = v[0] - u[0]
         dy = v[1] - u[1]
         if math.hypot(dx, dy) < 1e-5:
@@ -173,14 +214,39 @@ def enforce_octilinear_tracks(
         mid_b = (round(v[0] - sx, 6), round(v[1] - sy, 6))
 
         hw = 0.5 * w
-        sa = score_elbow(nn, li, hw, [u, mid_a, v])
-        sb = score_elbow(nn, li, hw, [u, mid_b, v])
-        mid = mid_a if sa >= sb else mid_b
+        own_pos = track_obs_pos.get(idx_t)
+        own_qi = own_pos[1] if (own_pos is not None and own_pos[0] == li) else None
+        sa = score_elbow(nn, li, hw, [u, mid_a, v], own_qi)
+        sb = score_elbow(nn, li, hw, [u, mid_b, v], own_qi)
 
+        legal_cands: List[Tuple[Tuple[int, float], Tuple[float, float]]] = []
+        if sa[0] == 1 and sa[1] >= 0.0:
+            legal_cands.append((sa, mid_a))
+        if sb[0] == 1 and sb[1] >= 0.0:
+            legal_cands.append((sb, mid_b))
+
+        if not legal_cands:
+            # Neither miter elbow is DRC-legal: retain the original segment untouched
+            out.append((nn, li, w, u, v))
+            continue
+
+        legal_cands.sort(key=lambda item: item[0], reverse=True)
+        mid = legal_cands[0][1]
+
+        new_legs: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
         if math.hypot(mid[0] - u[0], mid[1] - u[1]) >= 1e-5:
-            out.append((nn, li, w, u, mid))
+            new_legs.append((u, mid))
         if math.hypot(v[0] - mid[0], v[1] - mid[1]) >= 1e-5:
-            out.append((nn, li, w, mid, v))
+            new_legs.append((mid, v))
+        for lu, lv in new_legs:
+            out.append((nn, li, w, lu, lv))
+        if own_qi is not None and li in superseded_obs:
+            superseded_obs[li].add(own_qi)
+        if li in recent_obs:
+            for lu, lv in new_legs:
+                recent_obs[li].append((nn, clr_mm, hw, sh.LineString([lu, lv])))
+            if clr_mm + hw > max_obs_pad.get(li, 0.0):
+                max_obs_pad[li] = clr_mm + hw
         converted += 1
     return out, converted
 
@@ -193,6 +259,10 @@ def straighten_octilinear_chains(
     *,
     max_passes: int = 3,
     preseed_donor_nets: Sequence[str] = (),
+    extra_tracks: Sequence[TrackSeg] = (),
+    extra_vias: Sequence[ViaPt] = (),
+    extra_cu_geoms: Sequence[Tuple[str, int, sh.Geometry]] = (),
+    extra_via_specs: Sequence[Tuple[str, float, float, float, float, Optional[Set[int]]]] = (),
 ) -> Tuple[List[TrackSeg], Dict[str, int]]:
     """Collapse multi-segment staircases into canonical 1- or 2-segment endpoint-mitered straight
     runs and push remaining mid-line parallel jogs to chain origins under exact Shapely DRC checks.
@@ -234,6 +304,10 @@ def straighten_octilinear_chains(
         (nn, sh.Point(vx, vy).buffer(via_r_mm, quad_segs=8), _pt_key((vx, vy)))
         for nn, vx, vy in vias
     ]
+    for nn, vx, vy in extra_vias:
+        via_geoms.append((nn, sh.Point(vx, vy).buffer(via_r_mm, quad_segs=8), _pt_key((vx, vy))))
+    for nn, vx, vy, v_od, _v_drill, _v_lays in extra_via_specs:
+        via_geoms.append((nn, sh.Point(vx, vy).buffer(max(via_r_mm, 0.5 * v_od), quad_segs=8), _pt_key((vx, vy))))
     via_tree = sh.STRtree([g for _, g, _ in via_geoms]) if via_geoms else None
     via_pts_by_net: Dict[str, Set[Tuple[int, int]]] = defaultdict(set)
     for nn, _, vkey in via_geoms:
@@ -350,6 +424,14 @@ def straighten_octilinear_chains(
                 untouched_by_lay[li_u].append((nn_u, w_u, sh.LineString([u_u, v_u])))
                 if 0.5 * w_u > max_untouched_hw[li_u]:
                     max_untouched_hw[li_u] = 0.5 * w_u
+        for nn_u, li_u, w_u, u_u, v_u in extra_tracks:
+            if li_u in untouched_by_lay and math.hypot(v_u[0] - u_u[0], v_u[1] - u_u[1]) >= 1e-5:
+                untouched_by_lay[li_u].append((nn_u, w_u, sh.LineString([u_u, v_u])))
+                if 0.5 * w_u > max_untouched_hw[li_u]:
+                    max_untouched_hw[li_u] = 0.5 * w_u
+        for nn_u, li_u, geom_u in extra_cu_geoms:
+            if li_u in untouched_by_lay and geom_u is not None and not geom_u.is_empty:
+                untouched_by_lay[li_u].append((nn_u, 0.0, geom_u))
         untouched_trees: Dict[int, Optional[sh.STRtree]] = {
             li: sh.STRtree([x[2] for x in lst]) if lst else None
             for li, lst in untouched_by_lay.items()

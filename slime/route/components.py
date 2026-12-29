@@ -163,6 +163,43 @@ def _stamp_disk_multiradius(
             sub[hit] = np.where((cur == 0) | (cur == nid), nid, -1)
 
 
+def _stamp_geom_targets(
+    planes_and_radii: Sequence[Tuple[np.ndarray, float, bool]],
+    geom: sh.Geometry,
+    nid: int,
+    x0_mm: float,
+    y0_mm: float,
+    step_mm: float,
+    W: int,
+    H: int,
+) -> None:
+    """Compute exact Euclidean distance to `geom` once over max bbox and stamp target planes."""
+    if not planes_and_radii or geom is None or geom.is_empty:
+        return
+    r_max = max(r for _, r, _ in planes_and_radii)
+    bx0, by0, bx1, by1 = geom.bounds
+    ix0 = max(0, int(math.floor((bx0 - r_max - x0_mm) / step_mm)))
+    iy0 = max(0, int(math.floor((by0 - r_max - y0_mm) / step_mm)))
+    ix1 = min(W, int(math.ceil((bx1 + r_max - x0_mm) / step_mm)) + 1)
+    iy1 = min(H, int(math.ceil((by1 + r_max - y0_mm) / step_mm)) + 1)
+    if ix0 >= ix1 or iy0 >= iy1:
+        return
+    xs = x0_mm + np.arange(ix0, ix1, dtype=np.float64) * step_mm
+    ys = y0_mm + np.arange(iy0, iy1, dtype=np.float64) * step_mm
+    gx, gy = np.meshgrid(xs, ys, indexing="xy")
+    d = sh.distance(geom, sh.points(gx, gy))
+    for plane_2d, r_mm, hard_block in planes_and_radii:
+        hit = d <= r_mm
+        if not hit.any():
+            continue
+        sub = plane_2d[iy0:iy1, ix0:ix1]
+        if hard_block or nid <= 0:
+            sub[hit] = -1
+        else:
+            cur = sub[hit]
+            sub[hit] = np.where((cur == 0) | (cur == nid), nid, -1)
+
+
 def stamp_copper_into_static(
     eb: ExtractedBoard,
     static_arr: np.ndarray,
@@ -172,8 +209,10 @@ def stamp_copper_into_static(
     cushion_mm: float = 0.004,
     max_width_idx: Optional[int] = None,
     widths_to_stamp: Optional[Sequence[int]] = None,
+    extra_cu_geoms: Sequence[Tuple[str, int, sh.Geometry]] = (),
+    extra_via_specs: Sequence[Tuple[str, float, float, float, float, Optional[Set[int]]]] = (),
 ) -> None:
-    """Stamp tracks (at exact widths) and vias into `static_arr` as net-owned obstacles.
+    """Stamp tracks (at exact widths), arcs, and vias into `static_arr` as net-owned obstacles.
 
     Pass `max_width_idx` (e.g. `0` for Stage 1/2/repair) or `widths_to_stamp=()` (via-only
     GND stitching) to skip stamping unused track width classes.
@@ -211,6 +250,19 @@ def stamp_copper_into_static(
             targets, u_pt, v_pt, nid, eb.x0_mm, eb.y0_mm, step_mm, eb.W, eb.H,
         )
 
+    for full_nn, rli, geom in extra_cu_geoms:
+        if rli < 0 or rli >= L or geom is None or geom.is_empty:
+            continue
+        nid = eb.net_ids.get(full_nn, -1)
+        g_targets: List[Tuple[np.ndarray, float, bool]] = [
+            (static_arr[wi, rli], clr_mm + w_hw + cushion_mm, False)
+            for wi, w_hw in zip(w_indices, half_widths)
+        ]
+        g_targets.append((via_plane, via_to_cu + cushion_mm, False))
+        _stamp_geom_targets(
+            g_targets, geom, nid, eb.x0_mm, eb.y0_mm, step_mm, eb.W, eb.H,
+        )
+
     vrad = max(via_od_mm + clr_mm, via_drill_mm + h2h_mm) + cushion_mm
     via_track_targets: List[Tuple[int, float]] = [
         (wi, via_to_cu + w_hw + cushion_mm) for wi, w_hw in zip(w_indices, half_widths)
@@ -226,6 +278,23 @@ def stamp_copper_into_static(
             v_targets, vx, vy, nid, eb.x0_mm, eb.y0_mm, step_mm, eb.W, eb.H,
         )
 
+    for full_nn, vx, vy, v_od_i, v_drill_i, v_lays in extra_via_specs:
+        nid = eb.net_ids.get(full_nn, -1)
+        eff_od = max(via_od_mm, v_od_i)
+        eff_drill = max(via_drill_mm, v_drill_i)
+        v_to_cu_i = max(eff_od / 2.0 + clr_mm, eff_drill / 2.0 + hole_clr_mm)
+        vrad_i = max((eff_od + via_od_mm) / 2.0 + clr_mm, (eff_drill + via_drill_mm) / 2.0 + h2h_mm) + cushion_mm
+        lays_i = range(L) if v_lays is None else [li for li in v_lays if 0 <= li < L]
+        v_targets = []
+        for wi, w_hw in zip(w_indices, half_widths):
+            r_tw = v_to_cu_i + w_hw + cushion_mm
+            for rli in lays_i:
+                v_targets.append((static_arr[wi, rli], r_tw, False))
+        v_targets.append((via_plane, vrad_i, True))
+        _stamp_disk_multiradius(
+            v_targets, vx, vy, nid, eb.x0_mm, eb.y0_mm, step_mm, eb.W, eb.H,
+        )
+
 
 def rebuild_kh_with_copper(
     eb: ExtractedBoard,
@@ -235,8 +304,10 @@ def rebuild_kh_with_copper(
     cushion_mm: Optional[float] = None,
     max_width_idx: Optional[int] = None,
     widths_to_stamp: Optional[Sequence[int]] = None,
+    extra_cu_geoms: Sequence[Tuple[str, int, sh.Geometry]] = (),
+    extra_via_specs: Sequence[Tuple[str, float, float, float, float, Optional[Set[int]]]] = (),
 ) -> KernelHandle:
-    """Create a fresh KernelHandle reflecting actual widened tracks and vias in static occupancy."""
+    """Create a fresh KernelHandle reflecting actual widened tracks, arcs, and vias in static occupancy."""
     L = len(eb.route_layers)
     static_now = eb.static.copy()
     pad_q = DEFAULT_MARGINS.repair_cushion_mm if cushion_mm is None else cushion_mm
@@ -248,6 +319,8 @@ def rebuild_kh_with_copper(
         cushion_mm=pad_q,
         max_width_idx=max_width_idx,
         widths_to_stamp=widths_to_stamp,
+        extra_cu_geoms=extra_cu_geoms,
+        extra_via_specs=extra_via_specs,
     )
     return KernelHandle(
         eb.W, eb.H, L, eb.step_um, eb.clearance_um, eb.width_um,
@@ -270,6 +343,10 @@ class ExactViaChecker:
         lid_to_ridx = {klid: idx for idx, klid in enumerate(eb.route_layer_ids)}
         raw_tracks: List[TrackSeg] = []
         raw_vias: List[ViaPt] = []
+        extra_cu_geoms: List[Tuple[str, int, sh.Geometry]] = []
+        extra_via_specs: List[Tuple[str, float, float, float, float, Optional[Set[int]]]] = []
+        arc_t = getattr(k, "PCB_ARC_T", None)
+        through_t = getattr(k, "VIATYPE_THROUGH", None)
         for tr_x in board.GetTracks():
             xnn = tr_x.GetNetname()
             if tr_x.Type() == k.PCB_TRACE_T:
@@ -284,10 +361,36 @@ class ExactViaChecker:
                     (tx.GetStart().x / NM, tx.GetStart().y / NM),
                     (tx.GetEnd().x / NM, tx.GetEnd().y / NM),
                 ))
+            elif arc_t is not None and tr_x.Type() == arc_t:
+                ax = k.Cast_to_PCB_ARC(tr_x) if hasattr(k, "Cast_to_PCB_ARC") else tr_x
+                klid_a = ax.GetLayer()
+                rli_a = lid_to_ridx.get(klid_a)
+                if rli_a is None:
+                    continue
+                ps = k.SHAPE_POLY_SET()
+                ax.TransformShapeToPolygon(ps, klid_a, 0, 10_000, k.ERROR_OUTSIDE)
+                ag = shape_poly_set_to_shapely(ps, unit="mm", fix_invalid=True, allow_empty=True)
+                if not ag.is_empty:
+                    extra_cu_geoms.append((xnn, rli_a, ag))
             elif tr_x.Type() == k.PCB_VIA_T:
-                vx_ = k.Cast_to_PCB_VIA(tr_x).GetPosition()
-                raw_vias.append((xnn, vx_.x / NM, vx_.y / NM))
-        self._init_from_copper(eb, raw_tracks, raw_vias)
+                vx_obj = k.Cast_to_PCB_VIA(tr_x)
+                vx_ = vx_obj.GetPosition()
+                od_nm = vx_obj.GetWidth(vx_obj.TopLayer()) if hasattr(vx_obj, "TopLayer") else vx_obj.GetWidth(k.F_Cu)
+                drill_nm = vx_obj.GetDrill() if hasattr(vx_obj, "GetDrill") else eb.via_drill_um * 1000
+                v_lays: Optional[Set[int]] = None
+                if through_t is not None and hasattr(vx_obj, "GetViaType") and vx_obj.GetViaType() != through_t:
+                    v_lays = {rli for rli, klid in enumerate(eb.route_layer_ids) if vx_obj.IsOnLayer(klid)}
+                if od_nm > eb.via_od_um * 1000 or drill_nm > eb.via_drill_um * 1000 or v_lays is not None:
+                    extra_via_specs.append((xnn, vx_.x / NM, vx_.y / NM, od_nm / NM, drill_nm / NM, v_lays))
+                else:
+                    raw_vias.append((xnn, vx_.x / NM, vx_.y / NM))
+        self._init_from_copper(
+            eb,
+            raw_tracks,
+            raw_vias,
+            extra_cu_geoms=extra_cu_geoms,
+            extra_via_specs=extra_via_specs,
+        )
 
     @classmethod
     def from_copper(
@@ -295,10 +398,19 @@ class ExactViaChecker:
         eb: ExtractedBoard,
         tracks: Sequence[TrackSeg],
         vias: Sequence[ViaPt],
+        *,
+        extra_cu_geoms: Sequence[Tuple[str, int, sh.Geometry]] = (),
+        extra_via_specs: Sequence[Tuple[str, float, float, float, float, Optional[Set[int]]]] = (),
     ) -> "ExactViaChecker":
         """Build an `ExactViaChecker` directly from live in-memory track/via lists (zero KiCad call)."""
         inst = cls.__new__(cls)
-        inst._init_from_copper(eb, tracks, vias)
+        inst._init_from_copper(
+            eb,
+            tracks,
+            vias,
+            extra_cu_geoms=extra_cu_geoms,
+            extra_via_specs=extra_via_specs,
+        )
         return inst
 
     def _init_from_copper(
@@ -306,6 +418,9 @@ class ExactViaChecker:
         eb: ExtractedBoard,
         tracks: Sequence[TrackSeg],
         vias: Sequence[ViaPt],
+        *,
+        extra_cu_geoms: Sequence[Tuple[str, int, sh.Geometry]] = (),
+        extra_via_specs: Sequence[Tuple[str, float, float, float, float, Optional[Set[int]]]] = (),
     ) -> None:
         self.clr_mm = eb.clearance_um / 1000.0
         self.hole_clr_mm = max(eb.hole_clr_um, eb.clearance_um) / 1000.0
@@ -328,10 +443,26 @@ class ExactViaChecker:
             lim_x = hw_x + self._via_to_cu_mm + 0.008
             seg_lim_x = hw_x + self.clr_mm + 0.010
             vobs.append((xnn or None, False, g_x, lim_x, rli_x, seg_lim_x))
+        for xnn, rli_g, g_x in extra_cu_geoms:
+            if g_x is None or g_x.is_empty:
+                continue
+            vobs.append((xnn or None, False, g_x, self._via_to_cu_mm + 0.008, rli_g, self.clr_mm + 0.010))
         lim_v = max(self.via_od_mm + self.clr_mm, self.via_drill_mm + self.h2h_mm) + 0.008
         seg_lim_v = self._via_to_cu_mm + 0.010
         for xnn, vx_, vy_ in vias:
             vobs.append((xnn or None, True, sh.Point(vx_, vy_), lim_v, None, seg_lim_v))
+        for xnn, vx_, vy_, v_od_i, v_drill_i, v_lays in extra_via_specs:
+            eff_od = max(self.via_od_mm, v_od_i)
+            eff_drill = max(self.via_drill_mm, v_drill_i)
+            lim_vi = max((eff_od + self.via_od_mm) / 2.0 + self.clr_mm, (eff_drill + self.via_drill_mm) / 2.0 + self.h2h_mm) + 0.008
+            seg_lim_vi = max(eff_od / 2.0 + self.clr_mm, eff_drill / 2.0 + self.hole_clr_mm) + 0.010
+            pt_v = sh.Point(vx_, vy_)
+            if v_lays is None:
+                vobs.append((xnn or None, True, pt_v, lim_vi, None, seg_lim_vi))
+            else:
+                vobs.append((xnn or None, True, pt_v, lim_vi, None, -1.0))
+                for rli_v in v_lays:
+                    vobs.append((xnn or None, True, pt_v, -1.0, rli_v, seg_lim_vi))
         for p_x in eb.pads.values():
             for rli_p, pg_x in p_x.cu_polys.items():
                 if not pg_x.is_empty:
@@ -522,15 +653,25 @@ def build_copper_components(
             for island in _iter_polygons(poly):
                 if not island.is_empty and island.area > 0.0:
                     cu_items.append((klid, island))
+    arc_t = getattr(k, "PCB_ARC_T", None)
     for tr_k in b_ref.GetTracks():
-        if tr_k.GetNetname() != net_nm or tr_k.Type() != k.PCB_TRACE_T:
+        if tr_k.GetNetname() != net_nm:
             continue
-        s_t = k.Cast_to_PCB_TRACK(tr_k)
-        g = sh.LineString([
-            (s_t.GetStart().x / NM, s_t.GetStart().y / NM),
-            (s_t.GetEnd().x / NM, s_t.GetEnd().y / NM),
-        ]).buffer(s_t.GetWidth() / (2.0 * NM))
-        cu_items.append((s_t.GetLayer(), g))
+        if tr_k.Type() == k.PCB_TRACE_T:
+            s_t = k.Cast_to_PCB_TRACK(tr_k)
+            g = sh.LineString([
+                (s_t.GetStart().x / NM, s_t.GetStart().y / NM),
+                (s_t.GetEnd().x / NM, s_t.GetEnd().y / NM),
+            ]).buffer(s_t.GetWidth() / (2.0 * NM))
+            cu_items.append((s_t.GetLayer(), g))
+        elif arc_t is not None and tr_k.Type() == arc_t:
+            a_t = k.Cast_to_PCB_ARC(tr_k) if hasattr(k, "Cast_to_PCB_ARC") else tr_k
+            klid_a = a_t.GetLayer()
+            ps = k.SHAPE_POLY_SET()
+            a_t.TransformShapeToPolygon(ps, klid_a, 0, 10_000, k.ERROR_OUTSIDE)
+            ag = shape_poly_set_to_shapely(ps, unit="mm", fix_invalid=True, allow_empty=True)
+            if not ag.is_empty:
+                cu_items.append((klid_a, ag))
     for pinfo in eb.pads.values():
         if pinfo.net != net_nm:
             continue
