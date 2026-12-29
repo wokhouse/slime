@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="692" height="164" viewBox="0 0 692 164" fill="none">
+  <defs>
+    <mask id="slime-ll-icon">
+      <rect x="0" y="0" width="64" height="64" fill="#FFFFFF"/>
+      <circle cx="47" cy="22" r="2.4" fill="#000000"/>
+      <circle cx="17" cy="42" r="2.4" fill="#000000"/>
+    </mask>
+    <mask id="slime-ll-wm">
+      <rect x="0" y="0" width="560" height="184" fill="#FFFFFF"/>
+      <circle cx="198" cy="38" r="4.2" fill="#000000"/>
+      <circle cx="106" cy="78" r="2.9" fill="#000000"/>
+      <circle cx="510" cy="135" r="2.9" fill="#000000"/>
+    </mask>
+  </defs>
+  <g transform="translate(8, 12) scale(2.22)">
+    <rect x="2" y="2" width="60" height="60" rx="14" fill="#11161C"/>
+    <g mask="url(#slime-ll-icon)">
+      <path d="M47 22 L37 12 L23 12 L16 19 L16 24 L32 40 L48 40" stroke="#FACC15" stroke-width="6.4" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M16 24 L32 24 L48 40 L48 45 L41 52 L27 52 L17 42" stroke="#FACC15" stroke-width="6.4" stroke-linecap="round" stroke-linejoin="round"/>
+      <circle cx="47" cy="22" r="5.8" fill="#FACC15"/>
+      <circle cx="17" cy="42" r="5.8" fill="#FACC15"/>
+    </g>
+  </g>
+  <g transform="translate(154, -2)" mask="url(#slime-ll-wm)">
+    <path d="M106 78 L94 66 L56 66 L42 80 L42 93 L56 107 L95 107 L110 122 L110 134 L96 148 L54 148 L41 135" stroke="#1F2328" stroke-width="11.0" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="106" cy="78" r="7.2" fill="#A86A00"/>
+    <path d="M152 67 L164 79 L164 109 L152 121" stroke="#A86A00" stroke-width="6.6" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M152 67 L140 79 L140 109 L152 121" stroke="#1F2328" stroke-width="6.6" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M152 30 L152 67" stroke="#1F2328" stroke-width="11.0" stroke-linecap="round"/>
+    <path d="M152 121 L152 148" stroke="#1F2328" stroke-width="11.0" stroke-linecap="round"/>
+    <circle cx="198" cy="38" r="9.4" fill="#A86A00"/>
+    <path d="M198 68 L198 148" stroke="#1F2328" stroke-width="11.0" stroke-linecap="round"/>
+    <path d="M248 68 L248 148" stroke="#1F2328" stroke-width="11.0" stroke-linecap="round"/>
+    <path d="M248 86 L268 66 L300 66 L320 86 L320 148" stroke="#1F2328" stroke-width="11.0" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M320 86 L340 66 L372 66 L392 86 L392 148" stroke="#1F2328" stroke-width="11.0" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="252,75 266,69 252,96" fill="#1F2328"/>
+    <polygon points="324,75 338,69 324,96" fill="#1F2328"/>
+    <path d="M430 108 L512 108 L512 84 L494 66 L448 66 L430 84 L430 130 L448 148 L497 148 L510 135" stroke="#1F2328" stroke-width="11.0" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="434,94 446,104 434,104" fill="#1F2328"/>
+    <polygon points="434,122 446,112 434,112" fill="#1F2328"/>
+    <circle cx="510" cy="135" r="7.2" fill="#A86A00"/>
+  </g>
+</svg>

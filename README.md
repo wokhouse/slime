@@ -1,4 +1,10 @@
-# slime
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/slime-logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/slime-logo-light.svg">
+    <img alt="slime" src="assets/slime-logo-light.svg" width="300">
+  </picture>
+</h1>
 
 Physarum (slime-mold) multi-commodity vascular PCB floorplanner, C++20/CUDA multi-layer KiCad 10 router, and exact `0°/45°/90°` octilinear straightener.
 

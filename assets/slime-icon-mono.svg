@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <mask id="slime-mono-holes">
+      <rect x="0" y="0" width="64" height="64" fill="#FFFFFF"/>
+      <circle cx="47" cy="22" r="2.4" fill="#000000"/>
+      <circle cx="17" cy="42" r="2.4" fill="#000000"/>
+    </mask>
+  </defs>
+  <g mask="url(#slime-mono-holes)">
+    <path d="M47 22 L37 12 L23 12 L16 19 L16 24 L32 40 L48 40" stroke="#14171A" stroke-width="6.4" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M16 24 L32 24 L48 40 L48 45 L41 52 L27 52 L17 42" stroke="#14171A" stroke-width="6.4" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="47" cy="22" r="5.8" fill="#14171A"/>
+    <circle cx="17" cy="42" r="5.8" fill="#14171A"/>
+  </g>
+</svg>
