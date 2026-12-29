@@ -1,0 +1,30 @@
+{
+  "$schema": "https://go.kicad.org/api/schemas/v1",
+  "identifier": "com.github.wokhouse.slime",
+  "name": "Slime PCB",
+  "description": "Biomimetic Physarum PCB floorplanner and multi-layer autorouter.",
+  "runtime": {
+    "type": "python",
+    "min_version": "3.11"
+  },
+  "actions": [
+    {
+      "identifier": "route_board",
+      "name": "Autoroute with Slime",
+      "description": "Run slime autorouter out-of-process and apply tracks/vias in one atomic commit.",
+      "scopes": ["pcb"],
+      "show-button": true,
+      "entrypoint": "entry.py",
+      "args": ["--action", "route"]
+    },
+    {
+      "identifier": "place_board",
+      "name": "Floorplan with Slime",
+      "description": "Run slime Physarum floorplanner out-of-process and apply footprint poses in one atomic commit.",
+      "scopes": ["pcb"],
+      "show-button": true,
+      "entrypoint": "entry.py",
+      "args": ["--action", "place"]
+    }
+  ]
+}

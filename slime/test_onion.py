@@ -9,7 +9,7 @@ if str(ROOT) not in sys.path:
 
 import shapely as sh
 
-from slime.model import NM, BoardSpec, NetSpec, PadSpec, PartSpec, Pose, verify_hard_geometry
+from slime.model import NM, BoardSpec, NetSpec, PadSpec, PartSpec, verify_hard_geometry
 from slime.onion import peel_circuit_web, solve_onion_skin
 
 

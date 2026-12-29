@@ -1,5 +1,4 @@
 """TDD test suite for the architectural PCB placement engine."""
-import math
 import unittest
 from pathlib import Path
 import sys
@@ -8,7 +7,6 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-import numpy as np
 import shapely as sh
 
 from slime.model import (
@@ -21,7 +19,6 @@ from slime.model import (
     Pose,
     transformed_poly,
     transformed_point,
-    count_ratsnest_crossings,
     architectural_metrics,
     verify_hard_geometry,
 )

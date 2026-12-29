@@ -1,10 +1,14 @@
-"""CLI entry point for the slime & Slime PCB placement engine (`python -B -m slime`)."""
+"""CLI entry point for the Slime PCB placement & routing engine (`slime` / `python -B -m slime`)."""
 from __future__ import annotations
 
 import argparse
 import json
 from pathlib import Path
+import sys
 import unittest
+
+from slime.config import VERSION
+from slime.route.config import add_route_cli_args, route_config_from_args
 
 
 def _parse_csv(raw: str | None) -> list[str]:
@@ -14,18 +18,51 @@ def _parse_csv(raw: str | None) -> list[str]:
 
 
 def _parse_finish(raw: str | None) -> dict[str, str] | None:
-    if not raw:
+    if raw is None:
         return None
-    parts = [tok.strip() for tok in raw.split(":", 1)]
-    if len(parts) == 2 and parts[0] and parts[1]:
-        return {"color": parts[0], "finish": parts[1]}
-    return {"color": parts[0]}
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValueError("--finish must not be empty (expected e.g. red:enig or black)")
+    if ":" in cleaned:
+        color, finish = (tok.strip() for tok in cleaned.split(":", 1))
+        if not color or not finish:
+            raise ValueError(f"Invalid --finish {raw!r}; expected color:finish (e.g. red:enig)")
+        return {"color": color, "finish": finish}
+    return {"color": cleaned}
+
+
+def _add_render_args(parser: argparse.ArgumentParser, *, flag_prefix: str = "") -> None:
+    desc = f" for {flag_prefix}" if flag_prefix else ""
+    parser.add_argument(
+        "--quarter",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=f"Include scanned US quarter{desc} (default: on).",
+    )
+    parser.add_argument(
+        "--samples",
+        type=int,
+        default=112,
+        help=f"Cycles samples{desc} (1-256, default: 112).",
+    )
+    parser.add_argument(
+        "--shadows",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=f"Enable cast/contact shadows{desc} (default: off).",
+    )
+    parser.add_argument(
+        "--finish",
+        type=str,
+        default=None,
+        help=f"Optional mask:finish override{desc} (e.g. red:enig, black:hasl).",
+    )
 
 
 def _cmd_plan(args: argparse.Namespace) -> int:
+    from slime.engine import SlimeConfig
     from slime.overrides import BoardOverrides
     from slime.pipeline import plan_board
-    from slime.engine import SlimeConfig
 
     overrides = BoardOverrides.load(args.overrides) if args.overrides else BoardOverrides()
     if args.dirty:
@@ -34,18 +71,33 @@ def _cmd_plan(args: argparse.Namespace) -> int:
 
     cfg_kwargs: dict = {}
     if args.seeds:
-        cfg_kwargs["seeds"] = tuple(int(x) for x in _parse_csv(args.seeds))
+        try:
+            cfg_kwargs["seeds"] = tuple(int(x) for x in _parse_csv(args.seeds))
+        except ValueError as exc:
+            print(f"error: invalid --seeds {args.seeds!r}: {exc}", file=sys.stderr)
+            return 2
     if args.angle_mode:
         cfg_kwargs["angle_mode"] = args.angle_mode
     if args.alns_ms is not None:
         cfg_kwargs["alns_budget_ms"] = args.alns_ms
     cfg = SlimeConfig(**cfg_kwargs)
 
+    try:
+        finish = _parse_finish(args.finish)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
     warm = args.warm
     if warm is None and overrides.dirty_parts and args.out_dir:
         candidate = Path(args.out_dir) / "poses.json"
         if candidate.is_file():
             warm = candidate
+        else:
+            print(
+                f"note: --dirty specified without --warm and {candidate} not found; running portfolio mode.",
+                file=sys.stderr,
+            )
 
     artifacts = plan_board(
         args.board,
@@ -62,9 +114,13 @@ def _cmd_plan(args: argparse.Namespace) -> int:
         render_quarter=args.quarter,
         render_samples=args.samples,
         render_shadows=args.shadows,
-        render_fab=_parse_finish(args.finish),
+        render_fab=finish,
     )
     rep = artifacts.report
+    if args.json:
+        print(json.dumps(rep, indent=2))
+        return 0 if rep["ok"] else 2
+
     s = rep["summary"]
     status = "OK" if rep["ok"] else "NEEDS_ATTENTION"
     print(
@@ -110,46 +166,43 @@ def _cmd_plan(args: argparse.Namespace) -> int:
         print(f"  blend:      {r.catalog_blend}")
         if r.standins:
             print(f"  stand-ins:  {', '.join(r.standins)}")
-    if args.json:
-        print(json.dumps(rep, indent=2))
     return 0 if rep["ok"] else 2
 
 
 def _cmd_route(args: argparse.Namespace) -> int:
-    from slime.route.solver import RouteConfig, route_board
+    from slime.route.config import RouteConfig
+    from slime.route.solver import route_board
 
-    extra = json.loads(args.config.read_bytes()) if args.config else {}
-    cfg = RouteConfig(
-        step_um=args.step_um,
-        max_iters=args.max_iters,
-        via_cost=args.via_cost,
-        seed=args.seed,
-        fast_mode=args.fast,
-        use_physarum=args.physarum,
-        physarum_pitch_mm=args.physarum_pitch,
-        physarum_iters=args.physarum_iters,
-        physarum_remote=args.remote,
-        turn_cost=args.turn_cost,
-        enforce_octilinear=args.octilinear,
-        straighten_octilinear=args.straighten,
-        target_widths_mm=extra.get("target_widths_mm", {}),
-        min_widths_mm=extra.get("min_widths_mm", {}),
-        layer_locked_nets=extra.get("layer_locked_nets", {}),
-        preseed_donor_nets=extra.get("preseed_donor_nets", {}),
-        direct_returns=[tuple(r) for r in extra.get("direct_returns", [])],
-        layer_costs=extra.get("layer_costs"),
-        via_od_override_um=extra.get("via_od_override_um"),
-        via_drill_override_um=extra.get("via_drill_override_um"),
-    )
+    if args.print_schema:
+        print(json.dumps(RouteConfig.to_json_schema(), indent=2))
+        return 0
+    if args.board is None or args.out_dir is None:
+        print("error: board and -o/--out-dir are required unless --print-schema is set", file=sys.stderr)
+        return 2
+
+    try:
+        cfg = route_config_from_args(args)
+    except ValueError as exc:
+        print(f"error: invalid route configuration: {exc}", file=sys.stderr)
+        return 2
+
     res = route_board(args.board, args.out_dir, donor_pcb=args.donor, cfg=cfg)
     if args.json:
         print(json.dumps(res, indent=2))
-    drc = res["drc"]
+    drc = res.get("drc")
+    if drc is None:
+        return 0 if res.get("converged", False) else 2
     return 0 if (drc["violations"] == 0 and drc["unconnected"] == 0 and drc["schematic_parity"] == 0) else 2
 
 
 def _cmd_render(args: argparse.Namespace) -> int:
     from slime.render import render_kicad_catalog
+
+    try:
+        finish = _parse_finish(args.finish)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
     art = render_kicad_catalog(
         args.board,
@@ -158,8 +211,11 @@ def _cmd_render(args: argparse.Namespace) -> int:
         quarter=args.quarter,
         samples=args.samples,
         shadows=args.shadows,
-        fab_options=_parse_finish(args.finish),
+        fab_options=finish,
     )
+    if args.json:
+        print(json.dumps(art.to_summary(), indent=2))
+        return 0
     print(f"[OK] {art.optix_line} ({art.runtime_s:.1f}s, quarter={art.quarter}, samples={art.samples})")
     print(f"  preview:  {art.preview_png}")
     print(f"  catalog:  {art.catalog_png}")
@@ -167,8 +223,6 @@ def _cmd_render(args: argparse.Namespace) -> int:
     print(f"  manifest: {art.manifest_json}")
     if art.standins:
         print(f"  stand-ins: {', '.join(art.standins)}")
-    if args.json:
-        print(json.dumps(art.to_summary(), indent=2))
     return 0
 
 
@@ -177,7 +231,8 @@ def _cmd_plugins(args: argparse.Namespace) -> int:
 
     if args.enable is not None:
         enabled = set_default_plugins(_parse_csv(args.enable))
-        print(f"default plugins updated: {', '.join(enabled) or '(none)'}")
+        if not args.json:
+            print(f"default plugins updated: {', '.join(enabled) or '(none)'}")
     rows = list_plugins()
     if args.json:
         print(json.dumps(rows, indent=2))
@@ -206,10 +261,26 @@ def _cmd_promote(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    # Forward compatibility subcommands verbatim so their flags stay drop-in identical
+    if raw_argv and raw_argv[0] == "freerouting":
+        from slime.compat.freerouting_cli import main as freerouting_main
+
+        return freerouting_main(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "serve":
+        from slime.compat.server import main as server_main
+
+        return server_main(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "daemon":
+        from slime.compat.daemon import run_stdio_daemon
+
+        return run_stdio_daemon()
+
     parser = argparse.ArgumentParser(
-        prog="python -B -m slime",
-        description="Slime: Physarum vascular PCB floorplanner, C++20/CUDA router, and pluggable KiCad 10 pipeline.",
+        prog="slime",
+        description="Slime: Physarum vascular PCB floorplanner, C++20/CUDA router, and drop-in KiCad/autorouter pipeline.",
     )
+    parser.add_argument("--version", action="version", version=f"slime {VERSION}")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_plan = sub.add_parser(
@@ -229,41 +300,22 @@ def main(argv: list[str] | None = None) -> int:
     p_plan.add_argument("--alns-ms", type=float, default=None, help="CG-ALNS budget in ms per seed.")
     p_plan.add_argument("--remote", type=str, default=None, help="Remote solver host:port or 'local'.")
     p_plan.add_argument("--no-verify", action="store_true", help="Skip final Python Shapely verify_hard_geometry check.")
-    p_plan.add_argument("--render", action="store_true", help="Also run optional GPU 3D catalog render (requires configured catalog launcher).")
-    p_plan.add_argument("--quarter", action=argparse.BooleanOptionalAction, default=True, help="Include scanned US quarter in --render (default: on).")
-    p_plan.add_argument("--samples", type=int, default=112, help="Cycles samples for --render (1-256, default: 112).")
-    p_plan.add_argument("--shadows", action=argparse.BooleanOptionalAction, default=False, help="Enable cast/contact shadows in --render (default: off).")
-    p_plan.add_argument("--finish", type=str, default=None, help="Optional mask:finish override for --render (e.g. red:enig, black:hasl).")
-    p_plan.add_argument("--json", action="store_true", help="Also emit full JSON report to stdout.")
+    p_plan.add_argument("--render", action="store_true", help="Also run optional GPU 3D catalog render.")
+    _add_render_args(p_plan, flag_prefix="--render")
+    p_plan.add_argument("--json", action="store_true", help="Emit pure JSON report to stdout.")
 
     p_route = sub.add_parser("route", help="Route a KiCad 10 board using Physarum-guided C negotiation + 0/45/90 straightening.")
-    p_route.add_argument("board", type=Path, help="Input KiCad project dir or .kicad_pcb (copied, never edited).")
-    p_route.add_argument("-o", "--out-dir", type=Path, required=True, help="Output directory for routed project + DRC receipts.")
-    p_route.add_argument("--donor", type=Path, default=None, help="Optional donor .kicad_pcb to restore copper pours.")
-    p_route.add_argument("--step-um", type=int, default=80, help="Routing grid pitch in microns (default: 80).")
-    p_route.add_argument("--max-iters", type=int, default=75, help="Max negotiated rip-up iterations.")
-    p_route.add_argument("--via-cost", type=float, default=24.0, help="Via transition cost in grid cells.")
-    p_route.add_argument("--turn-cost", type=float, default=0.55, help="Corner penalty in grid cells.")
-    p_route.add_argument("--seed", type=int, default=31, help="Deterministic RNG seed.")
-    p_route.add_argument("--physarum", action=argparse.BooleanOptionalAction, default=True, help="Enable 2-layer Physarum corridor guide (default: on).")
-    p_route.add_argument("--physarum-pitch", type=float, default=0.85, help="Physarum grid pitch in mm (default: 0.85).")
-    p_route.add_argument("--physarum-iters", type=int, default=14, help="Physarum adaptation iterations (default: 14).")
-    p_route.add_argument("--remote", type=str, default=None, help="Optional remote slime_server host:port (or 'local').")
-    p_route.add_argument("--octilinear", action=argparse.BooleanOptionalAction, default=True, help="Enforce pure 0/45/90 pad escape miters (default: on).")
-    p_route.add_argument("--straighten", action=argparse.BooleanOptionalAction, default=True, help="Collapse staircases & push mid-line jogs (default: on).")
-    p_route.add_argument("--fast", action="store_true", help="Single zone refill DRC (skip double-refill replay).")
-    p_route.add_argument("--config", type=Path, default=None, help="Optional JSON file with target_widths_mm / overrides.")
-    p_route.add_argument("--json", action="store_true", help="Emit route summary JSON to stdout.")
+    p_route.add_argument("board", type=Path, nargs="?", default=None, help="Input KiCad project dir or .kicad_pcb (copied, never edited).")
+    p_route.add_argument("-o", "--out-dir", type=Path, default=None, help="Output directory for routed project + DRC receipts.")
+    p_route.add_argument("--print-schema", action="store_true", help="Print RouteConfig JSON Schema to stdout and exit.")
+    add_route_cli_args(p_route)
 
     p_rend = sub.add_parser("render", help="Render a .kicad_pcb via an optional local or networked GPU 3D catalog launcher.")
     p_rend.add_argument("board", type=Path, help="Input .kicad_pcb (never modified in place).")
     p_rend.add_argument("-o", "--out-dir", type=Path, required=True, help="Output directory for preview.png, catalog.png, catalog.blend.")
     p_rend.add_argument("--source-dir", type=Path, default=None, help="Optional sibling dir to pull .kicad_pro/.fab.json/Shapes/ from.")
-    p_rend.add_argument("--quarter", action=argparse.BooleanOptionalAction, default=True, help="Include scanned US quarter (default: on).")
-    p_rend.add_argument("--samples", type=int, default=112, help="Cycles samples (1-256, default: 112).")
-    p_rend.add_argument("--shadows", action=argparse.BooleanOptionalAction, default=False, help="Enable cast/contact shadows (default: off).")
-    p_rend.add_argument("--finish", type=str, default=None, help="Optional mask:finish override (e.g. red:enig).")
-    p_rend.add_argument("--json", action="store_true", help="Also emit render summary JSON to stdout.")
+    _add_render_args(p_rend)
+    p_rend.add_argument("--json", action="store_true", help="Emit pure JSON render summary to stdout.")
 
     p_plug = sub.add_parser("plugins", help="List built-in Slime plugins or configure default enabled plugins.")
     p_plug.add_argument("--enable", type=str, default=None, help="Comma-separated default plugin names to enable (empty clears).")
@@ -275,9 +327,12 @@ def main(argv: list[str] | None = None) -> int:
     p_prom.add_argument("--default", action="store_true", help="Enable the promoted plugin in defaults.json.")
     p_prom.add_argument("--no-selftest", action="store_true", help="Skip automatic selftest gate.")
 
-    sub.add_parser("selftest", help="Run the full unit test suite (detour, slime, onion, slime, kicad_io, plugins).")
-    sub.add_parser("info", help="Print module locations and public Python API.")
-    args = parser.parse_args(argv)
+    sub.add_parser("freerouting", help="Drop-in Freerouting CLI shim (-de/-do/-inc/-mp/-drc/--router.*).")
+    sub.add_parser("serve", help="Run Freerouting REST v1, tscircuit /autorouting/*, and MCP HTTP server.")
+    sub.add_parser("daemon", help="Run zero-disk NDJSON stdio daemon (Freerouting daemon protocol v1).")
+    sub.add_parser("selftest", help="Run the full unit test suite (architect, detour, onion, engine, kicad_io, plugins, render, route, compat).")
+    sub.add_parser("info", help="Print package version, location, and public Python API.")
+    args = parser.parse_args(raw_argv)
 
     if args.cmd == "plan":
         return _cmd_plan(args)
@@ -296,6 +351,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "info":
         import slime
 
+        print("version:", VERSION)
         print("package:", Path(slime.__file__).resolve().parent)
         print("exports:", ", ".join(slime.__all__))
         return 0

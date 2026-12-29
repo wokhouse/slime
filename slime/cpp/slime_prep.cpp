@@ -28,7 +28,7 @@ bool anchor(const PartSpec& p) { return p.fixed || opposite(p); }
 
 bool local_net(const NetSpec& net) {
     return net.pins.size() >= 2 && net.pins.size() <= 20 && net.weight > 0 &&
-           net.name != "GND" && net.name != "/GND" && net.name != "gnd";
+           !is_ground_net(net.name);
 }
 
 // Use the nearest native courtyard edge, not the footprint origin (often pin 1).
@@ -99,7 +99,7 @@ AutoConditioning auto_condition_board(const BoardData& board, const SolverConfig
     result.pin_edge_demand.resize(n);
     for (int i=0; i<n; ++i)
         for (const auto& pad : parts[i].pads)
-            if (pad.net_name != "GND" && (pad.net_id >= 0 || !pad.net_name.empty()))
+            if (!is_ground_net(pad.net_name) && (pad.net_id >= 0 || !pad.net_name.empty()))
                 ++result.pin_edge_demand[i][edge_of(parts[i],pad)];
 
     // Union overlapping groups transitively. Fixed parts cannot even act as a link.
@@ -194,6 +194,7 @@ void solve(Matrix& a) {
             if (std::abs(a[i][k]) > std::abs(a[pivot][k])) pivot = i;
         if (pivot!=k) a[k].swap(a[pivot]);
         const auto& row = a[k];
+        if (std::abs(row[k]) == 0.0) continue;
         for (int i=k+1; i<n; ++i) {
             auto& dst = a[i];
             if (dst[k]==0) continue;
@@ -203,6 +204,10 @@ void solve(Matrix& a) {
     }
     for (int i=n-1; i>=0; --i) {
         auto& dst = a[i];
+        if (std::abs(dst[i]) == 0.0) {
+            for (int j=n; j<cols; ++j) dst[j] = 0.0;
+            continue;
+        }
         for (int k=i+1; k<n; ++k) {
             const double v = dst[k];
             if (v!=0) for (int j=n; j<cols; ++j) dst[j] -= v*a[k][j];
@@ -744,7 +749,7 @@ std::vector<float> compute_porosity_field(const BoardData& board, const StaticEn
         const double c=std::cos(angle),s=std::sin(angle);
         const XY normal[]={{s,-c},{-s,c},{c,s},{-c,-s}};
         for (const auto& pad : part.pads) {
-            if (pad.net_name=="GND") continue;
+            if (is_ground_net(pad.net_name)) continue;
             int side=edge_of(part,pad);
             Pt point{pad.x0_nm,pad.y0_nm};
             if (side<2) point.y=side ? box.y1 : box.y0;

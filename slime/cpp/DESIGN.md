@@ -2,9 +2,10 @@
 
 Root directory: `slime/cpp/`
 Shared headers (ABI-stable):
-- `slime_types.hpp` — data structures and C++ module function signatures
-- `slime_capi.h` — C ABI (`slime_solve_binary`, `slime_physarum_solve_binary`, `slime_free_buffer`, `slime_version_string`, `slime_has_cuda`)
-- `slime_wire.hpp` — exact little-endian binary wire codec (`SL01` request / `SLR1` response)
+- `slime_proto.h` — centralized `SL01`/`SLR1`/`PH01`/`PHR1`/`SLT1` magic constants, `SLIME_MAX_FRAME_BYTES`, `SLIME_WIRE_VERSION`, solver DoS bounds, and Physarum constants
+- `slime_types.hpp` — data structures, `is_ground_net()`, and C++ module function signatures
+- `slime_capi.h` — C ABI (`slime_solve_binary`, `slime_physarum_solve_binary`, `slime_free_buffer`, `slime_version_string`, `slime_has_cuda`) and return-code contract
+- `slime_wire.hpp` — exact little-endian binary wire codec (`SL01` request / `SLR1` response) with pre-allocation bounds checking, mode validation, and EOF validation
 - `physarum_cuda.cu` — optional CUDA (`nvcc`, default `CUDA_ARCH=sm_89`) batched 2-layer multi-commodity *Physarum* solver (`PH01` / `PHR1`)
 
 ## Build Targets & Portability
@@ -31,9 +32,11 @@ Shared headers (ABI-stable):
 - `solve_incremental`: warm-started partial rip-up over `dirty_parts` and rigid-couple closures.
 
 ### 4. TCP Offload Server & CUDA Physarum (`slime_server.cpp`, `physarum_cuda.cu`, `Makefile`, `build_and_deploy.sh`)
-- Pure C++20 POSIX TCP server (`TCP_NODELAY`, keep-alive) listening on `host port` (default `0.0.0.0 8741`):
+- Pure C++20 POSIX TCP server (`TCP_NODELAY`, keep-alive, IPv4/IPv6/hostname via `getaddrinfo()`) listening on `host port` (default `127.0.0.1 8741`):
+  - Bounded concurrency admission semaphores: CPU solves `<= 2`, CUDA solves `<= 1`
+  - Graceful `SIGTERM`/`SIGINT` shutdown, overall frame receive deadlines (anti-slowloris), and request buffer shrinking above `1 MiB`
   - Frame: `[4B magic "SLT1"][4B uint32_le op][4B uint32_le len][payload]`
-  - `op = 0`: health ping → `"OK:<version>:<threads>:cuda=<0|1>"`
+  - `op = 0`: health ping → `"OK:<version>:<threads>:cuda=<0|1>"` (CUDA capability cached at startup)
   - `op = 1`: `SL01` placement solve → `SLR1`
   - `op = 2`: `PH01` 2-layer multi-commodity CUDA *Physarum* solve (warm-started batched Jacobi-PCG across all $K$ commodities with zero inner-loop host syncs) → `PHR1`
 - Python client (`slime/engine.py`, `slime/route/physarum.py`) runs locally by default and offloads over TCP whenever `SLIME_SOLVER_REMOTE=host:port` (or `remote_url='host:port'`) is set, falling back automatically to local `libslime.so` / SciPy sparse LU if unreachable.

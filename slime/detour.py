@@ -13,7 +13,10 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import shapely as sh
 
-from slime.model import NM, BoardSpec, Pose, part_pads_at, part_pad_xy_at
+from slime.config import DEFAULT_DETOUR_GRID_MM, DEFAULT_VIA_MM, NM
+from slime.model import BoardSpec, Pose, part_pads_at, part_pad_xy_at
+
+_BLOCKING_OBSTACLE_KINDS = frozenset({"drill", "rule", "service", "antenna", "cord", "cut", "flange"})
 
 
 @dataclass(frozen=True)
@@ -41,10 +44,18 @@ class DetourResult:
 class DetourRouter:
     """Fast CPU octilinear width-aware detour & escape checker."""
 
-    def __init__(self, spec: BoardSpec, grid_mm: float = 0.25):
+    def __init__(self, spec: BoardSpec, grid_mm: float = DEFAULT_DETOUR_GRID_MM):
+        if isinstance(grid_mm, bool) or not isinstance(grid_mm, (int, float)) or not math.isfinite(grid_mm) or grid_mm <= 0:
+            raise ValueError(f"grid_mm must be a positive finite number, got {grid_mm!r}")
+        if spec.edge_poly is None or spec.edge_poly.is_empty:
+            raise ValueError("spec.edge_poly must be non-empty")
+        grid_nm = round(grid_mm * NM)
+        if grid_nm <= 0:
+            raise ValueError(f"grid_mm={grid_mm!r} rounds to 0 nm")
+
         self.spec = spec
-        self.grid_mm = grid_mm
-        self.grid_nm = round(grid_mm * NM)
+        self.grid_mm = float(grid_mm)
+        self.grid_nm = grid_nm
         xmin, ymin, xmax, ymax = spec.edge_poly.bounds
         self.x0 = math.floor(xmin / self.grid_nm) * self.grid_nm
         self.y0 = math.floor(ymin / self.grid_nm) * self.grid_nm
@@ -55,16 +66,15 @@ class DetourRouter:
         xs = self.x0 + np.arange(self.nx, dtype=np.float64) * self.grid_nm
         ys = self.y0 + np.arange(self.ny, dtype=np.float64) * self.grid_nm
         gx, gy = np.meshgrid(xs, ys, indexing="xy")  # shape (ny, nx)
-        pts = sh.points(gx.ravel(), gy.ravel())
 
         # Static board interior mask (inset by 0.30 mm edge clearance)
         inner = spec.edge_poly.buffer(-300_000)
         inside = sh.contains_xy(inner, gx.ravel(), gy.ravel()).reshape(self.ny, self.nx)
         self.static_blocked = ~inside
 
-        # Pre-stamp static drill / copper-blocking keepouts
+        # Pre-stamp static drill / copper-blocking keepouts (including rule and service areas)
         for ob in spec.obstacles:
-            if ob.kind in ("drill", "antenna", "cord", "cut", "flange"):
+            if ob.kind in _BLOCKING_OBSTACLE_KINDS:
                 buf = ob.poly.buffer(max(ob.gap_nm, 200_000))
                 hit = sh.contains_xy(buf, gx.ravel(), gy.ravel()).reshape(self.ny, self.nx)
                 self.static_blocked |= hit
@@ -79,20 +89,6 @@ class DetourRouter:
         ix = int(round((x_nm - self.x0) / self.grid_nm))
         iy = int(round((y_nm - self.y0) / self.grid_nm))
         return max(0, min(self.nx - 1, ix)), max(0, min(self.ny - 1, iy))
-
-    def _stamp_rect(self, grid: np.ndarray, bounds_nm: Tuple[float, float, float, float], pad_nm: int):
-        xmin, ymin, xmax, ymax = bounds_nm
-        ix0 = max(0, int(math.floor((xmin - pad_nm - self.x0) / self.grid_nm)))
-        ix1 = min(self.nx - 1, int(math.ceil((xmax + pad_nm - self.x0) / self.grid_nm)))
-        iy0 = max(0, int(math.floor((ymin - pad_nm - self.y0) / self.grid_nm)))
-        iy1 = min(self.ny - 1, int(math.ceil((ymax + pad_nm - self.y0) / self.grid_nm)))
-        if ix0 <= ix1 and iy0 <= iy1:
-            grid[iy0 : iy1 + 1, ix0 : ix1 + 1] = True
-
-    def _clear_disk(self, grid: np.ndarray, cx_nm: int, cy_nm: int, rad_nm: int):
-        ix0, iy0 = self._xy_to_ij(cx_nm - rad_nm, cy_nm - rad_nm)
-        ix1, iy1 = self._xy_to_ij(cx_nm + rad_nm, cy_nm + rad_nm)
-        grid[iy0 : iy1 + 1, ix0 : ix1 + 1] = False
 
     def build_pad_cache(self, poses: Dict[str, Pose]) -> List[Tuple[str, str, str, Tuple[float, float, float, float]]]:
         """Fast bbox list of all flashed pads for a full pose map: (ref, pad_num, net, bounds)."""
@@ -111,6 +107,13 @@ class DetourRouter:
         pad_cache: Optional[List[Tuple[str, str, str, Tuple[float, float, float, float]]]] = None,
         window_margin_mm: float = 7.0,
     ) -> DetourResult:
+        if (
+            isinstance(window_margin_mm, bool)
+            or not isinstance(window_margin_mm, (int, float))
+            or not math.isfinite(window_margin_mm)
+            or window_margin_mm < 0
+        ):
+            raise ValueError(f"window_margin_mm must be finite and >= 0, got {window_margin_mm!r}")
         pa = self.pad_lookup.get(branch.a)
         pb = self.pad_lookup.get(branch.b)
         if pa is None or pb is None:
@@ -155,25 +158,24 @@ class DetourRouter:
             if ix0 <= ix1 and iy0 <= iy1:
                 grid_f[iy0 : iy1 + 1, ix0 : ix1 + 1] = True
 
-        # Unblock start and goal pad polygons cleanly (plus immediate 1-cell escape around fine-pitch pads)
+        # Unblock only the exact start and goal pad bounds and center cells so adjacent
+        # fine-pitch foreign-net pads are never erased.
         si_g, sj_g = self._xy_to_ij(ax, ay)
         gi_g, gj_g = self._xy_to_ij(bx, by)
         si, sj = si_g - wx0, sj_g - wy0
         gi, gj = gi_g - wx0, gj_g - wy0
-        rad_cells = max(1, int(round(round(0.22 * NM) / self.grid_nm)))
-        for bnd, cx_l, cy_l in ((a_bnd, si, sj), (b_bnd, gi, gj)):
+        for bnd in (a_bnd, b_bnd):
             if bnd is not None:
-                ix0 = max(0, self._xy_to_ij(round(bnd[0]), round(bnd[1]))[0] - wx0)
-                iy0 = max(0, self._xy_to_ij(round(bnd[0]), round(bnd[1]))[1] - wy0)
-                ix1 = min(sub_nx - 1, self._xy_to_ij(round(bnd[2]), round(bnd[3]))[0] - wx0)
-                iy1 = min(sub_ny - 1, self._xy_to_ij(round(bnd[2]), round(bnd[3]))[1] - wy0)
+                ix0 = max(0, int(math.ceil((bnd[0] - self.x0) / self.grid_nm)) - wx0)
+                iy0 = max(0, int(math.ceil((bnd[1] - self.y0) / self.grid_nm)) - wy0)
+                ix1 = min(sub_nx - 1, int(math.floor((bnd[2] - self.x0) / self.grid_nm)) - wx0)
+                iy1 = min(sub_ny - 1, int(math.floor((bnd[3] - self.y0) / self.grid_nm)) - wy0)
                 if ix0 <= ix1 and iy0 <= iy1:
                     grid_f[iy0 : iy1 + 1, ix0 : ix1 + 1] = False
-            grid_f[max(0, cy_l - rad_cells) : min(sub_ny, cy_l + rad_cells + 1), max(0, cx_l - rad_cells) : min(sub_nx, cx_l + rad_cells + 1)] = False
         grid_f[sj, si] = False
         grid_f[gj, gi] = False
 
-        # Straight-line check via Bresenham sampling on the local front inflated grid
+        # Straight-line check via sampling on the local front inflated grid
         steps = max(2, int(math.ceil(straight_mm / (self.grid_mm * 0.5))))
         straight_clear = True
         for s in range(1, steps):
@@ -183,13 +185,13 @@ class DetourRouter:
                 straight_clear = False
                 break
 
-        # 2-layer octilinear A* (layer 0 = Front, layer 1 = Back with via cost = 2.8 mm if not front_only)
+        # 2-layer octilinear A* (layer 0 = Front, layer 1 = Back with via cost = DEFAULT_VIA_MM if not front_only)
         SQRT2 = 1.4142135623730951
         neighbors = (
             (1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0),
             (1, 1, SQRT2), (1, -1, SQRT2), (-1, 1, SQRT2), (-1, -1, SQRT2),
         )
-        via_cost_cells = 2.8 / self.grid_mm
+        via_cost_cells = DEFAULT_VIA_MM / self.grid_mm
         n_layers = 1 if branch.front_only else 2
 
         gscore = np.full((n_layers, sub_ny, sub_nx), np.inf, dtype=np.float64)
@@ -221,7 +223,7 @@ class DetourRouter:
                     continue
                 if gcur[ny_][nx_]:
                     continue
-                if dx != 0 and dy != 0 and row_c[nx_] and gcur[ny_][cx]:
+                if dx != 0 and dy != 0 and (row_c[nx_] or gcur[ny_][cx]):
                     continue
                 ng = gc + step_cost
                 if ng + 1e-9 < gscore[cl, ny_, nx_]:

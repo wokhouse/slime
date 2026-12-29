@@ -13,14 +13,26 @@ from tempfile import TemporaryDirectory
 
 import shapely as sh
 
-from fieldplace.board import polygon
+from ._kicad import pcbnew, shape_poly_set_to_shapely
+from .config import (
+    DEFAULT_COPPER_GAP_NM,
+    DEFAULT_EDGE_INSET_NM,
+    DEFAULT_GAP_NM,
+    NM,
+    validate_kicad_nm,
+)
+from .io_utils import atomic_write_json, copy_kicad_sidecars
+from .model import BoardSpec, NetSpec, ObstacleSpec, PadSpec, PartSpec, Pose
+from .nets import classify_net_tier, classify_part_role
 
-from .model import NM, BoardSpec, NetSpec, ObstacleSpec, PadSpec, PartSpec, Pose
+_AUTO_NET_RE = re.compile(r"^Net-\([^)]*-([^)]+)\)$", re.IGNORECASE)
 
 
 def _check_pose(ref: str, pose: Pose) -> Pose:
     if type(pose.x_nm) is not int or type(pose.y_nm) is not int or not math.isfinite(pose.ang_deg):
         raise ValueError(f"{ref}: expected integer nm and a finite angle")
+    validate_kicad_nm(pose.x_nm, f"{ref}.x_nm")
+    validate_kicad_nm(pose.y_nm, f"{ref}.y_nm")
     return pose
 
 
@@ -36,9 +48,7 @@ def save_poses_json(path: str | Path, poses: Mapping[str, Pose]) -> Path:
             "y_mm": q.y_nm / NM,
             "ang_deg": float(q.ang_deg),
         }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
-    return path
+    return atomic_write_json(path, data, indent=2, sort_keys=True)
 
 
 def load_poses_json(path: str | Path) -> dict[str, Pose]:
@@ -56,11 +66,7 @@ def load_poses_json(path: str | Path) -> dict[str, Pose]:
 
 def _pcbnew():
     # Keep the JSON and in-memory APIs usable without the KiCad Python bindings.
-    import pcbnew as k
-
-    if not hasattr(k.SwigPyIterator, "next"):
-        k.SwigPyIterator.next = k.SwigPyIterator.__next__
-    return k
+    return pcbnew()
 
 
 def _footprints(board):
@@ -74,9 +80,26 @@ def _footprints(board):
 
 
 def _single(poly):
-    # SL01 has just one polygon slot per pad, fab and courtyard. Enclose
-    # disconnected islands conservatively rather than discarding any of them.
-    return poly if isinstance(poly, sh.Polygon) else poly.convex_hull
+    # SL01 has one polygon slot per pad, fab, and courtyard. Preserve interior
+    # holes on single polygons and try exact union before falling back to convex_hull
+    # only for genuinely disjoint islands.
+    if isinstance(poly, sh.Polygon):
+        return poly
+    if poly.is_empty:
+        return sh.Polygon()
+    if isinstance(poly, sh.GeometryCollection):
+        polys = [g for g in poly.geoms if isinstance(g, sh.Polygon) and not g.is_empty]
+        if len(polys) == 1:
+            return polys[0]
+        if not polys:
+            return sh.Polygon()
+        poly = sh.unary_union(polys)
+    if isinstance(poly, sh.Polygon):
+        return poly
+    merged = sh.unary_union(poly)
+    if isinstance(merged, sh.Polygon):
+        return merged
+    return merged.convex_hull
 
 
 def _body(k, fp, layer):
@@ -85,17 +108,19 @@ def _body(k, fp, layer):
     if not shapes.OutlineCount():
         return None
     shapes.Simplify()
-    # Fab is often an outline of strokes; its interior is occupied as well.
-    return sh.Polygon(_single(polygon(shapes)).exterior)
+    # Fab is often an outline of strokes; fill the body interior so component center is occupied.
+    geom = _single(shape_poly_set_to_shapely(shapes, unit="nm", fix_invalid=True))
+    return sh.Polygon(geom.exterior) if isinstance(geom, sh.Polygon) and not geom.is_empty else geom
 
 
 def _court(fp, layer, pads, fab):
     native = fp.GetCourtyard(layer)
     if native.OutlineCount():
-        return _single(polygon(native))
-    fallback = sh.union_all([fab, *(d.poly0 for d in pads)])
+        return _single(shape_poly_set_to_shapely(native, unit="nm", fix_invalid=True))
+    pieces = [g for g in (fab, *(d.poly0 for d in pads)) if g is not None and not g.is_empty]
+    fallback = sh.union_all(pieces) if pieces else sh.Polygon()
     if fallback.is_empty:
-        fallback = polygon(fp.GetBoundingHull())
+        fallback = shape_poly_set_to_shapely(fp.GetBoundingHull(), unit="nm", fix_invalid=True)
     return _single(fallback)
 
 
@@ -108,46 +133,21 @@ def _pads(k, fp, layer):
             geom = k.SHAPE_POLY_SET()
             d.TransformShapeToPolygon(geom, layer, 0, 250, k.ERROR_OUTSIDE)
             geom.Unfracture()  # Custom pads can encode a hole as a zero-width slit.
-            shape = _single(polygon(geom))
+            shape = _single(shape_poly_set_to_shapely(geom, unit="nm", fix_invalid=True))
         pads.append(PadSpec(d.GetNumber(), d.GetNetname(), pos.x, pos.y, shape, i))
     return pads
 
 
-_CRITICAL = re.compile(
-    r"(?:^|[^A-Z])(?:SW[AB]?|LX[AB]?|BST|BOOT(?:STRAP)?|ANT(?:ENNA)?|RF(?:IN|OUT)?|"
-    r"XTAL|OSC|DP|DM)(?![A-Z])|USB_?D"
-)
-_BUS = re.compile(r"VBUS|VBAT|VDD|VCC|3V3|5V|I2S|SPI|I2C|SDA|SCL|CLK|HP_|DAC|AMP|_[PN]$")
-
-
 def _net(name, pins, parts):
-    signal = name.rsplit("/", 1)[-1].upper()
-    roles = {parts[ref].role for ref, _ in pins}
-    local = 2 <= len(pins) <= 3 and "ic" in roles and not roles.isdisjoint({"cap", "inductor"})
-    if signal in {"GND", "AGND", "DGND", "PGND"}:
-        tier, weight = 3, 1.0
-    elif local or _CRITICAL.search(signal):
-        tier, weight = 1, 16.0
-    elif _BUS.search(signal):
-        tier, weight = 2, 10.0
-    else:
-        tier, weight = 3, 4.0
+    tier, weight = classify_net_tier(name, pins, parts)
+    if tier > 1:
+        # KiCad auto-generated nets wrap pin tokens as `Net-(U4-SW1)`.
+        match = _AUTO_NET_RE.match(name)
+        if match:
+            inner_tier, inner_weight = classify_net_tier(match.group(1), pins, parts)
+            if inner_tier < tier:
+                tier, weight = inner_tier, inner_weight
     return NetSpec(name, tier, weight, pins)
-
-
-def _role(ref):
-    prefix = ref.upper()
-    if prefix.startswith(("J", "P", "CON", "USB", "SW", "BTN")):
-        return "connector"
-    if prefix.startswith(("H", "MH", "TP", "FID")):
-        return "mounting"
-    if prefix.startswith(("U", "IC")):
-        return "ic"
-    if prefix.startswith("C"):
-        return "cap"
-    if prefix.startswith("L") and not prefix.startswith("LED"):
-        return "inductor"
-    return "passive"
 
 
 def _locked(fp):
@@ -156,20 +156,27 @@ def _locked(fp):
 
 def _drills(k, fp, face, gap_nm):
     for i, d in enumerate(fp.Pads()):
-        if d.GetDrillSize().x:
+        sz = d.GetDrillSize()
+        if sz.x > 0 or sz.y > 0:
             hole = k.SHAPE_POLY_SET()
             if not d.TransformHoleToPolygon(hole, 0, 250, k.ERROR_OUTSIDE):
                 raise ValueError(f"{fp.GetReference()}: cannot extract drill {i}")
-            yield ObstacleSpec(f"drill:{fp.GetReference()}:{i}", face, polygon(hole), gap_nm, "drill")
+            yield ObstacleSpec(
+                f"drill:{fp.GetReference()}:{i}",
+                face,
+                shape_poly_set_to_shapely(hole, unit="nm", fix_invalid=True),
+                gap_nm,
+                "drill",
+            )
 
 
 def load_kicad_board(
     pcb_path: str | Path,
     face: str = "F",
     *,
-    edge_inset_mm: float = 0.5,
-    gap_mm: float = 0.25,
-    copper_gap_mm: float = 0.15,
+    edge_inset_mm: float = DEFAULT_EDGE_INSET_NM / NM,
+    gap_mm: float = DEFAULT_GAP_NM / NM,
+    copper_gap_mm: float = DEFAULT_COPPER_GAP_NM / NM,
     fix_locked: bool = True,
     fix_connectors: bool = True,
     fix_mounting: bool = True,
@@ -184,74 +191,98 @@ def load_kicad_board(
     k = _pcbnew()
     path = Path(pcb_path).resolve(strict=True)
     board = k.LoadBoard(str(path))
-    if not allow_routed and board.GetTracks():
-        raise ValueError("routed or via-bearing board; pass allow_routed=True to inspect")
-    outlines = k.SHAPE_POLY_SET()
-    if not board.GetBoardPolygonOutlines(outlines, False):
-        raise ValueError("invalid Edge.Cuts")
-    edge = polygon(outlines)
-    allowed = edge.buffer(-edge_inset_mm * NM, join_style="mitre")
-    if allowed.is_empty:
-        allowed = edge
+    try:
+        has_tracks = bool(board.GetTracks())
+        has_filled_zones = any(not z.GetIsRuleArea() and z.IsFilled() for z in board.Zones())
+        if not allow_routed and (has_tracks or has_filled_zones):
+            raise ValueError("routed, via-bearing, or zone-filled board; pass allow_routed=True to inspect")
+        outlines = k.SHAPE_POLY_SET()
+        if not board.GetBoardPolygonOutlines(outlines, False):
+            raise ValueError("invalid Edge.Cuts")
+        edge = shape_poly_set_to_shapely(outlines, unit="nm", fix_invalid=True)
+        allowed = edge.buffer(-edge_inset_mm * NM, join_style="mitre")
+        if allowed.is_empty:
+            allowed = edge
 
-    cu, court_layer, fab_layer = (k.F_Cu, k.F_CrtYd, k.F_Fab) if face == "F" else (k.B_Cu, k.B_CrtYd, k.B_Fab)
-    parts = {}
-    obstacles = []
-    for i, zone in enumerate(board.Zones()):
-        if (
-            zone.GetIsRuleArea()
-            and zone.IsOnLayer(cu)
-            and (zone.GetDoNotAllowPads() or zone.GetDoNotAllowFootprints())
-        ):
-            obstacles.append(
-                ObstacleSpec(f"zone{i}:{zone.GetZoneName()}", face, polygon(zone.Outline()), 0, "rule")
+        cu, court_layer, fab_layer = (
+            (k.F_Cu, k.F_CrtYd, k.F_Fab) if face == "F" else (k.B_Cu, k.B_CrtYd, k.B_Fab)
+        )
+        parts = {}
+        obstacles = []
+        for i, zone in enumerate(board.Zones()):
+            if (
+                zone.GetIsRuleArea()
+                and zone.IsOnLayer(cu)
+                and (zone.GetDoNotAllowPads() or zone.GetDoNotAllowFootprints())
+            ):
+                obstacles.append(
+                    ObstacleSpec(
+                        f"zone{i}:{zone.GetZoneName()}",
+                        face,
+                        shape_poly_set_to_shapely(zone.Outline(), unit="nm", fix_invalid=True),
+                        0,
+                        "rule",
+                    )
+                )
+        pins = defaultdict(list)
+        for ref, fp in sorted(_footprints(board).items()):
+            side = "B" if fp.IsFlipped() else "F"
+            opposite = side != face
+            pad_count = len(fp.Pads())
+            # Classify by reference prefix without pad_count promotion so high-pin passive test
+            # footprints do not trigger mixed ic+passive local-loop promotion in slime.nets.
+            role = classify_part_role(ref)
+            fixed = (
+                opposite
+                or (fix_locked and _locked(fp))
+                or (fix_connectors and role == "connector")
+                or (fix_mounting and role == "mounting")
             )
-    pins = defaultdict(list)
-    for ref, fp in sorted(_footprints(board).items()):
-        side = "B" if fp.IsFlipped() else "F"
-        opposite = side != face
-        role = _role(ref)
-        fixed = (
-            opposite
-            or (fix_locked and _locked(fp))
-            or (fix_connectors and role == "connector")
-            or (fix_mounting and role == "mounting")
+            if fixed:
+                # Drills pass through the board even when their owner isn't an anchor.
+                obstacles.extend(_drills(k, fp, face, round(copper_gap_mm * NM)))
+            if opposite and (not include_opposite_anchors or pad_count < 3):
+                continue
+            pos = fp.GetPosition()
+            if opposite:
+                # Keep pin positions for attraction, but *no* same-face occupancy.
+                ref = "OPP_" + ref
+                pads, fab, court = _pads(k, fp, None), None, sh.Polygon()
+            else:
+                pads = _pads(k, fp, cu)
+                fab = _body(k, fp, fab_layer)
+                court = _court(fp, court_layer, pads, fab)
+            parts[ref] = PartSpec(
+                ref,
+                side,
+                fixed,
+                not fixed,
+                pos.x,
+                pos.y,
+                fp.GetOrientationDegrees(),
+                court,
+                pads,
+                len(pads) == 2,
+                role,
+                fab,
+            )
+            for pad in pads:
+                if pad.net and pad.num:
+                    pins[pad.net].append((ref, pad.num))
+        nets = [_net(name, list(dict.fromkeys(refs)), parts) for name, refs in sorted(pins.items())]
+        return BoardSpec(
+            path.stem,
+            face,
+            edge,
+            allowed,
+            parts,
+            obstacles,
+            nets,
+            round(gap_mm * NM),
+            round(copper_gap_mm * NM),
         )
-        if fixed:
-            # Drills pass through the board even when their owner isn't an anchor.
-            obstacles.extend(_drills(k, fp, face, round(copper_gap_mm * NM)))
-        if opposite and (not include_opposite_anchors or len(fp.Pads()) < 3):
-            continue
-        pos = fp.GetPosition()
-        if opposite:
-            # Keep pin positions for attraction, but *no* same-face occupancy.
-            ref = "OPP_" + ref
-            pads, fab, court = _pads(k, fp, None), None, sh.Polygon()
-        else:
-            pads = _pads(k, fp, cu)
-            fab = _body(k, fp, fab_layer)
-            court = _court(fp, court_layer, pads, fab)
-        parts[ref] = PartSpec(
-            ref,
-            side,
-            fixed,
-            not fixed,
-            pos.x,
-            pos.y,
-            fp.GetOrientationDegrees(),
-            court,
-            pads,
-            len(pads) == 2,
-            role,
-            fab,
-        )
-        for pad in pads:
-            if pad.net and pad.num:
-                pins[pad.net].append((ref, pad.num))
-    nets = [_net(name, list(dict.fromkeys(refs)), parts) for name, refs in sorted(pins.items())]
-    return BoardSpec(
-        path.stem, face, edge, allowed, parts, obstacles, nets, round(gap_mm * NM), round(copper_gap_mm * NM)
-    )
+    finally:
+        del board
 
 
 def apply_poses_to_kicad(
@@ -289,24 +320,28 @@ def apply_poses_to_kicad(
             fps[ref].SetOrientationDegrees(q.ang_deg)
         if not k.SaveBoard(str(work), board, True):
             raise RuntimeError(f"KiCad could not save {dst}")
+        # Release the writer SWIG BOARD before loading the verification instance.
+        del fps, board
+
         reloaded = k.LoadBoard(str(work))
-        actual = _footprints(reloaded)
-        if actual.keys() != expected.keys():
-            raise RuntimeError("KiCad reload changed footprint references")
-        for ref, q in expected.items():
-            fp = actual[ref]
-            p = fp.GetPosition()
-            if (
-                abs(p.x - q.x_nm) > 1
-                or abs(p.y - q.y_nm) > 1
-                or abs(math.remainder(fp.GetOrientationDegrees() - q.ang_deg, 360)) > 1e-6
-            ):
-                raise RuntimeError(f"KiCad reload pose mismatch: {ref}")
+        try:
+            actual = _footprints(reloaded)
+            if actual.keys() != expected.keys():
+                raise RuntimeError("KiCad reload changed footprint references")
+            for ref, q in expected.items():
+                fp = actual[ref]
+                p = fp.GetPosition()
+                if (
+                    abs(p.x - q.x_nm) > 1
+                    or abs(p.y - q.y_nm) > 1
+                    or abs(math.remainder(fp.GetOrientationDegrees() - q.ang_deg, 360)) > 1e-6
+                ):
+                    raise RuntimeError(f"KiCad reload pose mismatch: {ref}")
+            del actual
+        finally:
+            del reloaded
+
         if copy_project_files and src.parent != dst.parent.resolve():
-            for suffix in (".kicad_pro", ".kicad_dru"):
-                sibling = src.with_suffix(suffix)
-                if sibling.is_file():
-                    shutil.copy2(sibling, work.with_suffix(suffix))
-                    work.with_suffix(suffix).replace(dst.with_suffix(suffix))
+            copy_kicad_sidecars(src, dst.parent, dst_stem=dst.stem, copy_pcb=False)
         work.replace(dst)
     return dst

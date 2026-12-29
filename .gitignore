@@ -3,6 +3,9 @@
 .ruff_cache/
 __pycache__/
 *.pyc
+build/
+dist/
+*.egg-info/
 bin/
 private/
 data/
@@ -11,8 +14,11 @@ data/
 *.kicad_pro
 *.so
 *.o
+*.d
 *.new
-slime/cpp/slime_server*
-slime/cpp/physarum_cuda.o
+slime/cpp/slime_server
 slime/cpp/*.pid
 slime/cpp/*.log
+slime/cpp/test_geom_router
+slime/cpp/test_prep
+slime/cpp/test_solver

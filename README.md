@@ -83,23 +83,43 @@ We placed and routed a 54 mm 2-layer audio and ESP32 pendant end to end with `sl
 You need Python 3.11 or later, KiCad 10 (`kicad-cli` and `pcbnew`), `numpy`, `scipy`, `shapely`, and a C/C++20 compiler (`g++`, `clang`, or `zig cc`).
 
 ```bash
-# Create venv inheriting system KiCad pcbnew bindings
+# Create venv inheriting system KiCad pcbnew bindings and install slime (pyproject.toml)
 uv venv --system-site-packages --python /usr/bin/python3 .venv
-uv pip install --python .venv/bin/python -r requirements.txt
+uv pip install --python .venv/bin/python -e .
+# Or with standard pip:
+# .venv/bin/pip install -e .
 
-# Build native C++20 shared library (and optional CUDA slime_server if nvcc is installed)
-make -C slime/cpp all
+# Build native C++20 shared library (plus optional CUDA slime_server) and run C++ tests
+make -C slime/cpp all test
 
 # Place an unrouted KiCad 10 board
-.venv/bin/python -B -m slime plan board.kicad_pcb -o /tmp/slime-plan --angle-mode octilinear
+slime plan board.kicad_pcb -o /tmp/slime-plan --angle-mode octilinear
 
 # Route a KiCad 10 board with Physarum guidance + pure 0/45/90 straightening + KiCad DRC
-.venv/bin/python -B -m slime route board.kicad_pcb -o /tmp/slime-route
+slime route board.kicad_pcb -o /tmp/slime-route
 
-# Run unit test suites
-.venv/bin/python -B -m slime selftest
+# Run Python unit test suites
+slime selftest
 .venv/bin/python -B -m slime.route selftest
 ```
+
+## Drop-in compatibility & KiCad 10/11 plugin
+
+Install `slime-pcb` (`pip install -e .`) to expose `slime` and `slime-freerouting` alongside existing KiCad and autorouter toolchains.
+
+- **`slime-freerouting` / `slime freerouting`** — Drop-in Freerouting CLI shim supporting Specctra `.dsn`/`.ses`, `-de`, `-do`, `-inc`, `-mp`, `-drc`, and `--router.result_json`.
+  ```bash
+  slime-freerouting -de board.dsn -do board.ses -mp 25 -drc drc.json --router.result_json result.json
+  ```
+- **`slime serve`** — Runs a local HTTP server (`--host 127.0.0.1 --port 37864` by default) implementing the Freerouting REST API v1 (`/v1/*`), `tscircuit` `/autorouting/*` `SimpleRouteJson` endpoints, and MCP JSON-RPC at `POST /v1/mcp`.
+  ```bash
+  slime serve --host 127.0.0.1 --port 37864
+  ```
+- **`slime daemon`** — Runs a bidirectional UTF-8 NDJSON stdio daemon for headless integration, progress streaming, and cooperative cancellation.
+- **`integrations/kicad/`** — Pure-IPC KiCad 9/10/11 plugin (`kicad-python` / `kipy`, install optional extra `.[ipc]`). Build and validate the PCM v2 package with:
+  ```bash
+  python3 integrations/kicad/build_pcm_zip.py
+  ```
 
 ## Optional network offload (compute & 3D rendering)
 

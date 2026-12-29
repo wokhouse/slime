@@ -1,5 +1,6 @@
 // Reusable dynamic multi-layer, multi-width negotiated PCB routing kernel.
-// Compiled with: zig cc -O3 -shared -fPIC -o libroute.so kernel.c -lm
+// Compiled with: zig cc -O3 -shared -fPIC -o libslime_route.so kernel.c -lm
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -41,21 +42,64 @@ typedef struct {
     int own_via_r2;           // squared cell radius for same-net via spacing
 } Router;
 
+static inline int mul_int_overflow(int a, int b, int *out) {
+    if (a < 0 || b < 0) return 1;
+    if (a == 0 || b == 0) {
+        *out = 0;
+        return 0;
+    }
+    if (a > INT_MAX / b) return 1;
+    *out = a * b;
+    return 0;
+}
+
+static inline int mul_size_overflow(size_t a, size_t b, size_t *out) {
+    if (a == 0 || b == 0) {
+        *out = 0;
+        return 0;
+    }
+    if (a > SIZE_MAX / b) return 1;
+    *out = a * b;
+    return 0;
+}
+
+static inline void sat_add_i16(int16_t *cell, int sign) {
+    int v = (int)(*cell) + sign;
+    if (v > INT16_MAX) v = INT16_MAX;
+    else if (v < INT16_MIN) v = INT16_MIN;
+    *cell = (int16_t)v;
+}
+
 static inline int is_blocked_track(const Router *rt, int net, int w, int p) {
-    int16_t v = rt->fixed[(size_t)w * rt->M + p];
+    int16_t v = rt->fixed[(size_t)w * (size_t)rt->M + (size_t)p];
     return v != 0 && v != net;
 }
 
 static inline int is_blocked_via(const Router *rt, int net, int u) {
-    int16_t v = rt->fixed[(size_t)rt->K * rt->M + u];
+    int16_t v = rt->fixed[(size_t)rt->K * (size_t)rt->M + (size_t)u];
     return v != 0 && v != net;
 }
 
-static void heap_push(Router *rt, int p, float g, float f) {
+static int next_stamp(Router *rt) {
+    if (rt->stamp >= INT_MAX - 1) {
+        memset(rt->seen, 0, (size_t)rt->M * sizeof(int));
+        memset(rt->done, 0, (size_t)rt->M * sizeof(int));
+        memset(rt->via_block, 0, (size_t)rt->N * sizeof(int));
+        rt->stamp = 1;
+    } else {
+        rt->stamp++;
+    }
+    return rt->stamp;
+}
+
+static int heap_push(Router *rt, int p, float g, float f) {
     if (rt->heap_len + 2 >= rt->heap_cap) {
+        if (rt->heap_cap > INT_MAX / 2) return -1;
         int ncap = rt->heap_cap * 2;
-        Entry *nh = (Entry *)realloc(rt->heap, (size_t)ncap * sizeof(Entry));
-        if (!nh) return;
+        size_t nbytes = 0;
+        if (mul_size_overflow((size_t)ncap, sizeof(Entry), &nbytes)) return -1;
+        Entry *nh = (Entry *)realloc(rt->heap, nbytes);
+        if (!nh) return -1;
         rt->heap = nh;
         rt->heap_cap = ncap;
     }
@@ -67,6 +111,7 @@ static void heap_push(Router *rt, int p, float g, float f) {
     rt->heap[i].p = p;
     rt->heap[i].g = g;
     rt->heap[i].f = f;
+    return 0;
 }
 
 static inline Entry heap_pop(Router *rt) {
@@ -84,90 +129,14 @@ static inline Entry heap_pop(Router *rt) {
     return top;
 }
 
-Router *rt_create(
-    int W, int H, int L, int K,
-    int step_um, int clearance_um,
-    const int *width_um,
-    int via_od_um, int via_clearance_um, int via_drill_um, int hole_to_hole_um,
-    int16_t *fixed_base
-) {
-    Router *rt = (Router *)calloc(1, sizeof(Router));
-    if (!rt) return NULL;
-    rt->W = W;
-    rt->H = H;
-    rt->L = L;
-    rt->K = K;
-    rt->N = W * H;
-    rt->M = L * rt->N;
-    rt->step_um = step_um;
-    rt->max_w_classes = K + 1;
-    rt->fixed = fixed_base;
-
-    size_t tot_occ = (size_t)(K + 1) * rt->M;
-    rt->occ = (int16_t *)calloc(tot_occ, sizeof(int16_t));
-    rt->hist = (float *)calloc((size_t)rt->M, sizeof(float));
-    rt->vhist = (float *)calloc((size_t)rt->N, sizeof(float));
-    rt->seen = (int *)calloc((size_t)rt->M, sizeof(int));
-    rt->done = (int *)calloc((size_t)rt->M, sizeof(int));
-    rt->parent = (int *)calloc((size_t)rt->M, sizeof(int));
-    rt->which = (int *)calloc((size_t)rt->M, sizeof(int));
-    rt->cost = (float *)calloc((size_t)rt->M, sizeof(float));
-    rt->via_block = (int *)calloc((size_t)rt->N, sizeof(int));
-    rt->heap_cap = rt->M * 2 + 4096;
-    rt->heap = (Entry *)malloc((size_t)rt->heap_cap * sizeof(Entry));
-
-    int C = K + 1;
-    rt->deltas = (Offset **)calloc((size_t)(C * C), sizeof(Offset *));
-    rt->delta_n = (int *)calloc((size_t)(C * C), sizeof(int));
-
-    int *dia = (int *)malloc((size_t)C * sizeof(int));
-    for (int i = 0; i < K; i++) dia[i] = width_um[i];
-    dia[K] = via_od_um;
-
-    int via_self_um = via_od_um + via_clearance_um;
-    int drill_self_um = via_drill_um + hole_to_hole_um;
-    if (drill_self_um > via_self_um) via_self_um = drill_self_um;
-    float own_r = ((float)(via_self_um + 10)) / (float)step_um;
-    rt->own_via_r2 = (int)ceilf(own_r * own_r);
-
-    for (int a = 0; a < C; a++) {
-        for (int b = 0; b < C; b++) {
-            int d_um;
-            if (a == K && b == K) {
-                d_um = via_self_um + 16;
-            } else if (a == K || b == K) {
-                d_um = via_clearance_um + (dia[a] + dia[b]) / 2 + 16;
-            } else {
-                d_um = clearance_um + (dia[a] + dia[b]) / 2 + 16;
-            }
-            int rad = (d_um + step_um - 1) / step_um;
-            int cap = (2 * rad + 1) * (2 * rad + 1);
-            Offset *arr = (Offset *)malloc((size_t)cap * sizeof(Offset));
-            int cnt = 0;
-            long long d2_lim = (long long)d_um * (long long)d_um;
-            long long step2 = (long long)step_um * (long long)step_um;
-            for (int dy = -rad; dy <= rad; dy++) {
-                for (int dx = -rad; dx <= rad; dx++) {
-                    if (step2 * ((long long)dx * dx + (long long)dy * dy) < d2_lim) {
-                        arr[cnt].dx = dx;
-                        arr[cnt].dy = dy;
-                        cnt++;
-                    }
-                }
-            }
-            rt->deltas[a * C + b] = arr;
-            rt->delta_n[a * C + b] = cnt;
-        }
-    }
-    free(dia);
-    return rt;
-}
-
 void rt_free(Router *rt) {
     if (!rt) return;
     int C = rt->max_w_classes;
-    if (rt->deltas) {
-        for (int i = 0; i < C * C; i++) free(rt->deltas[i]);
+    if (rt->deltas && C > 0) {
+        int cc = 0;
+        if (!mul_int_overflow(C, C, &cc)) {
+            for (int i = 0; i < cc; i++) free(rt->deltas[i]);
+        }
         free(rt->deltas);
     }
     free(rt->delta_n);
@@ -184,22 +153,182 @@ void rt_free(Router *rt) {
     free(rt);
 }
 
+Router *rt_create(
+    int W, int H, int L, int K,
+    int step_um, int clearance_um,
+    const int *width_um,
+    int via_od_um, int via_clearance_um, int via_drill_um, int hole_to_hole_um,
+    int16_t *fixed_base
+) {
+    if (W <= 0 || H <= 0 || L <= 0 || L > 31 || K <= 0 || K > 1024 || step_um <= 0) return NULL;
+    if (clearance_um < 0 || via_od_um <= 0 || via_clearance_um < 0 || via_drill_um < 0 || hole_to_hole_um < 0) return NULL;
+    if (!width_um || !fixed_base) return NULL;
+    for (int i = 0; i < K; i++) {
+        if (width_um[i] <= 0) return NULL;
+    }
+
+    int N = 0, M = 0;
+    if (mul_int_overflow(W, H, &N) || N <= 0) return NULL;
+    if (mul_int_overflow(L, N, &M) || M <= 0) return NULL;
+
+    int C = K + 1;
+    int CC = 0;
+    if (mul_int_overflow(C, C, &CC) || CC <= 0) return NULL;
+
+    size_t tot_occ = 0;
+    if (mul_size_overflow((size_t)C, (size_t)M, &tot_occ)) return NULL;
+    size_t occ_bytes = 0;
+    if (mul_size_overflow(tot_occ, sizeof(int16_t), &occ_bytes)) return NULL;
+    (void)occ_bytes;
+
+    if (M > (INT_MAX - 4096) / 2) return NULL;
+    int heap_cap = M * 2 + 4096;
+    size_t heap_bytes = 0;
+    if (mul_size_overflow((size_t)heap_cap, sizeof(Entry), &heap_bytes)) return NULL;
+
+    Router *rt = (Router *)calloc(1, sizeof(Router));
+    if (!rt) return NULL;
+    rt->W = W;
+    rt->H = H;
+    rt->L = L;
+    rt->K = K;
+    rt->N = N;
+    rt->M = M;
+    rt->step_um = step_um;
+    rt->max_w_classes = C;
+    rt->fixed = fixed_base;
+    rt->heap_cap = heap_cap;
+
+    rt->occ = (int16_t *)calloc(tot_occ, sizeof(int16_t));
+    rt->hist = (float *)calloc((size_t)M, sizeof(float));
+    rt->vhist = (float *)calloc((size_t)N, sizeof(float));
+    rt->seen = (int *)calloc((size_t)M, sizeof(int));
+    rt->done = (int *)calloc((size_t)M, sizeof(int));
+    rt->parent = (int *)calloc((size_t)M, sizeof(int));
+    rt->which = (int *)calloc((size_t)M, sizeof(int));
+    rt->cost = (float *)calloc((size_t)M, sizeof(float));
+    rt->via_block = (int *)calloc((size_t)N, sizeof(int));
+    rt->heap = (Entry *)malloc(heap_bytes);
+    rt->deltas = (Offset **)calloc((size_t)CC, sizeof(Offset *));
+    rt->delta_n = (int *)calloc((size_t)CC, sizeof(int));
+
+    if (!rt->occ || !rt->hist || !rt->vhist || !rt->seen || !rt->done ||
+        !rt->parent || !rt->which || !rt->cost || !rt->via_block ||
+        !rt->heap || !rt->deltas || !rt->delta_n) {
+        rt_free(rt);
+        return NULL;
+    }
+
+    int *dia = (int *)malloc((size_t)C * sizeof(int));
+    if (!dia) {
+        rt_free(rt);
+        return NULL;
+    }
+    for (int i = 0; i < K; i++) dia[i] = width_um[i];
+    dia[K] = via_od_um;
+
+    long long via_self_ll = (long long)via_od_um + (long long)via_clearance_um;
+    long long drill_self_ll = (long long)via_drill_um + (long long)hole_to_hole_um;
+    if (drill_self_ll > via_self_ll) via_self_ll = drill_self_ll;
+    if (via_self_ll > INT_MAX - 16) {
+        free(dia);
+        rt_free(rt);
+        return NULL;
+    }
+    int via_self_um = (int)via_self_ll;
+
+    double own_r = ((double)via_self_um + 10.0) / (double)step_um;
+    double own_r2_d = ceil(own_r * own_r);
+    if (!isfinite(own_r2_d) || own_r2_d < 0.0 || own_r2_d > (double)(INT_MAX / 2)) {
+        free(dia);
+        rt_free(rt);
+        return NULL;
+    }
+    rt->own_via_r2 = (int)own_r2_d;
+
+    for (int a = 0; a < C; a++) {
+        for (int b = 0; b < C; b++) {
+            long long d_ll;
+            if (a == K && b == K) {
+                d_ll = (long long)via_self_um + 16LL;
+            } else if (a == K || b == K) {
+                d_ll = (long long)via_clearance_um + ((long long)dia[a] + (long long)dia[b]) / 2LL + 16LL;
+            } else {
+                d_ll = (long long)clearance_um + ((long long)dia[a] + (long long)dia[b]) / 2LL + 16LL;
+            }
+            if (d_ll < 0 || d_ll > INT_MAX - step_um) {
+                free(dia);
+                rt_free(rt);
+                return NULL;
+            }
+            int d_um = (int)d_ll;
+            int rad = (d_um + step_um - 1) / step_um;
+            if (rad < 0 || rad > (INT_MAX - 1) / 2) {
+                free(dia);
+                rt_free(rt);
+                return NULL;
+            }
+            int span = 2 * rad + 1;
+            int cap = 0;
+            if (mul_int_overflow(span, span, &cap) || cap <= 0) {
+                free(dia);
+                rt_free(rt);
+                return NULL;
+            }
+            size_t arr_bytes = 0;
+            if (mul_size_overflow((size_t)cap, sizeof(Offset), &arr_bytes)) {
+                free(dia);
+                rt_free(rt);
+                return NULL;
+            }
+            Offset *arr = (Offset *)malloc(arr_bytes);
+            if (!arr) {
+                free(dia);
+                rt_free(rt);
+                return NULL;
+            }
+            int cnt = 0;
+            long long d2_lim = (long long)d_um * (long long)d_um;
+            long long step2 = (long long)step_um * (long long)step_um;
+            for (int dy = -rad; dy <= rad; dy++) {
+                long long dy2 = (long long)dy * (long long)dy;
+                for (int dx = -rad; dx <= rad; dx++) {
+                    long long dist2 = dy2 + (long long)dx * (long long)dx;
+                    if (dist2 == 0 || (step2 > 0 && dist2 <= LLONG_MAX / step2 && step2 * dist2 < d2_lim)) {
+                        arr[cnt].dx = dx;
+                        arr[cnt].dy = dy;
+                        cnt++;
+                    }
+                }
+            }
+            rt->deltas[a * C + b] = arr;
+            rt->delta_n[a * C + b] = cnt;
+        }
+    }
+    free(dia);
+    return rt;
+}
+
 void rt_clear_history(Router *rt) {
+    if (!rt) return;
     memset(rt->hist, 0, (size_t)rt->M * sizeof(float));
     memset(rt->vhist, 0, (size_t)rt->N * sizeof(float));
 }
 
 void rt_decay(Router *rt, float factor) {
+    if (!rt) return;
     for (int i = 0; i < rt->M; i++) rt->hist[i] *= factor;
     for (int i = 0; i < rt->N; i++) rt->vhist[i] *= factor;
 }
 
 void rt_paint(Router *rt, const int *nodes, const int *widths, int size, int sign) {
+    if (!rt || !nodes || !widths || size <= 0) return;
     int W = rt->W, H = rt->H, L = rt->L, K = rt->K, N = rt->N, M = rt->M, C = K + 1;
     for (int i = 0; i < size; i++) {
         int a = widths[i];
         int p = nodes[i];
         if (a < 0 || a > K) continue;
+        if (p < 0 || p >= M) continue;
         int lay = (a == K) ? 0 : (p / N);
         int u = p % N;
         int ux = u % W;
@@ -207,13 +336,13 @@ void rt_paint(Router *rt, const int *nodes, const int *widths, int size, int sig
         for (int b = 0; b < C; b++) {
             int cnt = rt->delta_n[a * C + b];
             const Offset *offs = rt->deltas[a * C + b];
-            int16_t *occ_b = rt->occ + (size_t)b * M;
+            int16_t *occ_b = rt->occ + (size_t)b * (size_t)M;
             if (b == K) {
                 // Painting into the plane-wide via occupancy map (layer 0 slot of class K)
                 for (int t = 0; t < cnt; t++) {
                     int nx = ux + offs[t].dx, ny = uy + offs[t].dy;
                     if ((unsigned)nx < (unsigned)W && (unsigned)ny < (unsigned)H) {
-                        occ_b[ny * W + nx] += (int16_t)sign;
+                        sat_add_i16(&occ_b[ny * W + nx], sign);
                     }
                 }
             } else if (a == K) {
@@ -223,17 +352,17 @@ void rt_paint(Router *rt, const int *nodes, const int *widths, int size, int sig
                     if ((unsigned)nx < (unsigned)W && (unsigned)ny < (unsigned)H) {
                         int base_u = ny * W + nx;
                         for (int l = 0; l < L; l++) {
-                            occ_b[l * N + base_u] += (int16_t)sign;
+                            sat_add_i16(&occ_b[l * N + base_u], sign);
                         }
                     }
                 }
             } else {
                 // Track on layer `lay` blocks track class `b` on same layer `lay`
-                int16_t *occ_bl = occ_b + lay * N;
+                int16_t *occ_bl = occ_b + (size_t)lay * (size_t)N;
                 for (int t = 0; t < cnt; t++) {
                     int nx = ux + offs[t].dx, ny = uy + offs[t].dy;
                     if ((unsigned)nx < (unsigned)W && (unsigned)ny < (unsigned)H) {
-                        occ_bl[ny * W + nx] += (int16_t)sign;
+                        sat_add_i16(&occ_bl[ny * W + nx], sign);
                     }
                 }
             }
@@ -242,13 +371,15 @@ void rt_paint(Router *rt, const int *nodes, const int *widths, int size, int sig
 }
 
 int rt_conflicts(Router *rt, const int *nodes, const int *widths, int size, float add_hist) {
+    if (!rt || !nodes || !widths || size <= 0) return 0;
     int W = rt->W, H = rt->H, L = rt->L, K = rt->K, N = rt->N, M = rt->M;
     int count = 0;
     for (int i = 0; i < size; i++) {
         int a = widths[i];
         int p = nodes[i];
+        if (a < 0 || a > K || p < 0 || p >= M) continue;
         int idx = (a == K) ? (p % N) : p;
-        if (rt->occ[(size_t)a * M + idx] <= 0) continue;
+        if (rt->occ[(size_t)a * (size_t)M + (size_t)idx] <= 0) continue;
         count++;
         if (add_hist > 0.0f) {
             int lay = (a == K) ? 0 : (p / N);
@@ -278,9 +409,10 @@ int rt_conflicts(Router *rt, const int *nodes, const int *widths, int size, floa
 }
 
 void rt_available(const Router *rt, int net, int w, uint8_t *ok_out) {
+    if (!rt || !ok_out || w < 0 || w > rt->K) return;
     int count = (w == rt->K) ? rt->N : rt->M;
-    const int16_t *fx = rt->fixed + (size_t)w * rt->M;
-    const int16_t *oc = rt->occ + (size_t)w * rt->M;
+    const int16_t *fx = rt->fixed + (size_t)w * (size_t)rt->M;
+    const int16_t *oc = rt->occ + (size_t)w * (size_t)rt->M;
     for (int p = 0; p < count; p++) {
         ok_out[p] = ((fx[p] == 0 || fx[p] == net) && oc[p] == 0) ? 1 : 0;
     }
@@ -301,7 +433,7 @@ int rt_route_branch(
     const int *starts, int n_starts,
     int target,
     int base_w, int wide_w,
-    int layer_mask,
+    uint32_t layer_mask,
     float present,
     const float *layer_costs,
     float turn_cost,
@@ -311,10 +443,17 @@ int rt_route_branch(
     const float *phys_cost,
     int *out_nodes, int *out_widths, int max_out
 ) {
+    if (!rt || !layer_costs || !out_nodes || !out_widths || max_out <= 0) return -1;
+    if (n_starts < 0 || (n_starts > 0 && !starts)) return -1;
+    if (n_own_vias < 0 || (n_own_vias > 0 && !own_vias)) return -1;
+
     int W = rt->W, H = rt->H, L = rt->L, K = rt->K, N = rt->N, M = rt->M;
+    if (base_w < 0 || base_w >= K || wide_w < 0 || wide_w >= K) return -1;
+    if (target < 0 || target >= M) return -1;
+    if (L > 31) return -1;
+
     int strict = (present > 9999.0f);
-    rt->stamp++;
-    int st = rt->stamp;
+    int st = next_stamp(rt);
     rt->heap_len = 0;
 
     int tu = target % N;
@@ -324,28 +463,30 @@ int rt_route_branch(
     // Stamp own-via exclusion zones so a single net does not violate hole-to-hole with itself
     int vr = (int)ceilf(sqrtf((float)rt->own_via_r2));
     for (int i = 0; i < n_own_vias; i++) {
-        int vu = own_vias[i] % N;
+        int ov = own_vias[i];
+        if (ov < 0 || ov >= M) continue;
+        int vu = ov % N;
         int vx = vu % W, vy = vu / W;
         for (int dy = -vr; dy <= vr; dy++) {
             int ny = vy + dy;
             if ((unsigned)ny >= (unsigned)H) continue;
             for (int dx = -vr; dx <= vr; dx++) {
-                if (dx * dx + dy * dy >= rt->own_via_r2) continue;
+                if ((long long)dx * dx + (long long)dy * dy >= rt->own_via_r2) continue;
                 int nx = vx + dx;
                 if ((unsigned)nx < (unsigned)W) rt->via_block[ny * W + nx] = st;
             }
         }
     }
 
-    const int16_t *occ_base = rt->occ + (size_t)base_w * M;
-    const int16_t *occ_wide = rt->occ + (size_t)wide_w * M;
-    const int16_t *occ_via = rt->occ + (size_t)K * M;
+    const int16_t *occ_base = rt->occ + (size_t)base_w * (size_t)M;
+    const int16_t *occ_wide = rt->occ + (size_t)wide_w * (size_t)M;
+    const int16_t *occ_via = rt->occ + (size_t)K * (size_t)M;
 
     for (int i = 0; i < n_starts; i++) {
         int p = starts[i];
         if (p < 0 || p >= M) continue;
         int pl = p / N;
-        if (!((layer_mask >> pl) & 1)) continue;
+        if (!((layer_mask >> pl) & 1u)) continue;
         if (rt->seen[p] == st) continue;
         if (is_blocked_track(rt, net, base_w, p)) continue;
         if (strict && occ_base[p] > 0) continue;
@@ -355,7 +496,7 @@ int rt_route_branch(
         rt->cost[p] = 0.0f;
         rt->parent[p] = -1;
         rt->which[p] = (wide_w != base_w && !is_blocked_track(rt, net, wide_w, p) && occ_wide[p] == 0) ? wide_w : base_w;
-        heap_push(rt, p, 0.0f, h * hf);
+        if (heap_push(rt, p, 0.0f, h * hf) != 0) return -1;
     }
 
     while (rt->heap_len > 0) {
@@ -411,7 +552,7 @@ int rt_route_branch(
                 rt->parent[q] = p;
                 rt->which[q] = w_pick;
                 float h = octilinear_h(nx, ny, tx, ty) + (pl != t_lay ? via_cost * 0.5f : 0.0f);
-                heap_push(rt, q, g, g + hf * h);
+                if (heap_push(rt, q, g, g + hf * h) != 0) return -1;
             }
         }
 
@@ -422,7 +563,7 @@ int rt_route_branch(
         if (vclash && strict) continue;
         float vg_base = e.g + via_cost + rt->vhist[pu] * 2.5f + (vclash ? present * 4.5f : 0.0f);
         for (int nl = 0; nl < L; nl++) {
-            if (nl == pl || !((layer_mask >> nl) & 1)) continue;
+            if (nl == pl || !((layer_mask >> nl) & 1u)) continue;
             int q = nl * N + pu;
             if (rt->done[q] == st || is_blocked_track(rt, net, base_w, q)) continue;
             if (strict && occ_base[q] > 0) continue;
@@ -433,7 +574,7 @@ int rt_route_branch(
                 rt->parent[q] = p;
                 rt->which[q] = base_w;
                 float h = octilinear_h(px, py, tx, ty) + (nl != t_lay ? via_cost * 0.5f : 0.0f);
-                heap_push(rt, q, g, g + hf * h);
+                if (heap_push(rt, q, g, g + hf * h) != 0) return -1;
             }
         }
     }
@@ -457,10 +598,14 @@ int rt_route_plane_drop(
     int *out_nodes, int *out_widths, int max_out,
     int *out_via_u
 ) {
+    if (!rt || !layer_costs || !out_nodes || !out_widths || !out_via_u || max_out <= 0) return -1;
+    if (n_own_vias < 0 || (n_own_vias > 0 && !own_vias)) return -1;
+
     int W = rt->W, H = rt->H, K = rt->K, N = rt->N, M = rt->M;
+    if (base_w < 0 || base_w >= K) return -1;
+
     int strict = (present > 9999.0f);
-    rt->stamp++;
-    int st = rt->stamp;
+    int st = next_stamp(rt);
     rt->heap_len = 0;
     *out_via_u = -1;
 
@@ -470,27 +615,29 @@ int rt_route_plane_drop(
 
     int vr = (int)ceilf(sqrtf((float)rt->own_via_r2));
     for (int i = 0; i < n_own_vias; i++) {
-        int vu = own_vias[i] % N;
+        int ov = own_vias[i];
+        if (ov < 0 || ov >= M) continue;
+        int vu = ov % N;
         int vx = vu % W, vy = vu / W;
         for (int dy = -vr; dy <= vr; dy++) {
             int ny = vy + dy;
             if ((unsigned)ny >= (unsigned)H) continue;
             for (int dx = -vr; dx <= vr; dx++) {
-                if (dx * dx + dy * dy >= rt->own_via_r2) continue;
+                if ((long long)dx * dx + (long long)dy * dy >= rt->own_via_r2) continue;
                 int nx = vx + dx;
                 if ((unsigned)nx < (unsigned)W) rt->via_block[ny * W + nx] = st;
             }
         }
     }
 
-    const int16_t *occ_base = rt->occ + (size_t)base_w * M;
-    const int16_t *occ_via = rt->occ + (size_t)K * M;
+    const int16_t *occ_base = rt->occ + (size_t)base_w * (size_t)M;
+    const int16_t *occ_via = rt->occ + (size_t)K * (size_t)M;
 
     rt->seen[start] = st;
     rt->cost[start] = 0.0f;
     rt->parent[start] = -1;
     rt->which[start] = base_w;
-    heap_push(rt, start, 0.0f, 0.0f);
+    if (heap_push(rt, start, 0.0f, 0.0f) != 0) return -1;
 
     float best_score = 1e30f;
     int best_at = -1;
@@ -541,7 +688,7 @@ int rt_route_plane_drop(
                 rt->seen[q] = st;
                 rt->parent[q] = p;
                 rt->which[q] = base_w;
-                heap_push(rt, q, g, g);
+                if (heap_push(rt, q, g, g) != 0) return -1;
             }
         }
     }

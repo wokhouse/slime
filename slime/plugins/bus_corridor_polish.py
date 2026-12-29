@@ -1,21 +1,27 @@
 """One bounded repair of difficult native Slime branches."""
 from dataclasses import replace
-from math import ceil
+from math import ceil, isfinite
 
 from slime import engine
-from slime.overrides import _branch_refs
+from slime.config import branch_refs
 
 NAME = 'bus_corridor_polish'
 DESCRIPTION = 'Try one incremental repair of blocked, overlapping or circuitous branches.'
+_MAX_DIRTY_PARTS = 6
 
 
 def rank_key(spec, result):
     """Match rank_of in cpp/slime_solver.cpp, including the 5% detour bands."""
     s = result.route_summary
     ratio = s.worst_detour_ratio
-    band = 0 if ratio <= 1.15 else ceil((min(ratio, 100.) - 1.15) / .05)
+    if not isfinite(ratio):
+        ratio_cmp = float('inf') if ratio != float('-inf') else float('-inf')
+        band = ceil((100. - 1.15) / .05) if ratio_cmp > 0 else 0
+    else:
+        ratio_cmp = ratio
+        band = 0 if ratio <= 1.15 else ceil((min(ratio, 100.) - 1.15) / .05)
     return (not result.hard_ok, s.unroutable_count, s.overlap_cells, band,
-            s.total_vias, result.crossings, result.total_wl_mm, ratio)
+            s.total_vias, result.crossings, result.total_wl_mm, ratio_cmp)
 
 
 def _targets(spec, summary, allowed):
@@ -27,16 +33,16 @@ def _targets(spec, summary, allowed):
         if branch.found and not summary.overlap_cells and branch.detour_ratio <= 1.25:
             continue
         # Decode SL01 insertion IDs and named branches exactly as diagnostics do.
-        for ref in sorted(_branch_refs(spec, branch.branch_id)):
+        for ref in sorted(branch_refs(spec, branch.branch_id)):
             if not spec.parts[ref].fixed and (not allowed or ref in allowed):
                 dirty[ref] = None
-                if len(dirty) == 6:
+                if len(dirty) == _MAX_DIRTY_PARTS:
                     return tuple(dirty)
     return tuple(dirty)
 
 
 def post_solve(spec, result, ctx):
-    config = ctx.config or engine.SlimeConfig(remote_url='local')
+    config = ctx.config or engine.SlimeConfig()
     dirty = _targets(spec, result.route_summary, config.dirty_parts)
     if not dirty:
         return result

@@ -19,10 +19,27 @@ from slime.test_onion import make_two_onion_board
 
 class RenderUnitTests(unittest.TestCase):
     def test_preset_fingerprint_hashes_installed_catalog(self):
-        fp = preset_fingerprint()
-        self.assertEqual(len(fp["launcher"]), 64)
-        self.assertIn("catalog.py", fp["assets"])
-        self.assertIn("quarter-face.png", fp["assets"])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            launcher = root / "pcb-catalog"
+            assets = root / "assets"
+            transport = root / "sexyrendr-pair"
+            assets.mkdir()
+            launcher.write_text("#!/bin/sh\necho ok\n")
+            transport.write_text("#!/bin/sh\necho ok\n")
+            (assets / "catalog.py").write_text("# catalog\n")
+            (assets / "quarter-face.png").write_bytes(b"\x89PNG\r\n")
+            env = {
+                "SLIME_CATALOG_LAUNCHER": str(launcher),
+                "SLIME_CATALOG_ASSETS": str(assets),
+                "SLIME_RENDER_TRANSPORT": str(transport),
+            }
+            with mock.patch.dict("os.environ", env):
+                fp = preset_fingerprint()
+            self.assertEqual(len(fp["launcher"]), 64)
+            self.assertEqual(len(fp["transport"]), 64)
+            self.assertIn("catalog.py", fp["assets"])
+            self.assertIn("quarter-face.png", fp["assets"])
 
     def test_copy_sidecars_handles_placed_stem_and_models(self):
         with tempfile.TemporaryDirectory() as tmp:

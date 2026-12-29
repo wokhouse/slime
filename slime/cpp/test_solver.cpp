@@ -212,8 +212,84 @@ void test_errors(BoardData b, SolverConfig cfg) {
     auto short_req = request(b,cfg,1);
     std::fill(short_req.end()-4,short_req.end(),0xff);
     roundtrip(short_req,nullptr);
-    size_t len = 42;
-    CHECK(slime_solve_binary(nullptr,0,nullptr,&len) != 0 && len == 0);
+    // Trailing byte must be rejected directly by slime_wire.hpp decoder.
+    {
+        auto trailing = request(b,cfg,1);
+        trailing.push_back(0x42);
+        roundtrip(trailing,nullptr);
+        BoardData db; SolverConfig dc; std::string derr; uint32_t dmode = 0;
+        CHECK(!decode_solve_request_with_mode(trailing.data(), trailing.size(), dmode, db, dc, derr));
+    }
+    // Reader::need must not wrap around when pos + k overflows size_t.
+    {
+        uint8_t dummy[8]{};
+        wire::Reader r{dummy, sizeof(dummy), 4, true};
+        CHECK(!r.need(std::numeric_limits<size_t>::max()));
+        CHECK(!r.ok);
+    }
+    // Null out-pointer checks for both C ABI entrypoints (including non-CUDA Physarum stub).
+    {
+        size_t len = 42;
+        uint8_t* ptr = reinterpret_cast<uint8_t*>(0x1);
+        CHECK(slime_solve_binary(nullptr,0,nullptr,&len) == 1 && len == 0);
+        CHECK(slime_physarum_solve_binary(nullptr,0,nullptr,&len) == 1 && len == 0);
+        CHECK(slime_physarum_solve_binary(nullptr,0,&ptr,nullptr) == 1 && ptr == nullptr);
+        CHECK(slime_physarum_solve_binary(nullptr,0,nullptr,nullptr) == 1);
+    }
+    // Invalid mode directly rejected by slime_wire.hpp.
+    {
+        auto bad_mode = request(b,cfg,3);
+        BoardData db; SolverConfig dc; std::string derr; uint32_t dmode = 0;
+        CHECK(!decode_solve_request_with_mode(bad_mode.data(), bad_mode.size(), dmode, db, dc, derr));
+    }
+    // Adversarial early count inflation in a short SL01 frame must fail without bad_alloc.
+    {
+        std::vector<uint8_t> bomb(16, 0);
+        std::memcpy(bomb.data(), SLIME_MAGIC_SL01, 4);
+        // mode=0, name="" (len=0), then bogus datum count after header fields
+        bomb.resize(8 + 4 + 1 + 32 + 1 + 16 + 4, 0);
+        std::fill(bomb.end() - 4, bomb.end(), 0xff);
+        BoardData db; SolverConfig dc; std::string derr; uint32_t dmode = 0;
+        CHECK(!decode_solve_request_with_mode(bomb.data(), bomb.size(), dmode, db, dc, derr));
+    }
+    // Negative gaps and extreme coordinates must be rejected.
+    {
+        auto bad = b; bad.gap_nm = -1; roundtrip(request(bad,cfg,0),nullptr);
+        bad = b; bad.copper_gap_nm = -5; roundtrip(request(bad,cfg,0),nullptr);
+        bad = b; bad.ink_pad_gap_nm = -1; roundtrip(request(bad,cfg,0),nullptr);
+        bad = b; bad.ink_fab_gap_nm = -1; roundtrip(request(bad,cfg,0),nullptr);
+        bad = b; bad.parts[0].x0_nm = proto::kMaxCoordNm + 1; roundtrip(request(bad,cfg,0),nullptr);
+        bad = b; bad.parts[0].y0_nm = -(proto::kMaxCoordNm + 1); roundtrip(request(bad,cfg,0),nullptr);
+        bad = b; bad.edge_polys[0].outer[0].x = proto::kMaxCoordNm + 100; roundtrip(request(bad,cfg,0),nullptr);
+        bad = b; bad.obstacles.push_back({"neg", "drill", rect(5*NM,5*NM,NM,NM), -1});
+        CHECK(!verify_hard_geometry_cpp(bad, {
+            {3*NM,12*NM,0},{12*NM,12*NM,0},{26*NM,12*NM,0},{11*NM,5*NM,0},
+            {16*NM,19*NM,0},{19*NM,19*NM,0},{22*NM,19*NM,0},{30*NM,6*NM,0}
+        }).empty());
+    }
+    // Resource/DoS cap rejections in validate().
+    {
+        auto bad_cfg = cfg; bad_cfg.num_threads = proto::kMaxNumThreads + 1; roundtrip(request(b,bad_cfg,0),nullptr);
+        bad_cfg = cfg; bad_cfg.num_threads = -1; roundtrip(request(b,bad_cfg,0),nullptr);
+        bad_cfg = cfg; bad_cfg.seeds.assign(proto::kMaxSeeds + 1, 1); roundtrip(request(b,bad_cfg,0),nullptr);
+        bad_cfg = cfg; bad_cfg.pathfinder_iters = proto::kMaxPathfinderIters + 1; roundtrip(request(b,bad_cfg,0),nullptr);
+        bad_cfg = cfg; bad_cfg.ot_max_iters = proto::kMaxOtIters + 1; roundtrip(request(b,bad_cfg,0),nullptr);
+        bad_cfg = cfg; bad_cfg.alns_budget_ms = proto::kMaxAlnsBudgetMs + 1.0; roundtrip(request(b,bad_cfg,0),nullptr);
+        bad_cfg = cfg; bad_cfg.alns_budget_ms = -1.0; roundtrip(request(b,bad_cfg,0),nullptr);
+    }
+    // Centralized ground-net classification parity.
+    {
+        CHECK(is_ground_net("GND"));
+        CHECK(is_ground_net("gnd"));
+        CHECK(is_ground_net("/GND"));
+        CHECK(is_ground_net("/pwr/sub/agnd"));
+        CHECK(is_ground_net("DGND"));
+        CHECK(is_ground_net("pgnd"));
+        CHECK(is_ground_net("/analog/VSS"));
+        CHECK(!is_ground_net("GND_SENSE"));
+        CHECK(!is_ground_net("VCC"));
+        CHECK(!is_ground_net("SWDIO"));
+    }
     cfg.sat_step_nm = 0; roundtrip(request(b,cfg,0),nullptr);
     cfg.sat_step_nm = 250000; b.nets[0].pins[0].second = -1;
     roundtrip(request(b,cfg,0),nullptr);

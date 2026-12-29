@@ -13,9 +13,12 @@ from typing import Any
 
 import shapely as sh
 
+from .config import NM, branch_refs, validate_kicad_nm
+from .engine import SlimeConfig, SlimeResult
+from .io_utils import atomic_write_json
 from .model import (
-    NM,
     BoardSpec,
+    MovingRuleSpec,
     ObstacleSpec,
     PartSpec,
     Pose,
@@ -26,7 +29,9 @@ from .model import (
     part_pads_at,
     transformed_poly,
 )
-from .engine import SlimeConfig, SlimeResult
+
+# Backward-compatible alias for older callers/plugins
+_branch_refs = branch_refs
 
 
 @dataclass
@@ -68,10 +73,7 @@ class BoardOverrides:
         return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
 
     def save(self, path: str | Path) -> Path:
-        path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(self.to_dict(), indent=2, allow_nan=False) + "\n", encoding="utf-8")
-        return path
+        return atomic_write_json(path, self.to_dict(), indent=2)
 
 
 def _native(p: PartSpec) -> Pose:
@@ -103,7 +105,7 @@ def _keepout(d, face):
     gap = d.get("gap_mm", 0.0)
     if not d.get("id") or not _finite([*xy, gap]) or gap < 0:
         raise ValueError(f"invalid keepout: {d}")
-    x0, y0, x1, y1 = (round(v * NM) for v in xy)
+    x0, y0, x1, y1 = (validate_kicad_nm(v * NM, f"keepout {d['id']}") for v in xy)
     if x0 >= x1 or y0 >= y1:
         raise ValueError(f"empty or reversed keepout: {d['id']}")
     return ObstacleSpec(d["id"], face, sh.box(x0, y0, x1, y1), round(gap * NM), d.get("kind", "rule"))
@@ -117,13 +119,25 @@ def _solver_options(config, opts):
     if "warm_poses" in knobs:
         raise ValueError("pass warm_poses separately, not as a solver setting")
     if opts.explicit_nuclei:
+        if "explicit_nuclei" in knobs:
+            raise ValueError("specify explicit_nuclei either at top level or in solver, not both")
         knobs["explicit_nuclei"] = tuple(opts.explicit_nuclei)
     if opts.rigid_couples:
+        if "explicit_couples" in knobs:
+            raise ValueError("specify rigid_couples at top level or explicit_couples in solver, not both")
         knobs["explicit_couples"] = tuple(map(tuple, opts.rigid_couples))
     if opts.dirty_parts:
+        if "dirty_parts" in knobs:
+            raise ValueError("specify dirty_parts either at top level or in solver, not both")
         knobs["dirty_parts"] = tuple(opts.dirty_parts)
     if "seeds" in knobs:
-        knobs["seeds"] = tuple(knobs["seeds"])
+        raw_seeds = knobs["seeds"]
+        if isinstance(raw_seeds, (str, bytes)) or not hasattr(raw_seeds, "__iter__"):
+            raise ValueError("seeds must be a non-empty sequence of uint32 integers")
+        seeds = tuple(raw_seeds)
+        if not seeds or any(type(s) is not int or not 0 <= s <= 0xFFFFFFFF for s in seeds):
+            raise ValueError("seeds must be nonempty uint32 integers")
+        knobs["seeds"] = seeds
     return replace(config, **knobs)
 
 
@@ -148,17 +162,41 @@ def _validate_targets(spec, cfg, opts):
         raise ValueError("a part cannot be both fixed and unfixed")
     if opts.pin_poses.keys() & opts.nudge_mm.keys():
         raise ValueError("a part cannot have both pin_poses and nudge_mm")
+    unfixed_conflicts = set(opts.unfix_parts) & (opts.pin_poses.keys() | opts.nudge_mm.keys())
+    if unfixed_conflicts:
+        raise ValueError(
+            f"a part cannot be both unfixed and pinned/nudged: {sorted(unfixed_conflicts)}"
+        )
 
 
 def _rebase_obstacles(spec, board):
+    """Rebase static drill obstacles for moved fixed parts; promote unfixed PTH drills to moving rules."""
+    static_obs: list[ObstacleSpec] = []
+    promoted_rules: list[MovingRuleSpec] = []
+    existing_rule_ids = {mr.id for mr in board.moving_rules}
     for ob in board.obstacles:
         # KiCad drill IDs include the owning ref. Opposite-face holes remain
         # static even when the corresponding virtual anchor wasn't requested.
         match = re.fullmatch(r"drill:(.+):\d+", ob.id) if ob.kind == "drill" else None
         if match and match[1] in spec.parts:
-            before = spec.parts[match[1]]
-            after = board.parts[match[1]]
+            ref = match[1]
+            before = spec.parts[ref]
+            after = board.parts[ref]
             if not after.fixed:
+                # Convert static drill into a moving rule attached to the unfixed PTH part
+                # so no phantom keepout remains at the old site and the drill follows the part.
+                if ob.id not in existing_rule_ids:
+                    promoted_rules.append(
+                        MovingRuleSpec(
+                            id=ob.id,
+                            owners=(ref,),
+                            poly0=ob.poly,
+                            gap_nm=ob.gap_nm,
+                            layers=("F.Cu", "B.Cu"),
+                            keep_angle_fixed=False,
+                        )
+                    )
+                    existing_rule_ids.add(ob.id)
                 continue
             if _native(before) != _native(after):
                 poly = transformed_poly(
@@ -171,7 +209,8 @@ def _rebase_obstacles(spec, board):
                     after.ang0_deg,
                 )
                 ob = replace(ob, poly=poly)
-        yield ob
+        static_obs.append(ob)
+    return static_obs, promoted_rules
 
 
 def apply_overrides(
@@ -210,15 +249,20 @@ def apply_overrides(
                 raise ValueError(f"{ref}: expected [x_mm, y_mm, ang_deg]")
             x, y, angle = values
             origin = Pose(0, 0, 0.0) if absolute else base
-            pose = Pose(origin.x_nm + round(x * NM), origin.y_nm + round(y * NM), origin.ang_deg + angle)
+            x_nm = validate_kicad_nm(origin.x_nm + round(x * NM), f"{ref}.x_nm")
+            y_nm = validate_kicad_nm(origin.y_nm + round(y * NM), f"{ref}.y_nm")
+            pose = Pose(x_nm, y_nm, origin.ang_deg + angle)
             part = _pin(part, pose)
         elif ref in opts.fix_parts and not part.fixed:
             part = _pin(part, base)
         if warm is not None:
             warm[ref] = _native(part) if part.fixed else base
         board.parts[ref] = part
-    board.obstacles = list(_rebase_obstacles(spec, board))
+    static_obs, promoted_rules = _rebase_obstacles(spec, board)
+    board.obstacles = static_obs
     board.obstacles.extend(_keepout(d, spec.face) for d in opts.extra_keepouts)
+    if promoted_rules:
+        board.moving_rules.extend(promoted_rules)
     # Only incremental SL01 requests may carry a warm pose map.
     cfg = replace(cfg, warm_poses=warm if cfg.dirty_parts else None)
     return board, cfg, warm
@@ -263,19 +307,6 @@ def _tight_clearances(spec, poses, k):
                 for m, a, b, d, req in gaps[:k]
             ]
         margin *= 2
-
-
-def _branch_refs(spec, branch_id):
-    # rf_prep.cpp emits auto:<net id>:<part a>:<part b> in SL01 insertion order.
-    match = re.fullmatch(r"auto:\d+:(\d+):(\d+)", branch_id)
-    if match:
-        refs = tuple(spec.parts)
-        return {refs[i] for i in map(int, match.groups()) if i < len(refs)}
-    # User-supplied branches have arbitrary IDs; only infer explicit names.
-    for net in spec.nets:
-        if branch_id == net.name:
-            return {r for r, _ in net.pins}
-    return spec.parts.keys() & set(re.split(r"[.:,>/\s-]+", branch_id))
 
 
 def _number(value):
@@ -326,7 +357,7 @@ def diagnose_result(spec: BoardSpec, result: SlimeResult, *, top_k: int = 5) -> 
         for b in branches
     ]
     tight = _tight_clearances(spec, result.poses, top_k)
-    candidates = {r for b in branches for r in _branch_refs(spec, b.branch_id)}
+    candidates = {r for b in branches for r in branch_refs(spec, b.branch_id)}
     for pair in tight:
         candidates.update((pair["ref_a"], pair["ref_b"]))
     dirty = sorted(r for r in candidates if not spec.parts[r].fixed)

@@ -1,3 +1,4 @@
+#include "slime_proto.h"
 #include "slime_types.hpp"
 
 #include <algorithm>
@@ -72,6 +73,49 @@ void validate(const BoardData& b, const SolverConfig& cfg) {
     if (cfg.sat_step_nm <= 0 || !std::isfinite(cfg.detour_grid_mm) || cfg.detour_grid_mm*NM < 1 ||
         !std::isfinite(cfg.alns_budget_ms) || !std::isfinite(cfg.porosity_strength))
         throw std::invalid_argument("invalid grid or solver parameters");
+    if (cfg.num_threads < 0 || cfg.num_threads > proto::kMaxNumThreads)
+        throw std::invalid_argument("num_threads out of range");
+    if (cfg.seeds.size() > proto::kMaxSeeds)
+        throw std::invalid_argument("too many seeds");
+    if (cfg.pathfinder_iters < 0 || cfg.pathfinder_iters > proto::kMaxPathfinderIters)
+        throw std::invalid_argument("pathfinder_iters out of range");
+    if (cfg.ot_max_iters < 0 || cfg.ot_max_iters > proto::kMaxOtIters)
+        throw std::invalid_argument("ot_max_iters out of range");
+    if (cfg.alns_budget_ms < 0.0 || cfg.alns_budget_ms > proto::kMaxAlnsBudgetMs)
+        throw std::invalid_argument("alns_budget_ms out of range");
+    auto check_coord = [](int64_t v, const char* what) {
+        if (v < -proto::kMaxCoordNm || v > proto::kMaxCoordNm)
+            throw std::invalid_argument(what);
+    };
+    auto check_gap = [](int64_t v, const char* what) {
+        if (v < 0 || v > proto::kMaxGapNm)
+            throw std::invalid_argument(what);
+    };
+    auto check_poly = [&](const Poly& poly) {
+        for (const auto& pt : poly.outer) {
+            check_coord(pt.x, "coordinate out of range");
+            check_coord(pt.y, "coordinate out of range");
+        }
+        for (const auto& hole : poly.holes) {
+            for (const auto& pt : hole) {
+                check_coord(pt.x, "coordinate out of range");
+                check_coord(pt.y, "coordinate out of range");
+            }
+        }
+    };
+    check_gap(b.gap_nm, "invalid gap_nm");
+    check_gap(b.copper_gap_nm, "invalid copper_gap_nm");
+    check_gap(b.ink_pad_gap_nm, "invalid ink_pad_gap_nm");
+    check_gap(b.ink_fab_gap_nm, "invalid ink_fab_gap_nm");
+    if (b.has_circle_center) {
+        check_coord(b.circle_cx_nm, "circle center out of range");
+        check_coord(b.circle_cy_nm, "circle center out of range");
+    }
+    for (int64_t x : b.datum_x_nm) check_coord(x, "datum coordinate out of range");
+    for (int64_t y : b.datum_y_nm) check_coord(y, "datum coordinate out of range");
+    for (const auto& p : b.edge_polys) check_poly(p);
+    for (const auto& p : b.allowed_polys) check_poly(p);
+    for (const auto& p : b.ink_polys) check_poly(p);
     if (b.edge_polys.empty() && b.allowed_polys.empty()) throw std::invalid_argument("missing board outline");
     auto part = [&](int id) -> const PartSpec& {
         if (id < 0 || size_t(id) >= b.parts.size()) throw std::invalid_argument("invalid part id");
@@ -83,7 +127,20 @@ void validate(const BoardData& b, const SolverConfig& cfg) {
     for (const auto& p : b.parts) {
         if (&part(p.id) != &p) throw std::invalid_argument("part ids must match vector indices");
         if (!std::isfinite(p.ang0_deg)) throw std::invalid_argument("invalid part angle");
+        check_coord(p.x0_nm, "part coordinate out of range");
+        check_coord(p.y0_nm, "part coordinate out of range");
+        check_poly(p.court0);
+        if (p.has_fab) check_poly(p.fab0);
+        for (const auto& pad : p.pads) {
+            check_coord(pad.x0_nm, "pad coordinate out of range");
+            check_coord(pad.y0_nm, "pad coordinate out of range");
+            check_poly(pad.poly0);
+        }
         for (double a : p.allowed_angles) if (!std::isfinite(a)) throw std::invalid_argument("invalid angle");
+    }
+    for (const auto& ob : b.obstacles) {
+        check_gap(ob.gap_nm, "invalid obstacle gap_nm");
+        check_poly(ob.poly);
     }
     for (const auto& n : b.nets) {
         if (!std::isfinite(n.weight) || !std::isfinite(n.width_mm)) throw std::invalid_argument("invalid net");
@@ -95,6 +152,8 @@ void validate(const BoardData& b, const SolverConfig& cfg) {
     }
     for (const auto& rule : b.moving_rules) {
         if (rule.owner_part_ids.empty()) throw std::invalid_argument("empty rule owners");
+        check_gap(rule.gap_nm, "invalid moving rule gap_nm");
+        check_poly(rule.poly0);
         for (int i : rule.owner_part_ids) part(i);
     }
     for (int i : cfg.explicit_nuclei) part(i);
@@ -187,7 +246,7 @@ class Search {
         web = peel_circuit_web(b,cfg.explicit_nuclei);
         for (const auto& net : b.nets) {
             if (net.tier == 1) tier1.insert(net.id);
-            if (net.name == "GND" || net.name == "/GND" || net.name == "gnd" ||
+            if (is_ground_net(net.name) ||
                 net.pins.size() < 2 || net.pins.size() > 20 || net.weight <= 0) continue;
             const double weight = net.weight / (net.pins.size()-1);
             for (auto [i,j] : net.pins) for (auto [k,l] : net.pins) if (i != k) {
@@ -390,10 +449,13 @@ class Search {
         if (level >= 2 && !porosity.empty() && !(p.is_two_pin && p.ref.starts_with('C') &&
             std::any_of(links[id].begin(),links[id].end(),[](const Link& e){return e.net->tier == 1;}))) {
             float peak = 0;
+            auto floor_div_i64 = [](int64_t a, int64_t b) -> int64_t {
+                return a / b - (a % b < 0);
+            };
             for (int64_t y : {box.y0,(box.y0+box.y1)/2,box.y1-1})
                 for (int64_t x : {box.x0,(box.x0+box.x1)/2,box.x1-1}) {
-                    auto ix = (q.x_nm+x-env.sat_x0)/env.sat_step;
-                    auto iy = (q.y_nm+y-env.sat_y0)/env.sat_step;
+                    auto ix = floor_div_i64(q.x_nm+x-env.sat_x0, env.sat_step);
+                    auto iy = floor_div_i64(q.y_nm+y-env.sat_y0, env.sat_step);
                     if (ix >= 0 && ix < env.sat_nx && iy >= 0 && iy < env.sat_ny)
                         peak = std::max(peak,porosity[iy*env.sat_nx+ix]);
                 }
@@ -536,25 +598,36 @@ class Search {
     std::optional<Pose> fallback(int id, XY t, const std::vector<double>& axes) const {
         // SAT is deliberately conservative: e.g. the notch in a rigid L can
         // straddle a fixed pad. Retry exact geometry without a box filter.
+        const Time fb_deadline = (deadline != Time::max())
+            ? deadline
+            : (Clock::now() + std::chrono::seconds(30));
+        auto fb_expired = [&] { return Clock::now() >= fb_deadline; };
         for (Pose q : {poses[id],native(b.parts[id])})
             if (std::find(axes.begin(),axes.end(),q.ang_deg) != axes.end() && legal(id,q)) return q;
+        if (fb_expired()) return {};
         std::vector<std::pair<double,Pt>> sites;
-        for (int y = 0; y < env.sat_ny; ++y) for (int x = 0; x < env.sat_nx; ++x) {
-            Pt p{env.sat_x0 + x*env.sat_step,env.sat_y0 + y*env.sat_step};
-            sites.push_back({sq(p.x-t.x)+sq(p.y-t.y),p});
+        for (int y = 0; y < env.sat_ny; ++y) {
+            if (fb_expired()) return {};
+            for (int x = 0; x < env.sat_nx; ++x) {
+                Pt p{env.sat_x0 + x*env.sat_step,env.sat_y0 + y*env.sat_step};
+                sites.push_back({sq(p.x-t.x)+sq(p.y-t.y),p});
+            }
         }
         std::sort(sites.begin(),sites.end(),[](const auto& a,const auto& b){return a.first < b.first;});
         std::vector<Box> boxes;
         for (double a : axes) boxes.push_back(bounds(id,a));
-        for (const auto& s : sites) for (size_t k = 0; k < axes.size(); ++k) {
-            // Try both the footprint anchor and the oriented box origin. A
-            // narrow slot may fit only the latter when the anchor is off-grid.
-            Pose q{s.second.x,s.second.y,axes[k]};
-            if (legal(id,q)) return q;
-            if (boxes[k].x0 % env.sat_step || boxes[k].y0 % env.sat_step) {
-                q.x_nm -= boxes[k].x0;
-                q.y_nm -= boxes[k].y0;
+        for (const auto& s : sites) {
+            if (fb_expired()) return {};
+            for (size_t k = 0; k < axes.size(); ++k) {
+                // Try both the footprint anchor and the oriented box origin. A
+                // narrow slot may fit only the latter when the anchor is off-grid.
+                Pose q{s.second.x,s.second.y,axes[k]};
                 if (legal(id,q)) return q;
+                if (boxes[k].x0 % env.sat_step || boxes[k].y0 % env.sat_step) {
+                    q.x_nm -= boxes[k].x0;
+                    q.y_nm -= boxes[k].y0;
+                    if (legal(id,q)) return q;
+                }
             }
         }
         return {};
@@ -728,7 +801,7 @@ class Search {
         return result;
     }
 
-    int refine(SolveResult current, double budget, double audit_ms) {
+    int refine(SolveResult& current, double budget, double audit_ms) {
         const Time start = Clock::now();
         // Leave headroom for completing an in-flight SAT query and restoring
         // the transaction when the cooperative deadline fires.
@@ -803,22 +876,35 @@ public:
                 commit(i,warm && !cfg.warm_poses.empty() ? cfg.warm_poses[i] : native(b.parts[i]));
         }
         times.growth_ms = elapsed(t);
+        bool have_audit = false;
         if (complete && !order.empty() && cfg.enable_cg_alns && cfg.alns_budget_ms > 0) {
             SolveResult incumbent;
             t = Clock::now();
             audit(incumbent);
             times.route_ms = elapsed(t);
+            have_audit = true;
             double budget = cfg.alns_budget_ms;
             if (warm) budget = std::min(budget,45.-elapsed(start)-times.route_ms);
             if (budget > 1.35*times.route_ms) {
                 t = Clock::now();
-                out.alns_accepted = refine(std::move(incumbent),budget,times.route_ms);
+                out.alns_accepted = refine(incumbent,budget,times.route_ms);
                 times.alns_ms = elapsed(t);
+                if (out.alns_accepted > 0) have_audit = false;
+            }
+            if (have_audit) {
+                out.hard_ok = incumbent.hard_ok;
+                out.hard_error = std::move(incumbent.hard_error);
+                out.crossings = incumbent.crossings;
+                out.total_wl_mm = incumbent.total_wl_mm;
+                out.tier1_wl_mm = incumbent.tier1_wl_mm;
+                out.route_summary = std::move(incumbent.route_summary);
             }
         }
-        t = Clock::now();
-        audit(out);
-        times.route_ms += elapsed(t);
+        if (!have_audit) {
+            t = Clock::now();
+            audit(out);
+            times.route_ms += elapsed(t);
+        }
         out.poses = std::move(poses);
         out.shell = std::move(web.shell);
         out.owner1 = std::move(web.owner1);

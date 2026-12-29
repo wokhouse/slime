@@ -4,15 +4,18 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 import math
-from typing import Dict, List, Sequence, Set, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import shapely as sh
 
+from slime.config import DEFAULT_MARGINS
+from slime.nets import is_ground_net
 from slime.route.extract import ExtractedBoard
 
 
 TrackSeg = Tuple[str, int, float, Tuple[float, float], Tuple[float, float]]
 ViaPt = Tuple[str, float, float]
+RulePolysArg = Union[Sequence[sh.Geometry], Mapping[int, Sequence[sh.Geometry]]]
 
 
 @dataclass
@@ -21,7 +24,13 @@ class _Chain:
     layer: int
     width: float
     pts: List[Tuple[float, float]]
-    track_ids: List[int]
+
+
+def _is_octilinear(dx: float, dy: float, tol_deg: float = 0.05) -> bool:
+    if math.hypot(dx, dy) < 1e-5:
+        return True
+    ang = abs(math.degrees(math.atan2(dy, dx))) % 45.0
+    return min(ang, 45.0 - ang) <= tol_deg
 
 
 def audit_octilinear_angles(tracks: Sequence[TrackSeg], tol_deg: float = 0.05) -> Tuple[int, float]:
@@ -41,19 +50,109 @@ def audit_octilinear_angles(tracks: Sequence[TrackSeg], tol_deg: float = 0.05) -
     return non_oct, max_err
 
 
+def _pt_key(p: Tuple[float, float]) -> Tuple[int, int]:
+    return (round(p[0] * 1000), round(p[1] * 1000))
+
+
+def _resolve_rule_geoms_by_layer(
+    eb: ExtractedBoard,
+    rule_polys: RulePolysArg,
+) -> Dict[int, List[sh.Geometry]]:
+    n_layers = len(eb.route_layers)
+    out: Dict[int, List[sh.Geometry]] = {li: [] for li in range(n_layers)}
+    if isinstance(rule_polys, Mapping):
+        for li in range(n_layers):
+            out[li] = [g for g in rule_polys.get(li, ()) if g is not None and not g.is_empty]
+        return out
+    if rule_polys:
+        shared = [g for g in rule_polys if g is not None and not g.is_empty]
+        for li in range(n_layers):
+            out[li] = list(shared)
+        return out
+    for li in range(n_layers):
+        out[li] = [g for g in eb.keep_tracks.get(li, ()) if g is not None and not g.is_empty]
+    return out
+
+
 def enforce_octilinear_tracks(
     eb: ExtractedBoard,
     tracks: Sequence[TrackSeg],
+    vias: Sequence[ViaPt] = (),
+    rule_polys: RulePolysArg = (),
+    *,
+    tol_deg: float = 0.05,
 ) -> Tuple[List[TrackSeg], int]:
     """Convert any off-grid segment (e.g. rotated or fractional pad escape stub) into two exact
-    0/45/90-degree legs, picking whichever elbow maximizes clearance to foreign copper pads.
+    0/45/90-degree legs, picking whichever elbow maximizes clearance to board edge, holes, slots,
+    keepouts, vias, foreign pads, and foreign tracks.
     """
     n_layers = len(eb.route_layers)
-    pads_by_layer: Dict[int, List[Tuple[str, float, sh.Geometry]]] = {li: [] for li in range(n_layers)}
+    clr_mm = eb.clearance_um / 1000.0
+    hole_clr_mm = max(eb.hole_clr_um, eb.clearance_um) / 1000.0
+    edge_clr_mm = eb.edge_clr_um / 1000.0
+    via_r_mm = eb.via_od_um / 2000.0
+    via_drill_r_mm = eb.via_drill_um / 2000.0
+    via_eff_clr_mm = max(clr_mm, hole_clr_mm + via_drill_r_mm - via_r_mm)
+
+    # Per-layer spatial obstacle list: (owner_net_or_empty, required_clr_mm, half_width_mm, geom)
+    obs_by_layer: Dict[int, List[Tuple[str, float, float, sh.Geometry]]] = {li: [] for li in range(n_layers)}
+    rule_by_layer = _resolve_rule_geoms_by_layer(eb, rule_polys)
+    hole_geoms = [h for h in eb.holes if h is not None and not h.is_empty]
+    slot_geoms = [s for s in eb.slot_holes if s is not None and not s.is_empty]
+    use_slot_clr = bool(slot_geoms and eb.slot_clr_mm > hole_clr_mm)
+
+    for li in range(n_layers):
+        lst = obs_by_layer[li]
+        for hg in hole_geoms:
+            lst.append(("", hole_clr_mm, 0.0, hg))
+        if use_slot_clr and eb.route_layers[li].startswith("In"):
+            for sg in slot_geoms:
+                lst.append(("", eb.slot_clr_mm, 0.0, sg))
+        for kg in rule_by_layer[li]:
+            lst.append(("", DEFAULT_MARGINS.straighten_cushion_mm, 0.0, kg))
+
     for pad in eb.pads.values():
+        p_clr = max(clr_mm, pad.clearance_mm)
         for li, pg in pad.cu_polys.items():
-            if li in pads_by_layer and not pg.is_empty:
-                pads_by_layer[li].append((pad.net, pad.clearance_mm, pg))
+            if li in obs_by_layer and pg is not None and not pg.is_empty:
+                obs_by_layer[li].append((pad.net, p_clr, 0.0, pg))
+
+    for vnet, vx, vy in vias:
+        vg = sh.Point(vx, vy).buffer(via_r_mm, quad_segs=8)
+        for li in range(n_layers):
+            obs_by_layer[li].append((vnet, via_eff_clr_mm, 0.0, vg))
+
+    for _idx_t, (nn, li, w, u, v) in enumerate(tracks):
+        if li in obs_by_layer and math.hypot(v[0] - u[0], v[1] - u[1]) >= 1e-5:
+            obs_by_layer[li].append((nn, clr_mm, 0.5 * w, sh.LineString([u, v])))
+
+    obs_trees: Dict[int, Optional[sh.STRtree]] = {}
+    max_obs_pad: Dict[int, float] = {}
+    for li, lst in obs_by_layer.items():
+        obs_trees[li] = sh.STRtree([x[3] for x in lst]) if lst else None
+        max_obs_pad[li] = max((x[1] + x[2] for x in lst), default=clr_mm)
+
+    edge_inset_cache: Dict[float, sh.Geometry] = {}
+
+    def score_elbow(nn: str, li: int, hw: float, cand_pts: List[Tuple[float, float]]) -> Tuple[int, float]:
+        line = sh.LineString(cand_pts)
+        key_hw = round(hw, 4)
+        if key_hw not in edge_inset_cache:
+            edge_inset_cache[key_hw] = eb.board_poly.buffer(-(edge_clr_mm + hw))
+        edge_ok = 1 if edge_inset_cache[key_hw].covers(line) else 0
+        min_margin = 10.0
+        tree = obs_trees.get(li)
+        if tree is not None:
+            lst = obs_by_layer[li]
+            q_dist = hw + max_obs_pad[li] + 0.02
+            for qi in tree.query(line, predicate="dwithin", distance=q_dist):
+                onet, oclr, ohw, og = lst[qi]
+                if onet and onet == nn:
+                    continue
+                d = line.distance(og) - (oclr + ohw + hw)
+                if d < min_margin:
+                    min_margin = d
+        return (edge_ok, min_margin)
 
     out: List[TrackSeg] = []
     converted = 0
@@ -62,31 +161,21 @@ def enforce_octilinear_tracks(
         dy = v[1] - u[1]
         if math.hypot(dx, dy) < 1e-5:
             continue
-        adx, ady = abs(dx), abs(dy)
-        if adx < 1e-4 or ady < 1e-4 or abs(adx - ady) < 1e-4:
+        if _is_octilinear(dx, dy, tol_deg=tol_deg):
             out.append((nn, li, w, u, v))
             continue
 
+        adx, ady = abs(dx), abs(dy)
         d = min(adx, ady)
         sx = math.copysign(d, dx)
         sy = math.copysign(d, dy)
         mid_a = (round(u[0] + sx, 6), round(u[1] + sy, 6))
         mid_b = (round(v[0] - sx, 6), round(v[1] - sy, 6))
 
-        x_lo, x_hi = min(u[0], v[0]) - 0.8, max(u[0], v[0]) + 0.8
-        y_lo, y_hi = min(u[1], v[1]) - 0.8, max(u[1], v[1]) + 0.8
-        near_foreign = [
-            (pclr, pg) for pnet, pclr, pg in pads_by_layer.get(li, ())
-            if pnet != nn and pg.bounds[2] >= x_lo and pg.bounds[0] <= x_hi and pg.bounds[3] >= y_lo and pg.bounds[1] <= y_hi
-        ]
-        if near_foreign:
-            la = sh.LineString([u, mid_a, v])
-            lb = sh.LineString([u, mid_b, v])
-            da = min(la.distance(pg) - pclr for pclr, pg in near_foreign)
-            db = min(lb.distance(pg) - pclr for pclr, pg in near_foreign)
-            mid = mid_a if da >= db else mid_b
-        else:
-            mid = mid_a
+        hw = 0.5 * w
+        sa = score_elbow(nn, li, hw, [u, mid_a, v])
+        sb = score_elbow(nn, li, hw, [u, mid_b, v])
+        mid = mid_a if sa >= sb else mid_b
 
         if math.hypot(mid[0] - u[0], mid[1] - u[1]) >= 1e-5:
             out.append((nn, li, w, u, mid))
@@ -100,32 +189,49 @@ def straighten_octilinear_chains(
     eb: ExtractedBoard,
     tracks: Sequence[TrackSeg],
     vias: Sequence[ViaPt],
-    rule_polys: Sequence[sh.Geometry] = (),
+    rule_polys: RulePolysArg = (),
     *,
     max_passes: int = 3,
+    preseed_donor_nets: Sequence[str] = (),
 ) -> Tuple[List[TrackSeg], Dict[str, int]]:
     """Collapse multi-segment staircases into canonical 1- or 2-segment endpoint-mitered straight
     runs and push remaining mid-line parallel jogs to chain origins under exact Shapely DRC checks.
     """
     n_layers = len(eb.route_layers)
-    clr_mm = eb.clearance_um / 1000.0 + 0.012
+    cush = DEFAULT_MARGINS.straighten_cushion_mm
+    clr_mm = eb.clearance_um / 1000.0 + cush + 0.004
     via_r_mm = eb.via_od_um / 2000.0
-    hole_clr_mm = max(eb.hole_clr_um, eb.clearance_um) / 1000.0 + 0.015
-    edge_clr_mm = eb.edge_clr_um / 1000.0 + 0.015
+    hole_clr_mm = max(eb.hole_clr_um, eb.clearance_um) / 1000.0 + cush + 0.007
+    slot_clr_mm = max(eb.slot_clr_mm, hole_clr_mm) + cush + 0.007 if eb.slot_clr_mm > (eb.hole_clr_um / 1000.0) else hole_clr_mm
+    edge_clr_mm = eb.edge_clr_um / 1000.0 + cush + 0.007
+    via_graze_tol = DEFAULT_MARGINS.via_grazing_tol_mm
+
+    donor_protect = set(preseed_donor_nets)
+    donor_leaves = {dn.rsplit("/", 1)[-1] for dn in donor_protect}
+
+    def is_protected_net(nn: str) -> bool:
+        if is_ground_net(nn) or nn in eb.plane_nets:
+            return True
+        if nn in donor_protect or nn.rsplit("/", 1)[-1] in donor_leaves:
+            return True
+        return False
 
     pads_by_lay: Dict[int, List[Tuple[str, float, sh.Geometry]]] = {li: [] for li in range(n_layers)}
     pad_centers_by_net: Dict[Tuple[str, int], Set[Tuple[int, int]]] = defaultdict(set)
+    max_pad_clr_by_lay: Dict[int, float] = {li: clr_mm for li in range(n_layers)}
     for pad in eb.pads.values():
-        pk_pt = (round(pad.xy_mm[0] * 1000), round(pad.xy_mm[1] * 1000))
-        p_clr = max(clr_mm, pad.clearance_mm + 0.012)
+        pk_pt = _pt_key(pad.xy_mm)
+        p_clr = max(clr_mm, pad.clearance_mm + cush + 0.004)
         for li, pg in pad.cu_polys.items():
-            if li in pads_by_lay and not pg.is_empty:
+            if li in pads_by_lay and pg is not None and not pg.is_empty:
                 pads_by_lay[li].append((pad.net, p_clr, pg))
                 pad_centers_by_net[(pad.net, li)].add(pk_pt)
+                if p_clr > max_pad_clr_by_lay[li]:
+                    max_pad_clr_by_lay[li] = p_clr
 
     pad_trees = {li: sh.STRtree([g for _, _, g in lst]) if lst else None for li, lst in pads_by_lay.items()}
     via_geoms = [
-        (nn, sh.Point(vx, vy).buffer(via_r_mm, quad_segs=8), (round(vx * 1000), round(vy * 1000)))
+        (nn, sh.Point(vx, vy).buffer(via_r_mm, quad_segs=8), _pt_key((vx, vy)))
         for nn, vx, vy in vias
     ]
     via_tree = sh.STRtree([g for _, g, _ in via_geoms]) if via_geoms else None
@@ -133,34 +239,32 @@ def straighten_octilinear_chains(
     for nn, _, vkey in via_geoms:
         via_pts_by_net[nn].add(vkey)
 
-    hole_geoms = [h for h in eb.holes if not h.is_empty]
+    hole_geoms = [h for h in eb.holes if h is not None and not h.is_empty]
     hole_tree = sh.STRtree(hole_geoms) if hole_geoms else None
-    rule_geoms = [r for r in rule_polys if not r.is_empty]
-    rule_tree = sh.STRtree(rule_geoms) if rule_geoms else None
+    slot_geoms = [s for s in eb.slot_holes if s is not None and not s.is_empty]
+    slot_tree = sh.STRtree(slot_geoms) if (slot_geoms and eb.slot_clr_mm > (eb.hole_clr_um / 1000.0)) else None
 
-    def pt_key(p: Tuple[float, float]) -> Tuple[int, int]:
-        return (round(p[0] * 1000), round(p[1] * 1000))
+    rule_by_lay = _resolve_rule_geoms_by_layer(eb, rule_polys)
+    rule_trees = {li: sh.STRtree(gs) if gs else None for li, gs in rule_by_lay.items()}
 
     def dir_bucket(u: Tuple[float, float], v: Tuple[float, float]) -> int:
         dx, dy = v[0] - u[0], v[1] - u[1]
         if math.hypot(dx, dy) < 1e-5:
             return -1
-        adx, ady = abs(dx), abs(dy)
-        if ady < 1e-4:
+        ang = abs(math.degrees(math.atan2(dy, dx))) % 180.0
+        if ang < 0.05 or ang > 179.95:
             return 0
-        if adx < 1e-4:
+        if abs(ang - 90.0) < 0.05:
             return 1
-        if abs(adx - ady) < 2e-4:
+        if abs(ang - 45.0) < 0.05 or abs(ang - 135.0) < 0.05:
             return 2 if (dx * dy > 0) else 3
         return -1
 
     def canonical_miter(a: Tuple[float, float], b: Tuple[float, float]) -> List[List[Tuple[float, float]]]:
         dx, dy = b[0] - a[0], b[1] - a[1]
-        if math.hypot(dx, dy) < 1e-5:
+        if _is_octilinear(dx, dy):
             return [[a, b]]
         adx, ady = abs(dx), abs(dy)
-        if adx < 1e-4 or ady < 1e-4 or abs(adx - ady) < 1e-4:
-            return [[a, b]]
         d = min(adx, ady)
         sx = math.copysign(d, dx)
         sy = math.copysign(d, dy)
@@ -179,13 +283,13 @@ def straighten_octilinear_chains(
         chains: List[_Chain] = []
         untouched_indices: Set[int] = set()
         for (nn, li), idxs in by_nl.items():
-            if nn == "GND" or nn in eb.plane_nets:
+            if is_protected_net(nn):
                 untouched_indices.update(idxs)
                 continue
             adj: Dict[Tuple[int, int], List[Tuple[Tuple[int, int], Tuple[float, float], Tuple[float, float], float, int]]] = defaultdict(list)
             for idx in idxs:
                 _, _, w, u, v = cur_tracks[idx]
-                ku, kv = pt_key(u), pt_key(v)
+                ku, kv = _pt_key(u), _pt_key(v)
                 adj[ku].append((kv, u, v, w, idx))
                 adj[kv].append((ku, v, u, w, idx))
 
@@ -202,28 +306,54 @@ def straighten_octilinear_chains(
                         continue
                     used.add(idx)
                     pts = [p0, p1]
-                    t_ids = [idx]
                     cur_k = nk
                     while cur_k not in pinned and len(adj[cur_k]) == 2:
                         advanced = False
-                        for (nxk, q0, q1, w2, idx2) in adj[cur_k]:
+                        for (nxk, _q0, q1, w2, idx2) in adj[cur_k]:
                             if idx2 not in used and abs(w2 - w) <= 1e-4:
                                 used.add(idx2)
                                 pts.append(q1)
-                                t_ids.append(idx2)
                                 cur_k = nxk
                                 advanced = True
                                 break
                         if not advanced:
                             break
-                    chains.append(_Chain(nn, li, w, pts, t_ids))
+                    chains.append(_Chain(nn, li, w, pts))
 
+        # Per-layer STRtrees for chains (rebuilt lazily when a chain on that layer mutates)
         chain_geoms: List[sh.Geometry] = [sh.LineString(ch.pts) for ch in chains]
+        chains_by_lay: Dict[int, List[int]] = {li: [] for li in range(n_layers)}
+        max_chain_hw_by_lay: Dict[int, float] = {li: 0.0 for li in range(n_layers)}
+        for ci, ch in enumerate(chains):
+            if ch.layer in chains_by_lay:
+                chains_by_lay[ch.layer].append(ci)
+                if 0.5 * ch.width > max_chain_hw_by_lay[ch.layer]:
+                    max_chain_hw_by_lay[ch.layer] = 0.5 * ch.width
+        chain_trees: Dict[int, Optional[sh.STRtree]] = {
+            li: sh.STRtree([chain_geoms[ci] for ci in idxs]) if idxs else None
+            for li, idxs in chains_by_lay.items()
+        }
+        chain_tree_dirty: Dict[int, bool] = {li: False for li in range(n_layers)}
+
+        def refresh_chain_tree(li: int) -> Optional[sh.STRtree]:
+            if chain_tree_dirty.get(li):
+                idxs = chains_by_lay[li]
+                chain_trees[li] = sh.STRtree([chain_geoms[ci] for ci in idxs]) if idxs else None
+                chain_tree_dirty[li] = False
+            return chain_trees.get(li)
+
         untouched_list = [cur_tracks[i] for i in sorted(untouched_indices)]
         untouched_by_lay: Dict[int, List[Tuple[str, float, sh.Geometry]]] = {li: [] for li in range(n_layers)}
+        max_untouched_hw: Dict[int, float] = {li: 0.0 for li in range(n_layers)}
         for nn_u, li_u, w_u, u_u, v_u in untouched_list:
             if li_u in untouched_by_lay:
                 untouched_by_lay[li_u].append((nn_u, w_u, sh.LineString([u_u, v_u])))
+                if 0.5 * w_u > max_untouched_hw[li_u]:
+                    max_untouched_hw[li_u] = 0.5 * w_u
+        untouched_trees: Dict[int, Optional[sh.STRtree]] = {
+            li: sh.STRtree([x[2] for x in lst]) if lst else None
+            for li, lst in untouched_by_lay.items()
+        }
 
         board_insets: Dict[float, sh.Geometry] = {}
 
@@ -239,9 +369,11 @@ def straighten_octilinear_chains(
                 return -1.0
 
             min_margin = 10.0
-            if rule_tree is not None:
-                for ri in rule_tree.query(line, predicate="dwithin", distance=hw + 0.02):
-                    if line.distance(rule_geoms[ri]) < hw + 0.015:
+            rtree = rule_trees.get(li)
+            if rtree is not None:
+                rlist = rule_by_lay[li]
+                for ri in rtree.query(line, predicate="dwithin", distance=hw + 0.02):
+                    if line.distance(rlist[ri]) < hw + 0.015:
                         return -1.0
             if hole_tree is not None:
                 req_h = hw + hole_clr_mm
@@ -250,9 +382,17 @@ def straighten_octilinear_chains(
                     if d < req_h:
                         return -1.0
                     min_margin = min(min_margin, d - req_h)
+            if slot_tree is not None and eb.route_layers[li].startswith("In"):
+                req_s = hw + slot_clr_mm
+                for si in slot_tree.query(line, predicate="dwithin", distance=req_s + 0.02):
+                    d = line.distance(slot_geoms[si])
+                    if d < req_s:
+                        return -1.0
+                    min_margin = min(min_margin, d - req_s)
             ptree = pad_trees.get(li)
             if ptree is not None:
-                for pi in ptree.query(line, predicate="dwithin", distance=hw + 0.35):
+                q_p = hw + max_pad_clr_by_lay[li] + 0.01
+                for pi in ptree.query(line, predicate="dwithin", distance=q_p):
                     pnet, p_clr, pg = pads_by_lay[li][pi]
                     if pnet == nn:
                         continue
@@ -262,43 +402,50 @@ def straighten_octilinear_chains(
                         return -1.0
                     min_margin = min(min_margin, d - req_p)
             if via_tree is not None:
-                req_v = hw + clr_mm
-                end_keys = {pt_key(cand_pts[0]), pt_key(cand_pts[-1])}
+                req_v = hw + max(clr_mm, hole_clr_mm + eb.via_drill_um / 2000.0 - eb.via_od_um / 2000.0)
+                end_keys = {_pt_key(cand_pts[0]), _pt_key(cand_pts[-1])}
                 for vi in via_tree.query(line, predicate="dwithin", distance=req_v + 0.08):
                     vnet, vg, vkey = via_geoms[vi]
                     if vnet == nn:
-                        if vkey not in end_keys and line.distance(vg) < 0.05:
+                        # Tight same-net grazing tolerance avoids KiCad track_not_centered_on_via warnings
+                        if vkey not in end_keys and line.distance(vg) < via_graze_tol:
                             return -1.0
                         continue
                     d = line.distance(vg)
                     if d < req_v:
                         return -1.0
                     min_margin = min(min_margin, d - req_v)
-            lb = line.bounds
-            pad_b = hw + 0.50 + clr_mm
-            for o_idx, o_ch in enumerate(chains):
-                if o_idx == ch_idx or o_ch.layer != li or o_ch.net == nn:
-                    continue
-                og = chain_geoms[o_idx]
-                ob = og.bounds
-                if ob[2] + pad_b < lb[0] or ob[0] - pad_b > lb[2] or ob[3] + pad_b < lb[1] or ob[1] - pad_b > lb[3]:
-                    continue
-                req_t = hw + 0.5 * o_ch.width + clr_mm
-                d = line.distance(og)
-                if d < req_t:
-                    return -1.0
-                min_margin = min(min_margin, d - req_t)
-            for nn_u, w_u, og in untouched_by_lay.get(li, ()):
-                if nn_u == nn:
-                    continue
-                ob = og.bounds
-                if ob[2] + pad_b < lb[0] or ob[0] - pad_b > lb[2] or ob[3] + pad_b < lb[1] or ob[1] - pad_b > lb[3]:
-                    continue
-                req_t = hw + 0.5 * w_u + clr_mm
-                d = line.distance(og)
-                if d < req_t:
-                    return -1.0
-                min_margin = min(min_margin, d - req_t)
+
+            ctree = refresh_chain_tree(li)
+            if ctree is not None:
+                c_idxs = chains_by_lay[li]
+                q_c = hw + max_chain_hw_by_lay[li] + clr_mm + 0.01
+                for pos in ctree.query(line, predicate="dwithin", distance=q_c):
+                    o_idx = c_idxs[pos]
+                    if o_idx == ch_idx:
+                        continue
+                    o_ch = chains[o_idx]
+                    if o_ch.net == nn:
+                        continue
+                    req_t = hw + 0.5 * o_ch.width + clr_mm
+                    d = line.distance(chain_geoms[o_idx])
+                    if d < req_t:
+                        return -1.0
+                    min_margin = min(min_margin, d - req_t)
+
+            utree = untouched_trees.get(li)
+            if utree is not None:
+                ulist = untouched_by_lay[li]
+                q_u = hw + max_untouched_hw[li] + clr_mm + 0.01
+                for ui in utree.query(line, predicate="dwithin", distance=q_u):
+                    nn_u, w_u, og = ulist[ui]
+                    if nn_u == nn:
+                        continue
+                    req_t = hw + 0.5 * w_u + clr_mm
+                    d = line.distance(og)
+                    if d < req_t:
+                        return -1.0
+                    min_margin = min(min_margin, d - req_t)
             return min_margin
 
         def collapse_collinear(pts: List[Tuple[float, float]]) -> List[Tuple[float, float]]:
@@ -324,6 +471,7 @@ def straighten_octilinear_chains(
             if len(pts) < 3:
                 ch.pts = pts
                 chain_geoms[ch_idx] = sh.LineString(pts)
+                chain_tree_dirty[li] = True
                 continue
 
             # Phase A: Longest-span canonical 1- or 2-segment endpoint-miter replacement
@@ -356,6 +504,7 @@ def straighten_octilinear_chains(
                             pts = collapse_collinear(pts[:i] + best_cand + pts[j + 1 :])
                             ch.pts = pts
                             chain_geoms[ch_idx] = sh.LineString(pts)
+                            chain_tree_dirty[li] = True
                             stats["shortcuts"] += 1
                             pass_changes += 1
                             improved = True
@@ -393,6 +542,7 @@ def straighten_octilinear_chains(
                                 pts = collapse_collinear(pts[: k_i - 1] + best_shift + pts[k_i + 3 :])
                                 ch.pts = pts
                                 chain_geoms[ch_idx] = sh.LineString(pts)
+                                chain_tree_dirty[li] = True
                                 stats["jog_pushes"] += 1
                                 pass_changes += 1
                                 continue

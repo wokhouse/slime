@@ -15,16 +15,19 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import shapely as sh
 from shapely.affinity import translate
 
+from slime.config import DEFAULT_GRID_NM, NM
 from slime.model import (
-    NM,
     BoardSpec,
     PartSpec,
     Pose,
     norm_angle,
     part_court_at,
+    part_fab_at,
     part_pad_xy_at,
     part_pads_at,
+    transformed_poly,
 )
+from slime.nets import is_ground_net
 
 
 @dataclass(frozen=True)
@@ -102,7 +105,7 @@ def _best_two_pin_polarity(
                 tx, ty = net_targets[pd.net]
                 px, py = part_pad_xy_at(part, pd, pose)
                 # Signal/non-GND target weighted 3x higher than GND so signal always faces the IC
-                w = 1.0 if pd.net == "GND" else 3.0
+                w = 1.0 if is_ground_net(pd.net) else 3.0
                 score += w * math.hypot(px - tx, py - ty)
         if score < best_score - 1e-3:
             best_score = score
@@ -189,7 +192,6 @@ def _validate_and_pack_template(
     for r in members:
         p = spec.parts[r]
         if p.fab0 is not None and not p.fab0.is_empty:
-            from slime.model import part_fab_at
             fb = part_fab_at(p, abs_poses[r])
             if fb is not None:
                 rel_fabs[r] = translate(fb, -ox, -oy)
@@ -238,7 +240,7 @@ def _validate_and_pack_template(
             coherence = 1.0
 
     # Pitch rhythm score: rewards breathable spacing up to 0.25 mm
-    rhythm = min(1.0, min_gap / 250_000.0)
+    rhythm = min(1.0, min_gap / float(DEFAULT_GRID_NM))
 
     return MacroTemplate(
         module_id=mod.id,
@@ -336,6 +338,116 @@ def _ic_net_pin_map(spec: BoardSpec, ic_ref: str, ic_pose: Pose) -> Dict[str, Li
     return by_net
 
 
+def _setup_ic_core(
+    spec: BoardSpec,
+    mod: ModuleSpec,
+    ic_ref: str,
+    ic_ang: float,
+) -> Optional[Tuple[Dict[str, Pose], List[str]]]:
+    """Place the anchor IC and any rigidly coupled partners (only when angle matches native)."""
+    ic_part = spec.parts[ic_ref]
+    ic_pose = Pose(0, 0, ic_ang)
+    abs_poses: Dict[str, Pose] = {ic_ref: ic_pose}
+    coupled_refs: List[str] = [ic_ref]
+    seen = {ic_ref}
+    for grp in mod.rigid_couples:
+        if ic_ref in grp:
+            if norm_angle(ic_ang) != norm_angle(ic_part.ang0_deg):
+                return None
+            for r in grp:
+                if r not in seen:
+                    pr = spec.parts[r]
+                    abs_poses[r] = Pose(pr.x0_nm - ic_part.x0_nm, pr.y0_nm - ic_part.y0_nm, norm_angle(pr.ang0_deg))
+                    coupled_refs.append(r)
+                    seen.add(r)
+    return abs_poses, coupled_refs
+
+
+def _collect_ic_net_targets(
+    spec: BoardSpec,
+    coupled_refs: Sequence[str],
+    abs_poses: Dict[str, Pose],
+    ext_targets: Dict[str, Tuple[float, float]],
+) -> Tuple[Dict[str, List[Tuple[int, int]]], Dict[str, Tuple[float, float]]]:
+    ic_nets: Dict[str, List[Tuple[int, int]]] = defaultdict(list)
+    for r in coupled_refs:
+        for nn, pts in _ic_net_pin_map(spec, r, abs_poses[r]).items():
+            ic_nets[nn].extend(pts)
+    net_targets: Dict[str, Tuple[float, float]] = {
+        nn: (sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts))
+        for nn, pts in ic_nets.items()
+    }
+    for nn, xy in ext_targets.items():
+        net_targets.setdefault(nn, xy)
+    return ic_nets, net_targets
+
+
+def _nudge_rank_outward(
+    spec: BoardSpec,
+    ranked_refs: Sequence[str],
+    sub: Dict[str, Pose],
+    tx: int,
+    ty: int,
+    side: str,
+    orient: str,
+    net_targets: Dict[str, Tuple[float, float]],
+    core_pads: Sequence[Tuple[str, str, sh.Geometry]],
+    *,
+    placed_polys: Optional[Sequence[Tuple[sh.Geometry, int]]] = None,
+    max_iters: int = 6,
+) -> Tuple[Dict[str, Pose], int, int]:
+    """Re-check 180-deg polarity and nudge a ranked strip outward to satisfy courtyard/rule/copper gaps."""
+    cand_poses: Dict[str, Pose] = {}
+    for _ in range(max_iters):
+        cand_poses = {}
+        for r in ranked_refs:
+            p = sub[r]
+            fx, fy = p.x_nm + tx, p.y_nm + ty
+            ang = (
+                _best_two_pin_polarity(spec.parts[r], fx, fy, orient, net_targets)
+                if spec.parts[r].is_two_pin
+                else p.ang_deg
+            )
+            cand_poses[r] = Pose(fx, fy, ang)
+        shortfall = 0
+        for r, rp in cand_poses.items():
+            if placed_polys:
+                rc = part_court_at(spec.parts[r], rp)
+                rb = rc.bounds
+                for pp, req_gap in placed_polys:
+                    d = rc.distance(pp)
+                    if d < req_gap - 1:
+                        pb = pp.bounds
+                        if side == "N":
+                            shortfall = max(shortfall, math.ceil(rb[3] - pb[1]) + req_gap + 10_000)
+                        elif side == "S":
+                            shortfall = max(shortfall, math.ceil(pb[3] - rb[1]) + req_gap + 10_000)
+                        elif side == "W":
+                            shortfall = max(shortfall, math.ceil(rb[2] - pb[0]) + req_gap + 10_000)
+                        else:
+                            shortfall = max(shortfall, math.ceil(pb[2] - rb[0]) + req_gap + 10_000)
+            for pd, _, _, pg in part_pads_at(spec.parts[r], rp):
+                if pg.is_empty:
+                    continue
+                for _, cnet, cpg in core_pads:
+                    if pd.net and cnet == pd.net:
+                        continue
+                    d = pg.distance(cpg)
+                    if d < spec.copper_gap_nm:
+                        shortfall = max(shortfall, math.ceil(spec.copper_gap_nm - d) + 20_000)
+        if shortfall == 0:
+            break
+        if side == "N":
+            ty -= shortfall
+        elif side == "S":
+            ty += shortfall
+        elif side == "W":
+            tx -= shortfall
+        else:
+            tx += shortfall
+    return cand_poses, tx, ty
+
+
 def _synthesize_ic_anchored(
     spec: BoardSpec,
     mod: ModuleSpec,
@@ -346,22 +458,11 @@ def _synthesize_ic_anchored(
     ext_targets: Dict[str, Tuple[float, float]],
 ) -> Optional[MacroTemplate]:
     """Lay out an IC (plus any rigid partners) at (0,0,ic_ang) with pin-aligned soldier ranks."""
-    ic_part = spec.parts[ic_ref]
-    ic_pose = Pose(0, 0, ic_ang)
-    abs_poses: Dict[str, Pose] = {ic_ref: ic_pose}
-
-    # Place any rigid couple partners with exact native relative offset (only valid when ic_ang == ic_part.ang0_deg)
-    coupled_refs = {ic_ref}
-    for grp in mod.rigid_couples:
-        if ic_ref in grp:
-            if norm_angle(ic_ang) != norm_angle(ic_part.ang0_deg):
-                return None
-            for r in grp:
-                if r == ic_ref:
-                    continue
-                pr = spec.parts[r]
-                abs_poses[r] = Pose(pr.x0_nm - ic_part.x0_nm, pr.y0_nm - ic_part.y0_nm, norm_angle(pr.ang0_deg))
-                coupled_refs.add(r)
+    setup = _setup_ic_core(spec, mod, ic_ref, ic_ang)
+    if setup is None:
+        return None
+    abs_poses, coupled_list = setup
+    coupled_refs = set(coupled_list)
 
     core_courts = [part_court_at(spec.parts[r], abs_poses[r]) for r in coupled_refs]
     cx0, cy0, cx1, cy1 = sh.union_all(core_courts).bounds
@@ -369,17 +470,7 @@ def _synthesize_ic_anchored(
     ic_w, ic_h = cx1 - cx0, cy1 - cy0
 
     # Collect target pad coordinates on the core IC(s)
-    ic_nets: Dict[str, List[Tuple[int, int]]] = defaultdict(list)
-    for r in coupled_refs:
-        for nn, pts in _ic_net_pin_map(spec, r, abs_poses[r]).items():
-            ic_nets[nn].extend(pts)
-
-    net_targets: Dict[str, Tuple[float, float]] = {}
-    for nn, pts in ic_nets.items():
-        net_targets[nn] = (sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts))
-    # Add external targets for nets not on the IC
-    for nn, xy in ext_targets.items():
-        net_targets.setdefault(nn, xy)
+    ic_nets, net_targets = _collect_ic_net_targets(spec, coupled_list, abs_poses, ext_targets)
 
     satellites = [r for r in mod.members if r not in coupled_refs]
     if not satellites:
@@ -395,7 +486,7 @@ def _synthesize_ic_anchored(
         gnd_pts = []
         for pd in part.pads:
             if pd.net in ic_nets:
-                if pd.net == "GND":
+                if is_ground_net(pd.net):
                     gnd_pts.extend(ic_nets[pd.net])
                 else:
                     sig_pts.extend(ic_nets[pd.net])
@@ -462,7 +553,6 @@ def _synthesize_ic_anchored(
             sub = _pack_rank_line(spec, ranked_refs, orient, "Y", gap_nm, net_targets, max_span_nm=span_cap)
         sub_courts = [part_court_at(spec.parts[r], sub[r]) for r in ranked_refs]
         sx0, sy0, sx1, sy1 = sh.union_all(sub_courts).bounds
-        sw, sh_ = sx1 - sx0, sy1 - sy0
         # Center along the IC edge
         if side == "N":
             tx = round(ic_cx - (sx0 + sx1) / 2.0)
@@ -498,39 +588,12 @@ def _synthesize_ic_anchored(
 
         # Apply offset & re-check 180-deg polarity at final coordinates; if any foreign pad is too close
         # to the core IC's pads, nudge the entire rank cleanly outward by the exact shortfall + 20 um.
+        orient = ("H" if layout_mode == "straddle_NS" else "V") if side in ("N", "S") else "H"
         core_pads = [(r, pd.net, pg) for r in coupled_refs for pd, _, _, pg in part_pads_at(spec.parts[r], abs_poses[r]) if not pg.is_empty]
-        for _ in range(6):
-            cand_poses = {}
-            for r in ranked_refs:
-                p = sub[r]
-                fx, fy = p.x_nm + tx, p.y_nm + ty
-                orient = ("H" if layout_mode == "straddle_NS" else "V") if side in ("N", "S") else "H"
-                ang = _best_two_pin_polarity(spec.parts[r], fx, fy, orient, net_targets) if spec.parts[r].is_two_pin else p.ang_deg
-                cand_poses[r] = Pose(fx, fy, ang)
-            shortfall = 0
-            for r, rp in cand_poses.items():
-                for pd, _, _, pg in part_pads_at(spec.parts[r], rp):
-                    if pg.is_empty:
-                        continue
-                    for cr, cnet, cpg in core_pads:
-                        if pd.net and cnet == pd.net:
-                            continue
-                        d = pg.distance(cpg)
-                        if d < spec.copper_gap_nm:
-                            shortfall = max(shortfall, math.ceil(spec.copper_gap_nm - d) + 20_000)
-            if shortfall == 0:
-                abs_poses.update(cand_poses)
-                break
-            if side == "N":
-                ty -= shortfall
-            elif side == "S":
-                ty += shortfall
-            elif side == "W":
-                tx -= shortfall
-            else:
-                tx += shortfall
-        else:
-            abs_poses.update(cand_poses)
+        cand_poses, tx, ty = _nudge_rank_outward(
+            spec, ranked_refs, sub, tx, ty, side, orient, net_targets, core_pads, max_iters=6
+        )
+        abs_poses.update(cand_poses)
         placed_boxes.append(sh.box(sx0 + tx, sy0 + ty, sx1 + tx, sy1 + ty))
 
     # Place N & S first, then E & W; group non-two-pin parts (secondary ICs / RNs) at end so 2-pin soldiers stay uninterrupted!
@@ -556,39 +619,25 @@ def _synthesize_ic_square_grid(
     Eliminates 13x4 mm planks and empty '+' cross corners: fills the rectangle beside the IC cleanly
     so even 7-9 part modules fit effortlessly in ~7x7 mm bays with 100% aligned passive ranks.
     """
-    ic_part = spec.parts[ic_ref]
-    ic_pose = Pose(0, 0, ic_ang)
-    abs_poses: Dict[str, Pose] = {ic_ref: ic_pose}
-    coupled_refs = {ic_ref}
-    for grp in mod.rigid_couples:
-        if ic_ref in grp:
-            if norm_angle(ic_ang) != norm_angle(ic_part.ang0_deg):
-                return None
-            for r in grp:
-                if r != ic_ref:
-                    pr = spec.parts[r]
-                    abs_poses[r] = Pose(pr.x0_nm - ic_part.x0_nm, pr.y0_nm - ic_part.y0_nm, norm_angle(pr.ang0_deg))
-                    coupled_refs.add(r)
+    setup = _setup_ic_core(spec, mod, ic_ref, ic_ang)
+    if setup is None:
+        return None
+    abs_poses, coupled_list = setup
+    coupled_refs = set(coupled_list)
 
     core_courts = [part_court_at(spec.parts[r], abs_poses[r]) for r in coupled_refs]
     cx0, cy0, cx1, cy1 = sh.union_all(core_courts).bounds
     ic_cx, ic_cy = (cx0 + cx1) / 2.0, (cy0 + cy1) / 2.0
     ic_w, ic_h = cx1 - cx0, cy1 - cy0
 
-    ic_nets: Dict[str, List[Tuple[int, int]]] = defaultdict(list)
-    for r in coupled_refs:
-        for nn, pts in _ic_net_pin_map(spec, r, abs_poses[r]).items():
-            ic_nets[nn].extend(pts)
-    net_targets = {nn: (sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts)) for nn, pts in ic_nets.items()}
-    for nn, xy in ext_targets.items():
-        net_targets.setdefault(nn, xy)
+    ic_nets, net_targets = _collect_ic_net_targets(spec, coupled_list, abs_poses, ext_targets)
 
     sats = [r for r in mod.members if r not in coupled_refs]
     if not sats:
         return None
     # Sort satellites by their target pin coordinate along the shared IC edge (zero-crossing!)
     def sort_key(r: str):
-        pts = [pt for pd in spec.parts[r].pads if pd.net in ic_nets and pd.net != "GND" for pt in ic_nets[pd.net]]
+        pts = [pt for pd in spec.parts[r].pads if pd.net in ic_nets and not is_ground_net(pd.net) for pt in ic_nets[pd.net]]
         if not pts:
             pts = [pt for pd in spec.parts[r].pads if pd.net in ic_nets for pt in ic_nets[pd.net]]
         coord = (sum(p[0] for p in pts) / len(pts)) if (pts and flank_side in ("N", "S")) else (
@@ -618,37 +667,10 @@ def _synthesize_ic_square_grid(
 
     # Copper-safe outward nudge if core IC pads sit near courtyard edge
     core_pads = [(r, pd.net, pg) for r in coupled_refs for pd, _, _, pg in part_pads_at(spec.parts[r], abs_poses[r]) if not pg.is_empty]
-    for _ in range(5):
-        cand = {}
-        for r in sats:
-            p = sub[r]
-            fx, fy = p.x_nm + tx, p.y_nm + ty
-            ang = _best_two_pin_polarity(spec.parts[r], fx, fy, orient, net_targets) if spec.parts[r].is_two_pin else p.ang_deg
-            cand[r] = Pose(fx, fy, ang)
-        shortfall = 0
-        for r, rp in cand.items():
-            for pd, _, _, pg in part_pads_at(spec.parts[r], rp):
-                if pg.is_empty:
-                    continue
-                for _, cnet, cpg in core_pads:
-                    if pd.net and cnet == pd.net:
-                        continue
-                    d = pg.distance(cpg)
-                    if d < spec.copper_gap_nm:
-                        shortfall = max(shortfall, math.ceil(spec.copper_gap_nm - d) + 20_000)
-        if shortfall == 0:
-            abs_poses.update(cand)
-            break
-        if flank_side == "N":
-            ty -= shortfall
-        elif flank_side == "S":
-            ty += shortfall
-        elif flank_side == "W":
-            tx -= shortfall
-        else:
-            tx += shortfall
-    else:
-        abs_poses.update(cand)
+    cand, tx, ty = _nudge_rank_outward(
+        spec, sats, sub, tx, ty, flank_side, orient, net_targets, core_pads, max_iters=5
+    )
+    abs_poses.update(cand)
 
     return _validate_and_pack_template(spec, mod, f"{mod.id}_sq_{flank_side}_{int(ic_ang)}_{gap_nm//1000}", f"sq_{flank_side}", abs_poses)
 
@@ -670,20 +692,12 @@ def _synthesize_ic_slime(
     and balanced edge capacity, with every passive standing perpendicular to its IC edge (comb-rank)
     and tight non-convex `sub_boxes_nm` so the 4 chamfered corners stay free for neighboring blocks!
     """
+    setup = _setup_ic_core(spec, mod, ic_ref, ic_ang)
+    if setup is None:
+        return None
+    abs_poses, coupled_refs = setup
     ic_part = spec.parts[ic_ref]
-    ic_pose = Pose(0, 0, ic_ang)
-    abs_poses: Dict[str, Pose] = {ic_ref: ic_pose}
-    coupled_refs = [ic_ref]
-    for grp in mod.rigid_couples:
-        if ic_ref in grp:
-            if norm_angle(ic_ang) != norm_angle(ic_part.ang0_deg):
-                return None
-            for r in grp:
-                if r != ic_ref:
-                    pr = spec.parts[r]
-                    abs_poses[r] = Pose(pr.x0_nm - ic_part.x0_nm, pr.y0_nm - ic_part.y0_nm, norm_angle(pr.ang0_deg))
-                    coupled_refs.append(r)
-
+    ic_pose = abs_poses[ic_ref]
     coupled_set = set(coupled_refs)
     # Use the anchor IC's own body box for tight edge hugging (and check coupled partners separately!)
     ic_court = part_court_at(ic_part, ic_pose)
@@ -713,7 +727,7 @@ def _synthesize_ic_slime(
                 # Explicit local pairs (2-pin nets!) have exact 1-to-1 pin assignment — weight 3x!
                 if len(net.pins) <= 3:
                     sat_pin_targets[r].extend(ic_hits * 3)
-                elif net.name != "GND":
+                elif not is_ground_net(net.name):
                     sat_pin_targets[r].extend(ic_hits)
 
     # Also compute per-edge capacity (keep each colonnade edge flush within IC body span + 0.8 mm!)
@@ -789,10 +803,25 @@ def _synthesize_ic_slime(
         return None
 
     # Place each edge's crisp comb-rank directly against the IC body (respecting any coupled partners & moving rules!)
-    placed_polys = list(coupled_courts)
+    placed_polys: List[Tuple[sh.Geometry, int]] = [(g, gap_nm) for g in coupled_courts]
     for mr in spec.moving_rules:
-        if set(mr.owners) <= coupled_set:
-            placed_polys.append(mr.poly0.buffer(mr.gap_nm))
+        if mr.owners and set(mr.owners) <= coupled_set:
+            o0 = mr.owners[0]
+            opart = spec.parts[o0]
+            opose = abs_poses[o0]
+            if mr.keep_angle_fixed:
+                mp = translate(mr.poly0, opose.x_nm - opart.x0_nm, opose.y_nm - opart.y0_nm)
+            else:
+                mp = transformed_poly(
+                    mr.poly0,
+                    opart.x0_nm,
+                    opart.y0_nm,
+                    opart.ang0_deg,
+                    opose.x_nm,
+                    opose.y_nm,
+                    opose.ang_deg,
+                )
+            placed_polys.append((mp, mr.gap_nm))
     core_pads = [(r, pd.net, pg) for r in coupled_refs for pd, _, _, pg in part_pads_at(spec.parts[r], abs_poses[r]) if not pg.is_empty]
     sub_groups: List[List[str]] = [list(coupled_refs)]
 
@@ -816,54 +845,13 @@ def _synthesize_ic_slime(
         else:
             tx, ty = round(ux1 + gap_nm - sx0), round(ic_cy - (sy0 + sy1) / 2.0)
 
-        # Nudge outward cleanly if touching coupled partners (like L1/C3/C4 on South) or copper pads!
-        for _ in range(8):
-            cand = {}
-            for r in ranked:
-                p = sub[r]
-                fx, fy = p.x_nm + tx, p.y_nm + ty
-                ang = _best_two_pin_polarity(spec.parts[r], fx, fy, orient, net_targets) if spec.parts[r].is_two_pin else p.ang_deg
-                cand[r] = Pose(fx, fy, ang)
-            shortfall = 0
-            for r, rp in cand.items():
-                rc = part_court_at(spec.parts[r], rp)
-                for pp in placed_polys:
-                    d = rc.distance(pp)
-                    if d < gap_nm - 1:
-                        # Compute exact push distance along side normal
-                        pb = pp.bounds
-                        rb = rc.bounds
-                        if side == "N":
-                            shortfall = max(shortfall, math.ceil(rb[3] - pb[1]) + gap_nm + 10_000)
-                        elif side == "S":
-                            shortfall = max(shortfall, math.ceil(pb[3] - rb[1]) + gap_nm + 10_000)
-                        elif side == "W":
-                            shortfall = max(shortfall, math.ceil(rb[2] - pb[0]) + gap_nm + 10_000)
-                        else:
-                            shortfall = max(shortfall, math.ceil(pb[2] - rb[0]) + gap_nm + 10_000)
-                for pd, _, _, pg in part_pads_at(spec.parts[r], rp):
-                    if pg.is_empty:
-                        continue
-                    for _, cnet, cpg in core_pads:
-                        if pd.net and cnet == pd.net:
-                            continue
-                        d = pg.distance(cpg)
-                        if d < spec.copper_gap_nm:
-                            shortfall = max(shortfall, math.ceil(spec.copper_gap_nm - d) + 20_000)
-            if shortfall == 0:
-                abs_poses.update(cand)
-                break
-            if side == "N":
-                ty -= shortfall
-            elif side == "S":
-                ty += shortfall
-            elif side == "W":
-                tx -= shortfall
-            else:
-                tx += shortfall
-        else:
-            abs_poses.update(cand)
-        placed_polys.extend(part_court_at(spec.parts[r], abs_poses[r]) for r in ranked)
+        # Nudge outward cleanly if touching coupled partners, moving rules (no double-buffer!), or copper pads!
+        cand, tx, ty = _nudge_rank_outward(
+            spec, ranked, sub, tx, ty, side, orient, net_targets, core_pads,
+            placed_polys=placed_polys, max_iters=8,
+        )
+        abs_poses.update(cand)
+        placed_polys.extend((part_court_at(spec.parts[r], abs_poses[r]), gap_nm) for r in ranked)
         sub_groups.append(ranked)
 
     w_score = 1.0 if len(occupied_edges) >= 3 else (0.75 if len(occupied_edges) == 2 else 0.3)
@@ -911,8 +899,11 @@ def synthesize_macro_templates(
         in_rigid = any(mod.anchor_ic in g and len(g) > 1 for g in mod.rigid_couples)
         ic_angles = (norm_angle(ic.ang0_deg),) if (not ic.can_rotate or in_rigid) else tuple(dict.fromkeys(norm_angle(a) for a in ic.allowed_angles))
 
+        # Derive gap trials from spec.gap_nm so templates are never silently rejected on default boards.
+        gap_trials = tuple(dict.fromkeys((spec.gap_nm, max(spec.gap_nm, round(spec.gap_nm * 1.5)))))
+
         for ang in ic_angles:
-            for gap_nm in (180_000, 100_000):
+            for gap_nm in gap_trials:
                 # True multi-edge architectural slimes (4-side peristyle, 3-side U-wraps, 2-side L-wraps!)
                 add_if_valid(_synthesize_ic_slime(spec, mod, mod.anchor_ic, ang, gap_nm, ("N", "S", "E", "W"), "slime_4", ext_targets))
                 for open_s, edges in (
@@ -956,23 +947,30 @@ def synthesize_macro_templates(
     def member_key(r: str, coord: int) -> float:
         vals = []
         for pd in spec.parts[r].pads:
-            if pd.net in ext_targets and pd.net != "GND":
+            if pd.net in ext_targets and not is_ground_net(pd.net):
                 vals.append(ext_targets[pd.net][coord])
         return sum(vals) / len(vals) if vals else (spec.parts[r].x0_nm if coord == 0 else spec.parts[r].y0_nm)
 
     by_x = sorted(mod.members, key=lambda r: (member_key(r, 0), r))
     by_y = sorted(mod.members, key=lambda r: (member_key(r, 1), r))
 
-    for gap_nm in (180_000, 100_000):
+    # Express external targets relative to the bank's native centroid so local (0, 0) polarity
+    # checks compare vectors in a consistent coordinate frame instead of local vs absolute board nm.
+    bank_cx = sum(spec.parts[r].x0_nm for r in mod.members) / max(1, len(mod.members))
+    bank_cy = sum(spec.parts[r].y0_nm for r in mod.members) / max(1, len(mod.members))
+    local_ext_targets = {nn: (tx - bank_cx, ty - bank_cy) for nn, (tx, ty) in ext_targets.items()}
+
+    gap_trials = tuple(dict.fromkeys((spec.gap_nm, max(spec.gap_nm, round(spec.gap_nm * 1.5)))))
+    for gap_nm in gap_trials:
         # Horizontal soldier row (vertical parts || || ||) — iconic architectural rank!
         add_if_valid(_validate_and_pack_template(
             spec, mod, f"{mod.id}_rowV_{gap_nm//1000}", "row_soldier",
-            _pack_rank_line(spec, by_x, "V", "X", gap_nm, ext_targets),
+            _pack_rank_line(spec, by_x, "V", "X", gap_nm, local_ext_targets),
         ))
         # Vertical soldier column (horizontal parts = = = stacked vertically!)
         add_if_valid(_validate_and_pack_template(
             spec, mod, f"{mod.id}_colH_{gap_nm//1000}", "col_soldier",
-            _pack_rank_line(spec, by_y, "H", "Y", gap_nm, ext_targets),
+            _pack_rank_line(spec, by_y, "H", "Y", gap_nm, local_ext_targets),
         ))
         # 2-row / 2-col crisp rectangular matrices for banks >= 4 parts (compact & geometric!)
         if len(mod.members) >= 4:
@@ -983,21 +981,21 @@ def synthesize_macro_templates(
             cap = round(half * w_avg_v + (half - 1) * gap_nm + 150_000)
             add_if_valid(_validate_and_pack_template(
                 spec, mod, f"{mod.id}_mat2V_{gap_nm//1000}", "matrix_2row",
-                _pack_rank_line(spec, by_x, "V", "X", gap_nm, ext_targets, max_span_nm=cap),
+                _pack_rank_line(spec, by_x, "V", "X", gap_nm, local_ext_targets, max_span_nm=cap),
             ))
             add_if_valid(_validate_and_pack_template(
                 spec, mod, f"{mod.id}_mat2H_{gap_nm//1000}", "matrix_2col",
-                _pack_rank_line(spec, by_y, "H", "Y", gap_nm, ext_targets, max_span_nm=cap),
+                _pack_rank_line(spec, by_y, "H", "Y", gap_nm, local_ext_targets, max_span_nm=cap),
             ))
         # For tiny banks (<= 3 parts), also include clean compact inline bar as an option
         if len(mod.members) <= 3:
             add_if_valid(_validate_and_pack_template(
                 spec, mod, f"{mod.id}_rowH_{gap_nm//1000}", "row_flat",
-                _pack_rank_line(spec, by_x, "H", "X", gap_nm, ext_targets),
+                _pack_rank_line(spec, by_x, "H", "X", gap_nm, local_ext_targets),
             ))
             add_if_valid(_validate_and_pack_template(
                 spec, mod, f"{mod.id}_colV_{gap_nm//1000}", "col_tall",
-                _pack_rank_line(spec, by_y, "V", "Y", gap_nm, ext_targets),
+                _pack_rank_line(spec, by_y, "V", "Y", gap_nm, local_ext_targets),
             ))
 
     return templates

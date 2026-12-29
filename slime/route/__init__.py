@@ -1,36 +1,41 @@
-"""Slime C-accelerated Physarum-guided multi-layer KiCad 10 PCB router."""
-from slime.route.physarum import (
-    PhysarumGuide,
-    decode_physarum_response,
-    encode_physarum_request,
-    infer_board_net_currents,
-    solve_physarum_2layer,
-)
-from slime.route.solver import (
-    KernelHandle,
-    RouteConfig,
-    ensure_kernel_built,
-    route_board,
-    simplify_collinear_tracks,
-)
-from slime.route.straighten import (
-    audit_octilinear_angles,
-    enforce_octilinear_tracks,
-    straighten_octilinear_chains,
-)
+"""Slime C-accelerated Physarum-guided multi-layer KiCad 10 PCB router (lazy exports)."""
+from __future__ import annotations
 
-__all__ = [
-    "KernelHandle",
-    "PhysarumGuide",
-    "RouteConfig",
-    "audit_octilinear_angles",
-    "decode_physarum_response",
-    "encode_physarum_request",
-    "enforce_octilinear_tracks",
-    "ensure_kernel_built",
-    "infer_board_net_currents",
-    "route_board",
-    "simplify_collinear_tracks",
-    "solve_physarum_2layer",
-    "straighten_octilinear_chains",
-]
+import importlib
+from typing import Any
+
+_EXPORTS = {
+    "InMemRouteResult": ("slime.route.config", "InMemRouteResult"),
+    "RouteConfig": ("slime.route.config", "RouteConfig"),
+    "UnroutedNetFailure": ("slime.route.config", "UnroutedNetFailure"),
+    "KernelHandle": ("slime.route.kernel", "KernelHandle"),
+    "ensure_kernel_built": ("slime.route.kernel", "ensure_kernel_built"),
+    "PhysarumGuide": ("slime.route.physarum", "PhysarumGuide"),
+    "decode_physarum_response": ("slime.route.physarum", "decode_physarum_response"),
+    "encode_physarum_request": ("slime.route.physarum", "encode_physarum_request"),
+    "infer_board_net_currents": ("slime.route.physarum", "infer_board_net_currents"),
+    "solve_physarum_2layer": ("slime.route.physarum", "solve_physarum_2layer"),
+    "route_board": ("slime.route.solver", "route_board"),
+    "route_inmem": ("slime.route.solver", "route_inmem"),
+    "simplify_collinear_tracks": ("slime.route.solver", "simplify_collinear_tracks"),
+    "audit_octilinear_angles": ("slime.route.straighten", "audit_octilinear_angles"),
+    "enforce_octilinear_tracks": ("slime.route.straighten", "enforce_octilinear_tracks"),
+    "straighten_octilinear_chains": ("slime.route.straighten", "straighten_octilinear_chains"),
+}
+
+__all__ = sorted(_EXPORTS.keys())
+
+
+def __getattr__(name: str) -> Any:
+    spec = _EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr_name = spec
+    mod = importlib.import_module(mod_name)
+    val = getattr(mod, attr_name)
+    globals()[name] = val
+    return val
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals().keys()) | set(__all__))

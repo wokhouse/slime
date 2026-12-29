@@ -1,5 +1,4 @@
 """TDD test suite for the reusable C-accelerated negotiated PCB router (`route`)."""
-import ctypes as ct
 import unittest
 from pathlib import Path
 import sys

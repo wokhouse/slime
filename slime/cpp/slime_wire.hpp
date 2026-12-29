@@ -54,13 +54,22 @@
 //         f64 detour_ratio, i32 via_count, f64 congestion_cost,
 //         vec<(f64 x_mm, f64 y_mm)> path_mm
 
+#include "slime_proto.h"
 #include "slime_types.hpp"
 
+#include <bit>
+#include <cstdint>
 #include <cstring>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace slime {
 
 namespace wire {
+
+static_assert(std::endian::native == std::endian::little, "slime_wire.hpp requires little-endian host");
 
 struct Reader {
     const uint8_t* p = nullptr;
@@ -69,7 +78,15 @@ struct Reader {
     bool ok = true;
 
     bool need(size_t k) {
-        if (!ok || pos + k > n) { ok = false; return false; }
+        if (!ok || k > n - pos) { ok = false; return false; }
+        return true;
+    }
+    bool reserve_count(uint32_t count, size_t min_elem_bytes) {
+        if (!ok) return false;
+        if (min_elem_bytes > 0 && static_cast<size_t>(count) > (n - pos) / min_elem_bytes) {
+            ok = false;
+            return false;
+        }
         return true;
     }
     uint8_t u8() {
@@ -102,18 +119,18 @@ struct Reader {
     Poly poly() {
         Poly g;
         uint32_t no = u32();
-        if (!ok || no > 1'000'000) { ok = false; return g; }
+        if (!ok || no > 1'000'000 || !reserve_count(no, 16)) { ok = false; return g; }
         g.outer.resize(no);
         for (uint32_t i = 0; i < no; ++i) {
             g.outer[i].x = i64();
             g.outer[i].y = i64();
         }
         uint32_t nh = u32();
-        if (!ok || nh > 100'000) { ok = false; return g; }
+        if (!ok || nh > 100'000 || !reserve_count(nh, 4)) { ok = false; return g; }
         g.holes.resize(nh);
         for (uint32_t h = 0; h < nh; ++h) {
             uint32_t np = u32();
-            if (!ok || np > 1'000'000) { ok = false; return g; }
+            if (!ok || np > 1'000'000 || !reserve_count(np, 16)) { ok = false; return g; }
             g.holes[h].resize(np);
             for (uint32_t i = 0; i < np; ++i) {
                 g.holes[h][i].x = i64();
@@ -127,6 +144,11 @@ struct Reader {
 
 struct Writer {
     std::vector<uint8_t> buf;
+    static uint32_t checked_u32(size_t v) {
+        if (v > std::numeric_limits<uint32_t>::max())
+            throw std::length_error("SLR1 length exceeds uint32_t");
+        return static_cast<uint32_t>(v);
+    }
     void u8(uint8_t v) { buf.push_back(v); }
     void u32(uint32_t v) {
         size_t o = buf.size(); buf.resize(o + 4); std::memcpy(buf.data() + o, &v, 4);
@@ -141,7 +163,7 @@ struct Writer {
         size_t o = buf.size(); buf.resize(o + 8); std::memcpy(buf.data() + o, &v, 8);
     }
     void str(const std::string& s) {
-        u32(static_cast<uint32_t>(s.size()));
+        u32(checked_u32(s.size()));
         size_t o = buf.size(); buf.resize(o + s.size());
         if (!s.empty()) std::memcpy(buf.data() + o, s.data(), s.size());
     }
@@ -157,11 +179,13 @@ inline bool decode_solve_request_with_mode(
     const uint8_t* data, size_t len,
     uint32_t& out_mode, BoardData& b, SolverConfig& cfg, std::string& err
 ) {
-    wire::Reader r{data, len, 0, true};
-    if (!r.need(8)) { err = "truncated header"; return false; }
-    if (std::memcmp(data, "SL01", 4) != 0) { err = "bad magic (expected SL01)"; return false; }
-    r.pos = 4;
+    if (!data || len < 8) { err = "truncated header"; return false; }
+    if (std::memcmp(data, SLIME_MAGIC_SL01, 4) != 0) { err = "bad magic (expected SL01)"; return false; }
+    wire::Reader r{data, len, 4, true};
     out_mode = r.u32();
+    if (!r.ok || out_mode > 2) { err = "unknown solve mode"; return false; }
+
+    auto fail = [&](const char* msg) { err = msg; return false; };
 
     b = BoardData{};
     b.name = r.str();
@@ -175,23 +199,33 @@ inline bool decode_solve_request_with_mode(
     b.circle_cy_nm = r.i64();
 
     uint32_t ndx = r.u32();
+    if (!r.reserve_count(ndx, 8)) return fail("truncated or malformed SL01 request");
     b.datum_x_nm.resize(ndx);
     for (uint32_t i = 0; i < ndx; ++i) b.datum_x_nm[i] = r.i64();
+
     uint32_t ndy = r.u32();
+    if (!r.reserve_count(ndy, 8)) return fail("truncated or malformed SL01 request");
     b.datum_y_nm.resize(ndy);
     for (uint32_t i = 0; i < ndy; ++i) b.datum_y_nm[i] = r.i64();
 
     uint32_t nep = r.u32();
+    if (!r.reserve_count(nep, 8)) return fail("truncated or malformed SL01 request");
     b.edge_polys.resize(nep);
-    for (uint32_t i = 0; i < nep; ++i) b.edge_polys[i] = r.poly();
+    for (uint32_t i = 0; i < nep && r.ok; ++i) b.edge_polys[i] = r.poly();
+
     uint32_t nap = r.u32();
+    if (!r.reserve_count(nap, 8)) return fail("truncated or malformed SL01 request");
     b.allowed_polys.resize(nap);
-    for (uint32_t i = 0; i < nap; ++i) b.allowed_polys[i] = r.poly();
+    for (uint32_t i = 0; i < nap && r.ok; ++i) b.allowed_polys[i] = r.poly();
+
     uint32_t nip = r.u32();
+    if (!r.reserve_count(nip, 8)) return fail("truncated or malformed SL01 request");
     b.ink_polys.resize(nip);
-    for (uint32_t i = 0; i < nip; ++i) b.ink_polys[i] = r.poly();
+    for (uint32_t i = 0; i < nip && r.ok; ++i) b.ink_polys[i] = r.poly();
 
     uint32_t nparts = r.u32();
+    // Minimum PartSpec size: id(4)+ref(4)+flags(1)+x0(8)+y0(8)+ang0(8)+role(4)+court0(8)+na(4)+npads(4) = 53
+    if (!r.reserve_count(nparts, 53)) return fail("truncated or malformed SL01 request");
     b.parts.resize(nparts);
     for (uint32_t i = 0; i < nparts && r.ok; ++i) {
         auto& p = b.parts[i];
@@ -209,9 +243,12 @@ inline bool decode_solve_request_with_mode(
         p.court0 = r.poly();
         if (p.has_fab) p.fab0 = r.poly();
         uint32_t na = r.u32();
+        if (!r.reserve_count(na, 8)) return fail("truncated or malformed SL01 request");
         p.allowed_angles.resize(na);
         for (uint32_t j = 0; j < na; ++j) p.allowed_angles[j] = r.f64();
         uint32_t npads = r.u32();
+        // Minimum PadSpec size: num(4)+net_id(4)+net_name(4)+x0(8)+y0(8)+index(4)+poly0(8) = 40
+        if (!r.reserve_count(npads, 40)) return fail("truncated or malformed SL01 request");
         p.pads.resize(npads);
         for (uint32_t j = 0; j < npads && r.ok; ++j) {
             auto& pd = p.pads[j];
@@ -226,6 +263,8 @@ inline bool decode_solve_request_with_mode(
     }
 
     uint32_t nobs = r.u32();
+    // Minimum ObstacleSpec size: id(4)+kind(4)+gap(8)+poly(8) = 24
+    if (!r.reserve_count(nobs, 24)) return fail("truncated or malformed SL01 request");
     b.obstacles.resize(nobs);
     for (uint32_t i = 0; i < nobs && r.ok; ++i) {
         b.obstacles[i].id = r.str();
@@ -235,18 +274,23 @@ inline bool decode_solve_request_with_mode(
     }
 
     uint32_t nmr = r.u32();
+    // Minimum MovingRuleSpec size: id(4)+keep(1)+gap(8)+no(4)+poly0(8) = 25
+    if (!r.reserve_count(nmr, 25)) return fail("truncated or malformed SL01 request");
     b.moving_rules.resize(nmr);
     for (uint32_t i = 0; i < nmr && r.ok; ++i) {
         b.moving_rules[i].id = r.str();
         b.moving_rules[i].keep_angle_fixed = (r.u8() != 0);
         b.moving_rules[i].gap_nm = r.i64();
         uint32_t no = r.u32();
+        if (!r.reserve_count(no, 4)) return fail("truncated or malformed SL01 request");
         b.moving_rules[i].owner_part_ids.resize(no);
         for (uint32_t j = 0; j < no; ++j) b.moving_rules[i].owner_part_ids[j] = r.i32();
         b.moving_rules[i].poly0 = r.poly();
     }
 
     uint32_t nnets = r.u32();
+    // Minimum NetSpec size: id(4)+name(4)+tier(4)+weight(8)+width(8)+np(4) = 32
+    if (!r.reserve_count(nnets, 32)) return fail("truncated or malformed SL01 request");
     b.nets.resize(nnets);
     for (uint32_t i = 0; i < nnets && r.ok; ++i) {
         auto& nt = b.nets[i];
@@ -256,6 +300,7 @@ inline bool decode_solve_request_with_mode(
         nt.weight = r.f64();
         nt.width_mm = r.f64();
         uint32_t np = r.u32();
+        if (!r.reserve_count(np, 8)) return fail("truncated or malformed SL01 request");
         nt.pins.resize(np);
         for (uint32_t j = 0; j < np; ++j) {
             int32_t pid = r.i32();
@@ -265,6 +310,8 @@ inline bool decode_solve_request_with_mode(
     }
 
     uint32_t nbr = r.u32();
+    // Minimum BranchSpec size: id(4)+net_id(4)+net_name(4)+4*i32(16)+2*f64(16)+u8(1) = 45
+    if (!r.reserve_count(nbr, 45)) return fail("truncated or malformed SL01 request");
     b.explicit_branches.resize(nbr);
     for (uint32_t i = 0; i < nbr && r.ok; ++i) {
         auto& br = b.explicit_branches[i];
@@ -282,6 +329,7 @@ inline bool decode_solve_request_with_mode(
 
     cfg = SolverConfig{};
     uint32_t nseeds = r.u32();
+    if (!r.reserve_count(nseeds, 4)) return fail("truncated or malformed SL01 request");
     cfg.seeds.resize(nseeds);
     for (uint32_t i = 0; i < nseeds; ++i) cfg.seeds[i] = r.u32();
     cfg.angle_mode = r.i32();
@@ -295,19 +343,23 @@ inline bool decode_solve_request_with_mode(
     cfg.num_threads = r.i32();
 
     uint32_t nen = r.u32();
+    if (!r.reserve_count(nen, 4)) return fail("truncated or malformed SL01 request");
     cfg.explicit_nuclei.resize(nen);
     for (uint32_t i = 0; i < nen; ++i) cfg.explicit_nuclei[i] = r.i32();
 
     uint32_t nec = r.u32();
+    if (!r.reserve_count(nec, 4)) return fail("truncated or malformed SL01 request");
     cfg.explicit_couples.resize(nec);
     for (uint32_t i = 0; i < nec && r.ok; ++i) {
         uint32_t sz = r.u32();
+        if (!r.reserve_count(sz, 4)) return fail("truncated or malformed SL01 request");
         cfg.explicit_couples[i].resize(sz);
         for (uint32_t j = 0; j < sz; ++j) cfg.explicit_couples[i][j] = r.i32();
     }
 
     cfg.incremental = (r.u8() != 0);
     uint32_t nwp = r.u32();
+    if (!r.reserve_count(nwp, 24)) return fail("truncated or malformed SL01 request");
     cfg.warm_poses.resize(nwp);
     for (uint32_t i = 0; i < nwp; ++i) {
         cfg.warm_poses[i].x_nm = r.i64();
@@ -315,10 +367,12 @@ inline bool decode_solve_request_with_mode(
         cfg.warm_poses[i].ang_deg = r.f64();
     }
     uint32_t ndp = r.u32();
+    if (!r.reserve_count(ndp, 4)) return fail("truncated or malformed SL01 request");
     cfg.dirty_parts.resize(ndp);
     for (uint32_t i = 0; i < ndp; ++i) cfg.dirty_parts[i] = r.i32();
 
-    if (!r.ok) { err = "truncated or malformed SL01 request"; return false; }
+    if (!r.ok) return fail("truncated or malformed SL01 request");
+    if (r.pos != len) return fail("trailing bytes in SL01 request");
     return true;
 }
 
@@ -329,7 +383,7 @@ inline bool decode_solve_request(const uint8_t* data, size_t len, BoardData& out
 
 inline std::vector<uint8_t> encode_error_response(const std::string& err_msg) {
     wire::Writer w;
-    w.raw("SLR1", 4);
+    w.raw(SLIME_MAGIC_SLR1, 4);
     w.u32(1);
     w.str(err_msg);
     return w.buf;
@@ -338,7 +392,7 @@ inline std::vector<uint8_t> encode_error_response(const std::string& err_msg) {
 inline std::vector<uint8_t> encode_solve_response(const SolveResult& res) {
     wire::Writer w;
     w.buf.reserve(4096);
-    w.raw("SLR1", 4);
+    w.raw(SLIME_MAGIC_SLR1, 4);
     w.u32(0);
     w.u8(res.hard_ok ? 1 : 0);
     w.str(res.hard_error);
@@ -354,21 +408,21 @@ inline std::vector<uint8_t> encode_solve_response(const SolveResult& res) {
     w.f64(res.tier1_wl_mm);
     w.i32(res.crossings);
 
-    w.u32(static_cast<uint32_t>(res.poses.size()));
+    w.u32(wire::Writer::checked_u32(res.poses.size()));
     for (const auto& q : res.poses) {
         w.i64(q.x_nm);
         w.i64(q.y_nm);
         w.f64(q.ang_deg);
     }
-    w.u32(static_cast<uint32_t>(res.owner1.size()));
+    w.u32(wire::Writer::checked_u32(res.owner1.size()));
     for (int v : res.owner1) w.i32(v);
-    w.u32(static_cast<uint32_t>(res.shell.size()));
+    w.u32(wire::Writer::checked_u32(res.shell.size()));
     for (int v : res.shell) w.i32(v);
-    w.u32(static_cast<uint32_t>(res.is_bridge.size()));
+    w.u32(wire::Writer::checked_u32(res.is_bridge.size()));
     for (uint8_t v : res.is_bridge) w.u8(v);
 
     size_t nv = res.voronoi_nuclei.size();
-    w.u32(static_cast<uint32_t>(nv));
+    w.u32(wire::Writer::checked_u32(nv));
     for (size_t i = 0; i < nv; ++i) {
         w.i32(res.voronoi_nuclei[i]);
         w.f64(res.voronoi_cx_mm[i]);
@@ -383,7 +437,7 @@ inline std::vector<uint8_t> encode_solve_response(const SolveResult& res) {
     w.f64(rs.mean_detour_ratio);
     w.i32(rs.overlap_cells);
     w.f64(rs.runtime_ms);
-    w.u32(static_cast<uint32_t>(rs.results.size()));
+    w.u32(wire::Writer::checked_u32(rs.results.size()));
     for (const auto& br : rs.results) {
         w.str(br.branch_id);
         w.u8(br.found ? 1 : 0);
@@ -393,7 +447,7 @@ inline std::vector<uint8_t> encode_solve_response(const SolveResult& res) {
         w.f64(br.detour_ratio);
         w.i32(br.via_count);
         w.f64(br.congestion_cost);
-        w.u32(static_cast<uint32_t>(br.path_mm.size()));
+        w.u32(wire::Writer::checked_u32(br.path_mm.size()));
         for (const auto& pt : br.path_mm) {
             w.f64(pt.first);
             w.f64(pt.second);

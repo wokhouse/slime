@@ -1,16 +1,17 @@
 """Board-agnostic geometry, electrical, and architectural craft models (integer nm)."""
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import defaultdict
 from dataclasses import dataclass, field
 import math
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
 import shapely as sh
 from shapely.affinity import rotate, translate
 
-NM = 1_000_000
+from slime.config import DEFAULT_GRID_NM, NM
+from slime.nets import is_ground_net
 
 
 @dataclass(frozen=True)
@@ -208,32 +209,16 @@ def _mst_edges(pts: List[Tuple[int, int]]) -> List[Tuple[Tuple[int, int], Tuple[
     return edges
 
 
-def _segments_cross(a: Tuple[int, int], b: Tuple[int, int], c: Tuple[int, int], d: Tuple[int, int]) -> bool:
-    """Strict proper intersection of two 2D segments (shared endpoints do not count)."""
-    if a == c or a == d or b == c or b == d:
-        return False
-    if max(a[0], b[0]) <= min(c[0], d[0]) or max(c[0], d[0]) <= min(a[0], b[0]):
-        return False
-    if max(a[1], b[1]) <= min(c[1], d[1]) or max(c[1], d[1]) <= min(a[1], b[1]):
-        return False
-
-    def ccw(p, q, r):
-        return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
-
-    d1 = ccw(a, b, c)
-    d2 = ccw(a, b, d)
-    d3 = ccw(c, d, a)
-    d4 = ccw(c, d, b)
-    return ((d1 > 0 and d2 < 0) or (d1 < 0 and d2 > 0)) and (
-        (d3 > 0 and d4 < 0) or (d3 < 0 and d4 > 0)
-    )
-
-
 def count_ratsnest_crossings(
-    spec: BoardSpec, poses: Dict[str, Pose], exclude_nets: Iterable[str] = ("GND", "V33", "SYS_3V3", "CTRL_3V3")
+    spec: BoardSpec, poses: Dict[str, Pose], exclude_nets: Optional[Iterable[str]] = None
 ) -> int:
-    """Vectorized NumPy exact count of proper crossings among MST edges of signal/local nets (~50x faster!)."""
-    skip = set(exclude_nets)
+    """Exact count of proper crossings among MST edges of signal/local nets.
+
+    When `exclude_nets` is None, skips ground/return nets via `slime.nets.is_ground_net`.
+    Uses int64 cross products (exact for boards well beyond KiCad's coordinate range)
+    with a Python-int fallback if coordinates exceed safe int64 product bounds.
+    """
+    skip = set(exclude_nets) if exclude_nets is not None else None
     ax_l, ay_l, bx_l, by_l, nid_l = [], [], [], [], []
     pad_lookup: Dict[Tuple[str, str], PadSpec] = {}
     for r, p in spec.parts.items():
@@ -241,7 +226,12 @@ def count_ratsnest_crossings(
             pad_lookup.setdefault((r, pd.num), pd)
     net_idx = 0
     for net in spec.nets:
-        if net.name in skip or len(net.pins) < 2 or len(net.pins) > 16:
+        if len(net.pins) < 2 or len(net.pins) > 16:
+            continue
+        if skip is not None:
+            if net.name in skip:
+                continue
+        elif is_ground_net(net.name):
             continue
         pts = []
         seen_xy = set()
@@ -263,10 +253,45 @@ def count_ratsnest_crossings(
     m = len(ax_l)
     if m < 2:
         return 0
-    ax = np.asarray(ax_l, dtype=np.float64)
-    ay = np.asarray(ay_l, dtype=np.float64)
-    bx = np.asarray(bx_l, dtype=np.float64)
-    by = np.asarray(by_l, dtype=np.float64)
+
+    max_abs = max(
+        max(abs(v) for v in ax_l),
+        max(abs(v) for v in ay_l),
+        max(abs(v) for v in bx_l),
+        max(abs(v) for v in by_l),
+    )
+    # Safe int64 cross-product bound: (2*max_abs)^2 * 2 < 2^63 => max_abs <= 1_073_741_823 (~1073 mm)
+    if max_abs > 1_000_000_000:
+        count = 0
+        for i in range(m):
+            a1x, a1y, b1x, b1y, n1 = ax_l[i], ay_l[i], bx_l[i], by_l[i], nid_l[i]
+            min1x, max1x = (a1x, b1x) if a1x <= b1x else (b1x, a1x)
+            min1y, max1y = (a1y, b1y) if a1y <= b1y else (b1y, a1y)
+            for j in range(i + 1, m):
+                if n1 == nid_l[j]:
+                    continue
+                a2x, a2y, b2x, b2y = ax_l[j], ay_l[j], bx_l[j], by_l[j]
+                if max1x <= (a2x if a2x <= b2x else b2x) or (a2x if a2x >= b2x else b2x) <= min1x:
+                    continue
+                if max1y <= (a2y if a2y <= b2y else b2y) or (a2y if a2y >= b2y else b2y) <= min1y:
+                    continue
+                if (
+                    (a1x == a2x and a1y == a2y) or (a1x == b2x and a1y == b2y)
+                    or (b1x == a2x and b1y == a2y) or (b1x == b2x and b1y == b2y)
+                ):
+                    continue
+                d1 = (b1x - a1x) * (a2y - a1y) - (b1y - a1y) * (a2x - a1x)
+                d2 = (b1x - a1x) * (b2y - a1y) - (b1y - a1y) * (b2x - a1x)
+                d3 = (b2x - a2x) * (a1y - a2y) - (b2y - a2y) * (a1x - a2x)
+                d4 = (b2x - a2x) * (b1y - a2y) - (b2y - a2y) * (b1x - a2x)
+                if ((d1 > 0 and d2 < 0) or (d1 < 0 and d2 > 0)) and ((d3 > 0 and d4 < 0) or (d3 < 0 and d4 > 0)):
+                    count += 1
+        return count
+
+    ax = np.asarray(ax_l, dtype=np.int64)
+    ay = np.asarray(ay_l, dtype=np.int64)
+    bx = np.asarray(bx_l, dtype=np.int64)
+    by = np.asarray(by_l, dtype=np.int64)
     nid = np.asarray(nid_l, dtype=np.int32)
 
     minx = np.minimum(ax, bx)
@@ -315,9 +340,13 @@ def verify_hard_geometry(spec: BoardSpec, poses: Dict[str, Pose]) -> List[str]:
             if pose.x_nm != part.x0_nm or pose.y_nm != part.y0_nm or norm_angle(pose.ang_deg) != norm_angle(part.ang0_deg):
                 issues.append(f"fixed_moved:{r}")
         else:
-            if not part.can_rotate and norm_angle(pose.ang_deg) != norm_angle(part.ang0_deg):
+            ang_norm = norm_angle(pose.ang_deg)
+            if not part.can_rotate and ang_norm != norm_angle(part.ang0_deg):
                 issues.append(f"forbidden_rotation:{r}")
-            if pose.x_nm != part.x0_nm or pose.y_nm != part.y0_nm or norm_angle(pose.ang_deg) != norm_angle(part.ang0_deg):
+            allowed_angs = {norm_angle(a) for a in part.allowed_angles}
+            if part.allowed_angles and ang_norm not in allowed_angs:
+                issues.append(f"forbidden_angle:{r}:{ang_norm}")
+            if pose.x_nm != part.x0_nm or pose.y_nm != part.y0_nm or ang_norm != norm_angle(part.ang0_deg):
                 moved_refs.add(r)
         courts[r] = part_court_at(part, pose)
 
@@ -333,8 +362,15 @@ def verify_hard_geometry(spec: BoardSpec, poses: Dict[str, Pose]) -> List[str]:
             if d < ob.gap_nm - 1 or (ob.gap_nm == 0 and sh.relate_pattern(c, ob.poly, "T********")):
                 issues.append(f"obstacle:{r}:{ob.id}:{d/NM:.4f}")
 
-    # Check moving rules (e.g., CARTBOY L1 LX relief)
+    # Check moving rules (e.g., CARTBOY L1 LX relief or unfixed PTH drills)
     for mr in spec.moving_rules:
+        if not mr.owners:
+            issues.append(f"moving_rule_missing_owner:{mr.id}")
+            continue
+        missing = [owner for owner in mr.owners if owner not in spec.parts or owner not in poses]
+        if missing:
+            issues.append(f"moving_rule_missing_owner:{mr.id}:{','.join(missing)}")
+            continue
         deltas = []
         for owner in mr.owners:
             p = spec.parts[owner]
@@ -346,7 +382,12 @@ def verify_hard_geometry(spec: BoardSpec, poses: Dict[str, Pose]) -> List[str]:
         dx, dy, da = deltas[0]
         if mr.keep_angle_fixed and da != 0.0:
             issues.append(f"moving_rule_rotated:{mr.id}")
-        poly = translate(mr.poly0, dx, dy)
+        p0 = spec.parts[mr.owners[0]]
+        q0 = poses[mr.owners[0]]
+        if mr.keep_angle_fixed or da == 0.0:
+            poly = translate(mr.poly0, dx, dy)
+        else:
+            poly = transformed_poly(mr.poly0, p0.x0_nm, p0.y0_nm, p0.ang0_deg, q0.x_nm, q0.y_nm, q0.ang_deg)
         if not spec.edge_poly.covers(poly):
             issues.append(f"moving_rule_outside_edge:{mr.id}")
         for ob in spec.obstacles:
@@ -511,7 +552,7 @@ def architectural_metrics(
     # Grid snap fraction (clean 0.25 mm grid)
     snapped_250 = sum(
         1 for r, p in spec.parts.items()
-        if not p.fixed and (poses[r].x_nm % 250_000 == 0) and (poses[r].y_nm % 250_000 == 0)
+        if not p.fixed and (poses[r].x_nm % DEFAULT_GRID_NM == 0) and (poses[r].y_nm % DEFAULT_GRID_NM == 0)
     )
     grid_snap_fraction = snapped_250 / max(1, n_mov)
 

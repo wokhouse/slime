@@ -8,11 +8,12 @@ from pathlib import Path
 from typing import Any
 
 from . import engine, kicad_io
+from .engine import SlimeConfig, SlimeResult
+from .io_utils import atomic_write_json
 from .model import BoardSpec, Pose, verify_hard_geometry
 from .overrides import BoardOverrides, apply_overrides, diagnose_result
 from .plugins import HookContext, load_active_plugins
 from .render import RenderArtifacts, render_kicad_catalog
-from .engine import SlimeConfig, SlimeResult
 
 
 @dataclass
@@ -28,13 +29,11 @@ class PlanArtifacts:
 
 
 def _write_artifacts(plan: PlanArtifacts, directory: Path, board: Path | None) -> None:
-    report = json.dumps(plan.report, indent=2, allow_nan=False) + '\n'
     if board is not None:
         target = directory / f'{board.stem}.placed.kicad_pcb'
         plan.placed_pcb = kicad_io.apply_poses_to_kicad(board, target, plan.result.poses)
     plan.poses_json = kicad_io.save_poses_json(directory / 'poses.json', plan.result.poses)
-    plan.report_json = directory / 'report.json'
-    plan.report_json.write_text(report, encoding='utf-8')
+    plan.report_json = atomic_write_json(directory / 'report.json', plan.report, indent=2)
     plan.overrides_json = directory / 'overrides.json'
     # Exclusive create: even a concurrent editor must win over a new starter.
     try:
@@ -63,8 +62,13 @@ def plan_board(source: str | Path | BoardSpec, *, out_dir: str | Path | None = N
         spec, board = source, None
     else:
         board = Path(source)
-        spec = kicad_io.load_kicad_board(board, face=face)
+        spec = None
     directory = Path(out_dir) if out_dir is not None else None
+    if render and (board is None or directory is None):
+        raise ValueError('render=True requires a .kicad_pcb source and out_dir')
+    if spec is None:
+        assert board is not None
+        spec = kicad_io.load_kicad_board(board, face=face)
     if directory is not None:
         directory.mkdir(parents=True, exist_ok=True)
     if isinstance(overrides, (str, Path)):
@@ -77,13 +81,15 @@ def plan_board(source: str | Path | BoardSpec, *, out_dir: str | Path | None = N
         warm_poses = cfg.warm_poses
     spec, cfg, warm = apply_overrides(spec, cfg, policy, warm_poses=warm_poses)
     cfg = replace(cfg, warm_poses=warm)
+    if remote_url is not None:
+        cfg = replace(cfg, remote_url=remote_url)
     active = load_active_plugins([*policy.hooks, *hooks],
                                  include_defaults=not (disable_default_hooks or policy.disable_default_hooks))
     ctx = HookContext(board, directory, overrides)
+    ctx.config = cfg
     for hook in active:
         spec, cfg = hook.pre_condition(spec, cfg, ctx)
-    if remote_url is not None:
-        cfg = replace(cfg, remote_url=remote_url)
+        ctx.config = cfg
 
     # SL01 rejects *either* incremental input in portfolio mode. Preserve the
     # effective settings (including local-only operation) for any repair hook.
@@ -116,8 +122,6 @@ def plan_board(source: str | Path | BoardSpec, *, out_dir: str | Path | None = N
     report = diagnose_result(spec, result)
     report.update(mode=mode, active_hooks=names, hook_notes=ctx.notes, hook_rank_keys=ranks)
     plan = PlanArtifacts(result, report, None, None, None, None, names)
-    if render and (board is None or directory is None):
-        raise ValueError('render=True requires a .kicad_pcb source and out_dir')
     if directory is not None:
         _write_artifacts(plan, directory, board)
         if render and plan.placed_pcb is not None:
@@ -132,8 +136,5 @@ def plan_board(source: str | Path | BoardSpec, *, out_dir: str | Path | None = N
             )
             plan.report['render'] = plan.render.to_summary()
             if plan.report_json is not None:
-                plan.report_json.write_text(
-                    json.dumps(plan.report, indent=2, allow_nan=False) + '\n',
-                    encoding='utf-8',
-                )
+                atomic_write_json(plan.report_json, plan.report, indent=2)
     return plan
