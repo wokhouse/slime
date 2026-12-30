@@ -32,6 +32,8 @@ _BOOL_CONFIG_FIELDS = (
     "self_heal",
     "heal_starved_thermals",
     "auto_config",
+    "allow_blind_buried_vias",
+    "allow_microvias",
 )
 
 
@@ -168,6 +170,9 @@ class RouteConfig:
     auto_retry_seeds: int = 2
     # Safety cap on per-layer routing grid cells (W * H) to prevent runaway memory allocations
     max_grid_cells: int = DEFAULT_MAX_GRID_CELLS
+    # Span-aware via technologies (default off -> standard through-vias)
+    allow_blind_buried_vias: bool = False
+    allow_microvias: bool = False
 
     def validate(self) -> "RouteConfig":
         """Validate scalar, mapping, and sequence types and bounds; raises ValueError on invalid config."""
@@ -331,6 +336,8 @@ class RouteConfig:
                 "auto_config": {"type": "boolean", "default": True},
                 "auto_retry_seeds": {"type": "integer", "minimum": 0, "default": 2},
                 "max_grid_cells": {"type": "integer", "minimum": 1, "default": DEFAULT_MAX_GRID_CELLS},
+                "allow_blind_buried_vias": {"type": "boolean", "default": False},
+                "allow_microvias": {"type": "boolean", "default": False},
             },
         }
 
@@ -369,6 +376,8 @@ class InMemRouteResult:
     timing_seconds: Dict[str, float] = field(default_factory=dict)
     octilinear_stats: Dict[str, Any] = field(default_factory=dict)
     plane_drop_misses: List[str] = field(default_factory=list)
+    # Optional span-aware via records: (net, x_mm, y_mm, l_lo, l_hi, via_kind)
+    via_spans: List[Tuple[str, float, float, int, int, int]] = field(default_factory=list)
 
 
 def _parse_csv(raw: Optional[str]) -> List[str]:

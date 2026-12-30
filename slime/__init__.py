@@ -84,10 +84,13 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "peel_circuit_web": ("slime.onion", "peel_circuit_web"),
     "solve_onion_skin": ("slime.onion", "solve_onion_skin"),
     # Routing stack
+    "LayerSpec": ("slime.route", "LayerSpec"),
     "PhysarumGuide": ("slime.route", "PhysarumGuide"),
     "RouteConfig": ("slime.route", "RouteConfig"),
+    "ViaTypeSpec": ("slime.route", "ViaTypeSpec"),
     "route_board": ("slime.route", "route_board"),
     "solve_physarum_2layer": ("slime.route", "solve_physarum_2layer"),
+    "solve_physarum_nlayer": ("slime.route", "solve_physarum_nlayer"),
     "enforce_octilinear_tracks": ("slime.route", "enforce_octilinear_tracks"),
     "straighten_octilinear_chains": ("slime.route", "straighten_octilinear_chains"),
     "audit_octilinear_angles": ("slime.route", "audit_octilinear_angles"),

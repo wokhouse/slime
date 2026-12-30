@@ -100,6 +100,70 @@ def _nets_by_name(board: Any) -> Dict[str, Any]:
     }
 
 
+def resolve_via_emit_records(
+    eb: ExtractedBoard,
+    vias: Sequence[ViaPt],
+    via_spans: Optional[Sequence[Tuple[str, float, float, int, int, int]]] = None,
+) -> List[Tuple[str, int, int, int, int, int]]:
+    """Deduplicate via emissions keyed strictly by `(net, x_nm, y_nm, l_lo_id, l_hi_id)`.
+
+    Returns list of `(net, x_nm, y_nm, top_layer_id, bot_layer_id, via_kind)` where
+    `via_kind` is 0=THROUGH, 1=BLIND, 2=BURIED, 3=MICROVIA.
+    """
+    n_rl = len(eb.route_layer_ids)
+    top_default = eb.route_layer_ids[0] if n_rl > 0 else 0
+    bot_default = eb.route_layer_ids[-1] if n_rl > 0 else 2
+    seen: Set[Tuple[str, int, int, int, int]] = set()
+    span_xy_seen: Set[Tuple[str, int, int]] = set()
+    records: List[Tuple[str, int, int, int, int, int]] = []
+
+    if via_spans:
+        for row in via_spans:
+            net, vx, vy, l_lo, l_hi, vkind = row[0], float(row[1]), float(row[2]), int(row[3]), int(row[4]), int(row[5])
+            x_nm = round(vx * NM)
+            y_nm = round(vy * NM)
+            lo_c = max(0, min(n_rl - 1, l_lo)) if n_rl > 0 else 0
+            hi_c = max(0, min(n_rl - 1, l_hi)) if n_rl > 0 else 0
+            if lo_c > hi_c:
+                lo_c, hi_c = hi_c, lo_c
+            top_id = eb.route_layer_ids[lo_c] if n_rl > 0 else top_default
+            bot_id = eb.route_layer_ids[hi_c] if n_rl > 0 else bot_default
+            if vkind == 0:
+                top_id, bot_id = top_default, bot_default
+            vk = (net, x_nm, y_nm, top_id, bot_id)
+            if vk in seen:
+                continue
+            seen.add(vk)
+            span_xy_seen.add((net, x_nm, y_nm))
+            records.append((net, x_nm, y_nm, top_id, bot_id, vkind))
+
+    for row in vias:
+        net = row[0]
+        x_nm = round(float(row[1]) * NM)
+        y_nm = round(float(row[2]) * NM)
+        if len(row) >= 5:
+            l_lo, l_hi = int(row[3]), int(row[4])
+            vkind = int(row[5]) if len(row) >= 6 else (0 if (l_lo == 0 and l_hi == n_rl - 1) else 1)
+            lo_c = max(0, min(n_rl - 1, l_lo)) if n_rl > 0 else 0
+            hi_c = max(0, min(n_rl - 1, l_hi)) if n_rl > 0 else 0
+            if lo_c > hi_c:
+                lo_c, hi_c = hi_c, lo_c
+            top_id = eb.route_layer_ids[lo_c] if n_rl > 0 else top_default
+            bot_id = eb.route_layer_ids[hi_c] if n_rl > 0 else bot_default
+            if vkind == 0:
+                top_id, bot_id = top_default, bot_default
+        else:
+            if via_spans and (net, x_nm, y_nm) in span_xy_seen:
+                continue
+            top_id, bot_id, vkind = top_default, bot_default, 0
+        vk = (net, x_nm, y_nm, top_id, bot_id)
+        if vk in seen:
+            continue
+        seen.add(vk)
+        records.append((net, x_nm, y_nm, top_id, bot_id, vkind))
+    return records
+
+
 def emit_and_refill_kicad(
     eb: ExtractedBoard,
     tracks: List[TrackSeg],
@@ -110,12 +174,15 @@ def emit_and_refill_kicad(
     run_drc: bool = True,
     verify_readonly: bool = True,
     preserve_uuids: Optional[Set[str]] = None,
+    via_spans: Optional[Sequence[Tuple[str, float, float, int, int, int]]] = None,
 ) -> Dict:
     """Emit all tracks and vias natively into KiCad 10 and optionally run canonical zone-refill DRC.
 
     Set `verify_readonly=False` with `double_refill=False` on intermediate self-heal rounds to parse
     `drc-refill1.json` directly and skip the redundant `drc-readonly` invocation until the final pass.
     Pass `preserve_uuids` to leave existing KiCad tracks/arcs/vias untouched in place by UUID.
+    Pass `via_spans` to emit span-aware `VIATYPE_BLIND_BURIED` / `VIATYPE_MICROVIA` vias keyed by
+    `(net, x, y, l_lo, l_hi)`.
     """
     k = pcbnew()
     pcb_path = Path(eb.pcb_path)
@@ -153,22 +220,32 @@ def emit_and_refill_kicad(
             seg.SetNetCode(net_obj.GetNetCode())
         emitted_tracks += 1
 
-    # Net-aware via deduplication (never drop a conflicting via of a different net!)
-    seen_vias: Set[Tuple[str, int, int]] = set()
+    # Net- and span-aware via deduplication keyed by (net, x, y, l_lo, l_hi)
+    via_records = resolve_via_emit_records(eb, vias, via_spans=via_spans)
     via_count = 0
-    for net, vx, vy in vias:
+    viatype_through = k.VIATYPE_THROUGH
+    viatype_blind_buried = getattr(k, "VIATYPE_BLIND_BURIED", viatype_through)
+    viatype_microvia = getattr(k, "VIATYPE_MICROVIA", viatype_blind_buried)
+    for net, x_nm, y_nm, top_id, bot_id, vkind in via_records:
         if net and net not in net_by_name:
             raise ValueError(f"Cannot emit via on unknown board net {net!r}")
-        vk = (net, round(vx * NM), round(vy * NM))
-        if vk in seen_vias:
-            continue
-        seen_vias.add(vk)
         v = k.PCB_VIA(b)
-        v.SetPosition(k.VECTOR2I(vk[1], vk[2]))
-        v.SetWidth(k.F_Cu, eb.via_od_um * 1000)
-        v.SetDrill(eb.via_drill_um * 1000)
-        v.SetViaType(k.VIATYPE_THROUGH)
-        v.SetLayerPair(k.F_Cu, k.B_Cu)
+        v.SetPosition(k.VECTOR2I(x_nm, y_nm))
+        if vkind == 3:
+            v.SetViaType(viatype_microvia)
+            v.SetLayerPair(top_id, bot_id)
+            v.SetWidth(top_id, max(200, int(round(eb.via_od_um * 0.55))) * 1000)
+            v.SetDrill(max(100, int(round(eb.via_drill_um * 0.50))) * 1000)
+        elif vkind in (1, 2) or (top_id != k.F_Cu or bot_id != k.B_Cu):
+            v.SetViaType(viatype_blind_buried)
+            v.SetLayerPair(top_id, bot_id)
+            v.SetWidth(top_id, max(250, int(round(eb.via_od_um * 0.75))) * 1000)
+            v.SetDrill(max(100, int(round(eb.via_drill_um * 0.75))) * 1000)
+        else:
+            v.SetViaType(viatype_through)
+            v.SetLayerPair(k.F_Cu, k.B_Cu)
+            v.SetWidth(k.F_Cu, eb.via_od_um * 1000)
+            v.SetDrill(eb.via_drill_um * 1000)
         b.Add(v)
         net_obj = net_by_name.get(net)
         if net_obj is not None:

@@ -231,6 +231,9 @@ class ExtractedBoard:
     pour_polys: Dict[str, sh.Geometry] = field(default_factory=dict)
     pour_polys_by_layer: Dict[str, Dict[str, sh.Geometry]] = field(default_factory=dict)
     net_classes: Dict[str, Set[str]] = field(default_factory=dict)
+    all_copper_layers: List[str] = field(default_factory=list)
+    all_copper_layer_ids: List[int] = field(default_factory=list)
+    dedicated_plane_layers: Set[str] = field(default_factory=set)
 
 
 def _poly_set_to_shapely(ps) -> sh.Geometry:
@@ -1318,4 +1321,7 @@ def extract_board(
         pour_polys=pour_polys,
         pour_polys_by_layer=pour_polys_by_layer,
         net_classes=net_classes,
+        all_copper_layers=[ln for _, ln in all_cu],
+        all_copper_layer_ids=[lid for lid, _ in all_cu],
+        dedicated_plane_layers=set(ded_set),
     )
