@@ -73,10 +73,10 @@ On an RTX 4090 (`sm_89`, 72 MB L2), batched CUDA solves dropped from 0.952 ms pe
 ## Hardware example
 
 <p align="center">
-  <img src="assets/showcase-54mm-3d.png" alt="Populated 54 mm circular 2-layer PCB routed end to end by slime" width="100%">
+  <img src="assets/showcase-54mm-3d.png" alt="Populated 54 mm circular 2-layer whale-talkie WT-54v2 PCB placed and routed end to end by slime" width="100%">
 </p>
 
-We placed and routed a 54 mm 2-layer audio and ESP32 pendant end to end with `slime`. The board carries 75 SMT parts, four M3 mounting holes, and bare ENIG wire pads. KiCad 10 DRC reported 0 violations, 0 unconnected nets, and 0 schematic parity errors across 1,578.0 mm of copper. The final layout uses 103 ground return vias and 1,709 pure `0°/45°/90°` segments.
+We placed and routed a 54 mm 2-layer ESP32 + WM8904 audio pendant ([whale-talkie `WT-54v2`](https://github.com/wokhouse/whale-talkie/tree/main/whale-talkie-54mm-slime-v2)) end to end with `slime` (including the `made with slime` silkscreen badge on the back edge and icon on the front). The board carries 99 SMT parts (38 unique SKUs, 8 parts placed at 45°), two M3 mounting holes, a lanyard cutout, and a clean chord-trimmed antenna keepout. The router converged in 38.8 s with KiCad 10 DRC reporting 0 violations, 0 unconnected nets, and 0 schematic parity errors across 1,233.1 mm of copper, 1,251 pure `0°/45°/90°` segments (`0.000°` max angle error), 143 signal / 149 ground `0.50/0.30 mm` vias, and a 100.0% continuous `1,603.3 mm²` `B.Cu` ground plane.
 
 ## Quick start (local)
 
