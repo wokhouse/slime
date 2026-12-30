@@ -674,23 +674,32 @@ def _verify_live_matches_disk(board: Any, disk_text: str) -> None:
     if callable(get_zones):
         live_zones: Counter[Tuple[Any, ...]] = Counter()
         for z in get_zones():
-            is_ko = bool(
-                getattr(z, "is_rule_area", False)
-                or (callable(getattr(z, "is_rule_area", None)) and z.is_rule_area())
-                or getattr(z, "keepout", None) is not None
-                or getattr(z, "rule_area_settings", None) is not None
-            )
+            raw_is_ko = getattr(z, "is_rule_area", None)
+            if callable(raw_is_ko):
+                is_ko = bool(raw_is_ko())
+            elif raw_is_ko is not None:
+                is_ko = bool(raw_is_ko)
+            else:
+                is_ko = bool(
+                    getattr(z, "keepout", None) is not None
+                    or getattr(z, "rule_area_settings", None) is not None
+                )
             z_net = _item_net_name(z) if not is_ko else ""
             raw_layers = getattr(z, "layers", None) or ()
             z_layers = tuple(sorted(int(x) for x in raw_layers if _is_valid_ipc_layer_id(x)))
             pts_nm: List[Tuple[int, int]] = []
             outline = getattr(z, "outline", None)
             if outline is not None:
-                raw_pts = getattr(outline, "points", None)
-                if raw_pts is None and hasattr(outline, "outline"):
-                    raw_pts = getattr(outline.outline, "points", None)
-                if raw_pts is not None:
-                    pts_nm = [_vec_xy_nm(p) for p in raw_pts]
+                poly_line = getattr(outline, "outline", outline)
+                raw_nodes = getattr(poly_line, "nodes", None)
+                if raw_nodes is not None:
+                    for nd in raw_nodes:
+                        pt_obj = getattr(nd, "point", nd)
+                        pts_nm.append(_vec_xy_nm(pt_obj))
+                else:
+                    raw_pts = getattr(poly_line, "points", None)
+                    if raw_pts is not None:
+                        pts_nm = [_vec_xy_nm(p) for p in raw_pts]
             live_zones[(is_ko, z_net, z_layers, tuple(pts_nm))] += 1
 
         disk_zones: Counter[Tuple[Any, ...]] = Counter()

@@ -385,45 +385,85 @@ def _pour_net_pads_connected_to_pour(
         if lock_ln not in pour_layer_names or lock_ln not in eb.route_layers:
             return False
         pour_ridxs = {eb.route_layers.index(lock_ln)}
-    pour_poly = eb.pour_polys.get(net_name)
-    has_poly = pour_poly is not None and not pour_poly.is_empty
-    pour_pieces: List[sh.Polygon] = []
-    if has_poly:
-        if isinstance(pour_poly, sh.Polygon):
-            pour_pieces = [pour_poly]
-        else:
-            pour_pieces = [g for g in getattr(pour_poly, "geoms", ()) if isinstance(g, sh.Polygon) and not g.is_empty]
-        if not pour_pieces:
+    # Use per-layer pour polygons scoped strictly to the allowed/locked `pour_ridxs` so a B.Cu pour
+    # never bridges disconnected F.Cu pours when the net is locked to F.Cu (or has no vertical vias).
+    by_layer_map = (getattr(eb, "pour_polys_by_layer", None) or {}).get(net_name)
+    layer_pieces: List[Tuple[int, sh.Polygon]] = []
+    if by_layer_map:
+        for rli in sorted(pour_ridxs):
+            ln_r = eb.route_layers[rli]
+            g_l = by_layer_map.get(ln_r)
+            if g_l is None or g_l.is_empty:
+                continue
+            if isinstance(g_l, sh.Polygon):
+                layer_pieces.append((rli, g_l))
+            else:
+                for sub in getattr(g_l, "geoms", ()):
+                    if isinstance(sub, sh.Polygon) and not sub.is_empty:
+                        layer_pieces.append((rli, sub))
+        if not layer_pieces:
             return False
-    matched_piece_idxs: Set[int] = set()
-    for pk in pks:
+    else:
+        pour_poly = eb.pour_polys.get(net_name)
+        if pour_poly is not None and not pour_poly.is_empty:
+            pieces = [pour_poly] if isinstance(pour_poly, sh.Polygon) else [
+                g for g in getattr(pour_poly, "geoms", ()) if isinstance(g, sh.Polygon) and not g.is_empty
+            ]
+            if not pieces:
+                return False
+            for rli in sorted(pour_ridxs):
+                for piece in pieces:
+                    layer_pieces.append((rli, piece))
+
+    if not layer_pieces:
+        return True
+
+    # Require ALL pads of `net_name` to share one connected component of same-layer pour pieces
+    # joined ONLY through multi-layer/PTH pads that contact both pieces (never via un-via'd cross-layer overlap).
+    n_p = len(pks)
+    n_z = len(layer_pieces)
+    parent = list(range(n_p + n_z))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for pi, pk in enumerate(pks):
         pinfo = eb.pads.get(pk)
         if pinfo is None:
             return False
         shared = set(pinfo.layers) & pour_ridxs
         if not shared:
             return False
-        if has_poly:
-            pad_pieces: Set[int] = set()
-            for rli in shared:
-                pg = pinfo.cu_polys.get(rli)
-                if pg is not None and not pg.is_empty:
-                    for pi, piece in enumerate(pour_pieces):
-                        if piece.intersects(pg):
-                            pad_pieces.add(pi)
-            if not pad_pieces:
-                for pi, piece in enumerate(pour_pieces):
-                    if sh.contains_xy(piece, pinfo.xy_mm[0], pinfo.xy_mm[1]):
-                        pad_pieces.add(pi)
-            if not pad_pieces:
-                return False
-            if not matched_piece_idxs:
-                matched_piece_idxs = set(pad_pieces)
-            else:
-                matched_piece_idxs &= pad_pieces
-                if not matched_piece_idxs:
-                    return False
-    return True
+        touched_any = False
+        for zi, (zrli, zpoly) in enumerate(layer_pieces):
+            if zrli not in shared:
+                continue
+            pg = pinfo.cu_polys.get(zrli)
+            if (pg is not None and not pg.is_empty and zpoly.intersects(pg)) or sh.contains_xy(
+                zpoly, pinfo.xy_mm[0], pinfo.xy_mm[1]
+            ):
+                _union(pi, n_p + zi)
+                touched_any = True
+        if not touched_any:
+            return False
+
+    for z1 in range(n_z):
+        l1, g1 = layer_pieces[z1]
+        for z2 in range(z1 + 1, n_z):
+            l2, g2 = layer_pieces[z2]
+            if l1 == l2 and g1.intersects(g2):
+                _union(n_p + z1, n_p + z2)
+
+    root0 = _find(0)
+    return all(_find(i) == root0 for i in range(1, n_p))
 
 
 def _unconnected_pad_components(

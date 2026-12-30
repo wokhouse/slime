@@ -348,8 +348,20 @@ def _extract_srj_trace_segments_with_dims(
                 prev_wire = (kl, w, pt)
             elif rtype == "via":
                 vias.append((net, float(item["x"]), float(item["y"])))
-                raw_od = item.get("outer_diameter") or item.get("outerDiameter") or item.get("diameter") or item.get("via_diameter")
-                raw_dr = item.get("hole_diameter") or item.get("holeDiameter") or item.get("drill") or item.get("drill_diameter")
+                raw_od = (
+                    item.get("outer_diameter")
+                    or item.get("outerDiameter")
+                    or item.get("via_outer_diameter")
+                    or item.get("via_diameter")
+                    or item.get("diameter")
+                )
+                raw_dr = (
+                    item.get("hole_diameter")
+                    or item.get("holeDiameter")
+                    or item.get("via_hole_diameter")
+                    or item.get("drill_diameter")
+                    or item.get("drill")
+                )
                 od = float(raw_od) if raw_od is not None else float(default_via_od_mm)
                 dr = float(raw_dr) if raw_dr is not None else float(default_via_drill_mm)
                 via_dims.append((od, dr))

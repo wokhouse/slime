@@ -1065,7 +1065,6 @@ def make_internal_drc_report(
     hole_clr_mm = max(eb.hole_clr_um, eb.clearance_um) / 1000.0
     h2h_mm = eb.hole_to_hole_um / 1000.0
     min_track_mm = (eb.width_um[0] / 1000.0) if getattr(eb, "width_um", None) else 0.0
-    via_r = result.via_od_mm / 2.0
     violations: List[Dict[str, Any]] = []
     unconnected_items: List[Dict[str, Any]] = []
 
@@ -1427,9 +1426,15 @@ def make_internal_drc_report(
     for net, li, w_mm, p0, p1 in result.tracks:
         seg = sh.LineString([p0, p1]) if math.hypot(p1[0] - p0[0], p1[1] - p0[1]) >= 1e-6 else sh.Point(p0)
         tracks_by_net[net].append((int(li), float(w_mm), seg))
-    vias_by_net: Dict[str, List[Tuple[float, float, sh.Geometry]]] = defaultdict(list)
-    for net, vx, vy in result.vias:
-        vias_by_net[net].append((float(vx), float(vy), sh.Point(vx, vy)))
+    raw_via_dims_conn = getattr(result, "_via_dims_mm", None)
+    vias_by_net: Dict[str, List[Tuple[float, float, float, sh.Geometry]]] = defaultdict(list)
+    for idx_v, (net, vx, vy) in enumerate(result.vias):
+        od_v = (
+            float(raw_via_dims_conn[idx_v][0])
+            if (raw_via_dims_conn and idx_v < len(raw_via_dims_conn))
+            else float(result.via_od_mm)
+        )
+        vias_by_net[net].append((float(vx), float(vy), od_v / 2.0, sh.Point(vx, vy)))
 
     pour_nets = set(getattr(eb, "pour_nets", ()) or ())
     pour_geoms_by_net: Dict[str, List[Tuple[int, sh.Geometry]]] = getattr(eb, "_pour_geoms_by_net", None) or {}
@@ -1511,25 +1516,25 @@ def make_internal_drc_report(
                     if gt.distance(pg) <= wt / 2.0 + conn_eps:
                         _uf_union(i, node_t)
             # Via-to-track contact (through-vias bridge all routing layers)
-            for vi_idx, (_vx, _vy, vpt) in enumerate(net_vias):
+            for vi_idx, (_vx, _vy, vr_i, vpt) in enumerate(net_vias):
                 node_v = n_pads + n_tracks + vi_idx
-                for idx_t in ttree.query(vpt, predicate="dwithin", distance=via_r + max_tw / 2.0 + conn_eps + 0.01):
+                for idx_t in ttree.query(vpt, predicate="dwithin", distance=vr_i + max_tw / 2.0 + conn_eps + 0.01):
                     node_t, wt, gt = tlist[idx_t]
-                    if vpt.distance(gt) <= via_r + wt / 2.0 + conn_eps:
+                    if vpt.distance(gt) <= vr_i + wt / 2.0 + conn_eps:
                         _uf_union(node_v, node_t)
 
         # Via-to-pad and via-to-via contact
         if net_vias:
-            for vi_idx, (vx, vy, vpt) in enumerate(net_vias):
+            for vi_idx, (vx, vy, vr_i, vpt) in enumerate(net_vias):
                 node_v = n_pads + n_tracks + vi_idx
                 for i, p in enumerate(net_pads_list):
                     for pg in p.cu_polys.values():
-                        if pg is not None and not pg.is_empty and vpt.distance(pg) <= via_r + conn_eps:
+                        if pg is not None and not pg.is_empty and vpt.distance(pg) <= vr_i + conn_eps:
                             _uf_union(node_v, i)
                             break
                 for vj_idx in range(vi_idx + 1, n_vias):
-                    ox, oy, _ = net_vias[vj_idx]
-                    if math.hypot(vx - ox, vy - oy) <= 2.0 * via_r + conn_eps:
+                    ox, oy, vr_j, _ = net_vias[vj_idx]
+                    if math.hypot(vx - ox, vy - oy) <= vr_i + vr_j + conn_eps:
                         _uf_union(node_v, n_pads + n_tracks + vj_idx)
 
         # Layer-scoped copper pour nodes: join ONLY on same layer or through real vertical copper (vias/PTH pads).
@@ -1544,8 +1549,8 @@ def make_internal_drc_report(
                 for node_t, wt, gt in net_tracks_by_layer.get(pli, ()):
                     if gt.distance(pgeom) <= wt / 2.0 + conn_eps:
                         _uf_union(node_t, node_p)
-                for vi_idx, (_vx, _vy, vpt) in enumerate(net_vias):
-                    if vpt.distance(pgeom) <= via_r + conn_eps:
+                for vi_idx, (_vx, _vy, vr_i, vpt) in enumerate(net_vias):
+                    if vpt.distance(pgeom) <= vr_i + conn_eps:
                         _uf_union(n_pads + n_tracks + vi_idx, node_p)
             for p1 in range(n_pours):
                 li1, g1 = net_pours[p1]

@@ -229,6 +229,7 @@ class ExtractedBoard:
     pin_node_fallbacks: List[str] = field(default_factory=list)
     pour_layers: Dict[str, Set[str]] = field(default_factory=dict)
     pour_polys: Dict[str, sh.Geometry] = field(default_factory=dict)
+    pour_polys_by_layer: Dict[str, Dict[str, sh.Geometry]] = field(default_factory=dict)
     net_classes: Dict[str, Set[str]] = field(default_factory=dict)
 
 
@@ -587,6 +588,7 @@ def extract_board(
     pour_nets: Set[str] = set()
     pour_layers: Dict[str, Set[str]] = defaultdict(set)
     pour_geom_lists: Dict[str, List[sh.Geometry]] = defaultdict(list)
+    pour_layer_geom_lists: Dict[str, Dict[str, List[sh.Geometry]]] = defaultdict(lambda: defaultdict(list))
     plane_nets: Dict[str, List[str]] = defaultdict(list)
     zones_by_layer: Dict[str, List[str]] = defaultdict(list)
     for z in b.Zones():
@@ -601,8 +603,14 @@ def extract_board(
                     ln_z = b.GetLayerName(lid)
                     zones_by_layer[ln_z].append(nn)
                     pour_layers[nn].add(ln_z)
+                    if not zp_pour.is_empty:
+                        pour_layer_geom_lists[nn][ln_z].append(zp_pour)
     pour_polys: Dict[str, sh.Geometry] = {
         nn: sh.unary_union(gs) for nn, gs in pour_geom_lists.items() if gs
+    }
+    pour_polys_by_layer: Dict[str, Dict[str, sh.Geometry]] = {
+        nn: {ln_z: sh.unary_union(gs) for ln_z, gs in by_l.items() if gs}
+        for nn, by_l in pour_layer_geom_lists.items()
     }
 
     if dedicated_plane_layers is not None:
@@ -1302,5 +1310,6 @@ def extract_board(
         pin_node_fallbacks=pin_node_fallbacks,
         pour_layers=dict(pour_layers),
         pour_polys=pour_polys,
+        pour_polys_by_layer=pour_polys_by_layer,
         net_classes=net_classes,
     )
