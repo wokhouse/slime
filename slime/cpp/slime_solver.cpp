@@ -728,7 +728,7 @@ class Search {
         return result;
     }
 
-    int refine(SolveResult current, double budget, double audit_ms) {
+    int refine(SolveResult& current, double budget, double audit_ms) {
         const Time start = Clock::now();
         // Leave headroom for completing an in-flight SAT query and restoring
         // the transaction when the cooperative deadline fires.
@@ -812,7 +812,7 @@ public:
             if (warm) budget = std::min(budget,45.-elapsed(start)-times.route_ms);
             if (budget > 1.35*times.route_ms) {
                 t = Clock::now();
-                out.alns_accepted = refine(std::move(incumbent),budget,times.route_ms);
+                out.alns_accepted = refine(incumbent,budget,times.route_ms);
                 times.alns_ms = elapsed(t);
             }
         }

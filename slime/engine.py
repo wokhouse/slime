@@ -24,8 +24,7 @@ from urllib.parse import urlsplit
 import numpy as np
 import shapely as sh
 
-from .detour import BranchSpec, DetourResult
-from .model import BoardSpec, NetSpec, Pose, architectural_metrics, verify_hard_geometry
+from .model import BoardSpec, BranchSpec, DetourResult, NetSpec, Pose, architectural_metrics, verify_hard_geometry
 
 
 @dataclass(frozen=True)
@@ -48,6 +47,7 @@ class SlimeConfig:
     remote_url: str | None = None
     verify: bool = False
     compute_metrics: bool = True
+    physarum_feedback_epochs: int = 1
 
 
 def _polygons(g):

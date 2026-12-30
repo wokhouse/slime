@@ -451,8 +451,9 @@ int emit_error(const std::string& msg, uint8_t** out_buf, size_t* out_len) {
     std::memcpy(buf + 4, &st, 4);
     std::memcpy(buf + 8, &ms, 4);
     std::memcpy(buf + 12, msg.data(), msg.size());
-    *out_buf = buf;
-    *out_len = sz;
+    if (out_buf) *out_buf = buf;
+    else std::free(buf);
+    if (out_len) *out_len = sz;
     return 1;
 }
 
@@ -496,8 +497,8 @@ extern "C" int slime_physarum_solve_binary(
         return emit_error("PH01 payload size mismatch", out_buf, out_len);
 
     const uint8_t* h_valid = req_buf + 40;
-    const float* h_resist = reinterpret_cast<const float*>(req_buf + 40 + M);
-    const float* h_sources = reinterpret_cast<const float*>(req_buf + 40 + M + M * 4);
+    const void* h_resist = req_buf + 40 + M;
+    const void* h_sources = req_buf + 40 + M + M * 4;
 
     std::string err_out;
     uint8_t* d_valid = nullptr;
@@ -575,11 +576,13 @@ extern "C" int slime_physarum_solve_binary(
                                               d_dx, d_dy, d_dd1, d_dd2, d_dv);
     }
 
-    // Final weights & field extraction
-    k_compute_weights_and_diag<<<grid_m, blk>>>(nx, ny, nl, d_valid,
-                                                d_lx, d_ly, d_ld1, d_ld2, d_lv,
-                                                d_dx, d_dy, d_dd1, d_dd2, d_dv,
-                                                d_wx, d_wy, d_wd1, d_wd2, d_wv, d_invd);
+    // Final field extraction (only compute weights when n_iters == 0 so Q uses w_old matching x_old)
+    if (n_iters == 0) {
+        k_compute_weights_and_diag<<<grid_m, blk>>>(nx, ny, nl, d_valid,
+                                                    d_lx, d_ly, d_ld1, d_ld2, d_lv,
+                                                    d_dx, d_dy, d_dd1, d_dd2, d_dv,
+                                                    d_wx, d_wy, d_wd1, d_wd2, d_wv, d_invd);
+    }
     k_extract_fields<<<grid_m, blk>>>(nx, ny, nl, K, d_valid,
                                       d_dx, d_dy, d_dd1, d_dd2, d_dv,
                                       d_wx, d_wy, d_wd1, d_wd2, d_wv, d_x,

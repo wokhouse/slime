@@ -14,7 +14,7 @@ from slime.render import (
     preset_fingerprint,
     render_kicad_catalog,
 )
-from slime.test_onion import make_two_onion_board
+from slime.test_fixtures import make_two_onion_board
 
 
 class RenderUnitTests(unittest.TestCase):

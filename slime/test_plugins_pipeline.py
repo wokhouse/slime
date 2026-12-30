@@ -11,7 +11,7 @@ from unittest.mock import patch
 from slime import engine, plugins
 from slime.model import NetSpec
 from slime.engine import SlimeConfig
-from slime.test_onion import make_two_onion_board
+from slime.test_fixtures import make_two_onion_board
 
 try:
     import pcbnew

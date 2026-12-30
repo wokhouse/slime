@@ -353,7 +353,7 @@ void astar(const Window& w, Result& r, const Congestion* costs, std::vector<int>
         for (int i = 0; i < 8; ++i) {
             const int v = dy[i]*w.stride, id = cur.id+dx[i]+v;
             if (s.blocked[id]) continue;
-            if (i >= 4 && s.blocked[cur.id+dx[i]] && s.blocked[cur.id+v]) continue;
+            if (i >= 4 && (s.blocked[cur.id+dx[i]] || s.blocked[cur.id+v])) continue;
             relax(id,cur.x+dx[i],cur.y+dy[i],i >= 4 ? diag : 1);
         }
         if (two) {

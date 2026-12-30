@@ -51,11 +51,11 @@ static inline int is_blocked_via(const Router *rt, int net, int u) {
     return v != 0 && v != net;
 }
 
-static void heap_push(Router *rt, int p, float g, float f) {
+static int heap_push(Router *rt, int p, float g, float f) {
     if (rt->heap_len + 2 >= rt->heap_cap) {
         int ncap = rt->heap_cap * 2;
         Entry *nh = (Entry *)realloc(rt->heap, (size_t)ncap * sizeof(Entry));
-        if (!nh) return;
+        if (!nh) return -1;
         rt->heap = nh;
         rt->heap_cap = ncap;
     }
@@ -67,6 +67,7 @@ static void heap_push(Router *rt, int p, float g, float f) {
     rt->heap[i].p = p;
     rt->heap[i].g = g;
     rt->heap[i].f = f;
+    return 0;
 }
 
 static inline Entry heap_pop(Router *rt) {

@@ -1,22 +1,10 @@
-"""Board-agnostic architectural slime PCB placement engine.
-
-Public API:
-    from slime import (
-        BoardSpec, PartSpec, PadSpec, ObstacleSpec, MovingRuleSpec, NetSpec, Pose,
-        BranchSpec, DetourRouter, ModuleSpec, MacroTemplate,
-        synthesize_macro_templates, solve_architectural,
-        architectural_metrics, count_ratsnest_crossings, verify_hard_geometry,
-    )
-"""
-from slime.architect import ArchitectResult, solve_architectural
-from slime.detour import BranchSpec, DetourResult, DetourRouter
+"""Board-agnostic slime PCB placement and routing engine."""
 from slime.kicad_io import (
     apply_poses_to_kicad,
     load_kicad_board,
     load_poses_json,
     save_poses_json,
 )
-from slime.onion import OnionResult, OnionWeb, peel_circuit_web, solve_onion_skin
 from slime.overrides import BoardOverrides, apply_overrides, diagnose_result
 from slime.pipeline import PlanArtifacts, plan_board
 from slime.plugins import (
@@ -42,6 +30,8 @@ from slime.engine import (
 from slime.model import (
     NM,
     BoardSpec,
+    BranchSpec,
+    DetourResult,
     MovingRuleSpec,
     NetSpec,
     ObstacleSpec,
@@ -61,7 +51,6 @@ from slime.route import (
     solve_physarum_2layer,
     straighten_octilinear_chains,
 )
-from slime.synth import MacroTemplate, ModuleSpec, synthesize_macro_templates
 
 __all__ = [
     "NM",
@@ -74,16 +63,6 @@ __all__ = [
     "Pose",
     "BranchSpec",
     "DetourResult",
-    "DetourRouter",
-    "ModuleSpec",
-    "MacroTemplate",
-    "ArchitectResult",
-    "synthesize_macro_templates",
-    "solve_architectural",
-    "OnionWeb",
-    "OnionResult",
-    "peel_circuit_web",
-    "solve_onion_skin",
     "SlimeConfig",
     "SlimeResult",
     "BranchRouteResult",

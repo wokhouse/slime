@@ -1,4 +1,4 @@
-"""Universal KiCad 10 native board extractor and fast PIL-rasterized static obstacle builder."""
+"""Universal KiCad 10 native board extractor and Shapely-rasterized static obstacle builder."""
 from __future__ import annotations
 
 from collections import defaultdict
@@ -6,12 +6,13 @@ from dataclasses import dataclass, field
 import math
 from pathlib import Path
 import shutil
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
-from PIL import Image, ImageDraw
-import pcbnew as k
 import shapely as sh
+
+from slime._kicad import get_pcbnew, shape_poly_set_to_shapely
+from slime.sexpr_io import clone_non_keepout_zones_sexpr, parse_kicad_dru
 
 NM = 1_000_000
 
@@ -66,25 +67,8 @@ class ExtractedBoard:
     slot_clr_mm: float = 0.0
 
 
-def _poly_set_to_shapely(ps: k.SHAPE_POLY_SET) -> sh.Geometry:
-    polys = []
-    for i in range(ps.OutlineCount()):
-        loop = ps.Outline(i)
-        ext = [(loop.CPoint(j).x / NM, loop.CPoint(j).y / NM) for j in range(loop.PointCount())]
-        if len(ext) < 3:
-            continue
-        holes = []
-        for hi in range(ps.HoleCount(i)):
-            hloop = ps.Hole(i, hi)
-            hpts = [(hloop.CPoint(j).x / NM, hloop.CPoint(j).y / NM) for j in range(hloop.PointCount())]
-            if len(hpts) >= 3:
-                holes.append(hpts)
-        p = sh.Polygon(ext, holes)
-        if not p.is_valid:
-            p = p.buffer(0)
-        if not p.is_empty:
-            polys.append(p)
-    return sh.unary_union(polys) if polys else sh.Polygon()
+def _poly_set_to_shapely(ps) -> sh.Geometry:
+    return shape_poly_set_to_shapely(ps, scale=1.0 / NM)
 
 
 def restore_donor_copper_zones(target_pcb: Path, donor_pcb: Path) -> int:
@@ -92,112 +76,15 @@ def restore_donor_copper_zones(target_pcb: Path, donor_pcb: Path) -> int:
 
     Preserves ALL target footprints, poses, and rule areas (including translated L1 LX relief!).
     """
-    k.SwigPyIterator.next = k.SwigPyIterator.__next__
+    k = get_pcbnew()
     bt = k.LoadBoard(str(target_pcb))
     existing_pours = [z for z in bt.Zones() if not z.GetIsRuleArea()]
     if existing_pours:
         return len(existing_pours)
 
-    bd = k.LoadBoard(str(donor_pcb))
-    donor_pours = [z for z in bd.Zones() if not z.GetIsRuleArea()]
-    if not donor_pours:
-        return 0
-
-    # Clone donor pour zones cleanly via pcbnew Duplicate / Add (or s-expression if simpler)
-    # Using s-expression copy of `(zone ...)` blocks that do NOT contain `(keepout ...)` guarantees
-    # 100% exact KiCad 10 zone settings (thermal relief, hatch, priority, clearance, min thickness)!
-    t_text = target_pcb.read_text()
-    d_text = donor_pcb.read_text()
-
-    def extract_top_level_zones(src: str) -> List[str]:
-        zones = []
-        idx = 0
-        n = len(src)
-        while True:
-            pos = src.find("\n\t(zone\n", idx)
-            if pos == -1:
-                pos = src.find("\n  (zone", idx)
-            if pos == -1:
-                break
-            start = pos + 1
-            depth = 0
-            in_str = False
-            esc = False
-            i = start
-            while i < n:
-                ch = src[i]
-                if esc:
-                    esc = False
-                elif ch == "\\" and in_str:
-                    esc = True
-                elif ch == '"':
-                    in_str = not in_str
-                elif not in_str:
-                    if ch == "(":
-                        depth += 1
-                    elif ch == ")":
-                        depth -= 1
-                        if depth == 0:
-                            zones.append(src[start : i + 1])
-                            idx = i + 1
-                            break
-                i += 1
-            else:
-                break
-        return zones
-
-    # Keep only non-rule copper zones, stripping stale (filled_polygon ...) blocks so refill generates fresh copper
-    def strip_filled_polygons(zblock: str) -> str:
-        out = []
-        i = 0
-        n = len(zblock)
-        while i < n:
-            pos = zblock.find("(filled_polygon", i)
-            if pos == -1:
-                out.append(zblock[i:])
-                break
-            out.append(zblock[i:pos])
-            depth = 0
-            in_str = False
-            esc = False
-            j = pos
-            while j < n:
-                ch = zblock[j]
-                if esc:
-                    esc = False
-                elif ch == "\\" and in_str:
-                    esc = True
-                elif ch == '"':
-                    in_str = not in_str
-                elif not in_str:
-                    if ch == "(":
-                        depth += 1
-                    elif ch == ")":
-                        depth -= 1
-                        if depth == 0:
-                            i = j + 1
-                            break
-                j += 1
-            else:
-                break
-        return "".join(out)
-
-    added = []
-    for zb in extract_top_level_zones(d_text):
-        if "(keepout" in zb:
-            continue
-        # Remap net index in target board by net name via pcbnew reload after insertion!
-        added.append(strip_filled_polygons(zb))
-    if not added:
-        return 0
-
-    # Insert right before final closing ')' of (kicad_pcb ...)
-    last_paren = t_text.rfind(")")
-    assert last_paren > 0
-    merged = t_text[:last_paren] + "\n" + "\n".join(added) + "\n)\n"
+    merged = clone_non_keepout_zones_sexpr(donor_pcb.read_text(), target_pcb.read_text())
     target_pcb.write_text(merged)
 
-    # Re-open with pcbnew to normalize net IDs of the restored zones by net name & save cleanly!
     b2 = k.LoadBoard(str(target_pcb))
     by_name = {b2.FindNet(i).GetNetname(): b2.FindNet(i) for i in range(b2.GetNetCount()) if b2.FindNet(i)}
     cnt = 0
@@ -207,7 +94,8 @@ def restore_donor_copper_zones(target_pcb: Path, donor_pcb: Path) -> int:
             if nn in by_name:
                 z.SetNet(by_name[nn])
             cnt += 1
-    assert k.SaveBoard(str(target_pcb), b2, True)
+    if not k.SaveBoard(str(target_pcb), b2, True):
+        raise RuntimeError(f"KiCad could not save {target_pcb}")
     return cnt
 
 
@@ -244,7 +132,7 @@ def extract_board(
     dedicated_plane_layers: Optional[Sequence[str]] = None,
 ) -> ExtractedBoard:
     """Extract all geometry, rules, nets, and pre-rasterized multi-width obstacle maps from a KiCad 10 board."""
-    k.SwigPyIterator.next = k.SwigPyIterator.__next__
+    k = get_pcbnew()
     b = k.LoadBoard(str(pcb_path))
     ds = b.GetDesignSettings()
 
@@ -306,20 +194,14 @@ def extract_board(
     hole_clr_um = max(180, round(ds.m_HoleClearance / 1000))
     hole_to_hole_um = max(220, round(ds.m_HoleToHoleMin / 1000))
     edge_clr_um = max(250, round(ds.m_CopperEdgeClearance / 1000))
-    # Parse optional .kicad_dru custom hole/edge/pad clearance floors conservatively!
-    dru_path = pcb_path.with_suffix(".kicad_dru")
-    dru_hole_um = hole_clr_um
-    dru_slot_hole_um = hole_clr_um
-    if dru_path.is_file():
-        import re
-        dru_txt = dru_path.read_text()
-        for m in re.finditer(r"hole_clearance\s*\(\s*min\s+([0-9.]+)\s*mm", dru_txt):
-            val_um = round(float(m.group(1)) * 1000)
-            if val_um <= 280:
-                dru_hole_um = max(dru_hole_um, val_um)
-            else:
-                dru_slot_hole_um = max(dru_slot_hole_um, val_um)
-    hole_clr_um = max(hole_clr_um, dru_hole_um)
+    # Parse optional .kicad_dru custom hole/edge/pad clearance floors with full S-expr parser
+    dru = parse_kicad_dru(pcb_path.with_suffix(".kicad_dru"))
+    dru_slot_hole_um = max(hole_clr_um, dru.slot_hole_clearance_um)
+    hole_clr_um = max(hole_clr_um, dru.hole_clearance_um)
+    clearance_um = max(clearance_um, dru.clearance_um)
+    min_track_um = max(min_track_um, dru.track_width_um)
+    hole_to_hole_um = max(hole_to_hole_um, dru.hole_to_hole_um)
+    edge_clr_um = max(edge_clr_um, dru.edge_clearance_um)
 
     if width_um is None:
         if copper_count <= 2:

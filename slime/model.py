@@ -530,9 +530,14 @@ def architectural_metrics(
                 nearest.append(dmin / NM)
             avenue_mm = float(np.median(nearest))
 
+    from slime.physics.inductance import estimate_board_loop_inductance
+
+    loop_phys = estimate_board_loop_inductance(spec, poses)
     return {
         "weighted_hpwl_mm": round(weighted_hpwl, 4),
         "local_loop_mm": round(local_loop_mm, 4),
+        "loop_inductance_nh": loop_phys["loop_inductance_nh"],
+        "loop_area_mm2": loop_phys["loop_area_mm2"],
         "bus_hpwl_mm": round(bus_hpwl_mm, 4),
         "signal_mst_mm": round(total_mst_mm, 4),
         "ratsnest_crossings": int(crossings),
@@ -543,3 +548,25 @@ def architectural_metrics(
         "grid_snap_fraction": round(grid_snap_fraction, 4),
         "median_avenue_mm": round(avenue_mm, 4),
     }
+
+
+@dataclass(frozen=True)
+class BranchSpec:
+    id: str
+    net: str
+    a: Tuple[str, str]  # (ref, pad_num)
+    b: Tuple[str, str]  # (ref, pad_num)
+    width_mm: float
+    weight: float = 1.0
+    front_only: bool = False
+
+
+@dataclass(frozen=True)
+class DetourResult:
+    branch_id: str
+    found: bool
+    length_mm: float
+    straight_mm: float
+    straight_clear: bool
+    detour_ratio: float
+    path_mm: List[Tuple[float, float]]

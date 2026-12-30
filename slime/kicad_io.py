@@ -13,9 +13,22 @@ from tempfile import TemporaryDirectory
 
 import shapely as sh
 
-from fieldplace.board import polygon
-
 from .model import NM, BoardSpec, NetSpec, ObstacleSpec, PadSpec, PartSpec, Pose
+
+
+def _polygon(q):
+    def ring(v):
+        return [(v.CPoint(i).x, v.CPoint(i).y) for i in range(v.PointCount())]
+
+    polys = []
+    for i in range(q.OutlineCount()):
+        p = sh.Polygon(ring(q.Outline(i)), [ring(q.Hole(i, j)) for j in range(q.HoleCount(i))])
+        if not p.is_valid or not p.area:
+            raise ValueError("invalid or empty contour")
+        polys.append(p)
+    if not polys:
+        raise ValueError("geometry required")
+    return sh.union_all(polys)
 
 
 def _check_pose(ref: str, pose: Pose) -> Pose:
@@ -86,16 +99,16 @@ def _body(k, fp, layer):
         return None
     shapes.Simplify()
     # Fab is often an outline of strokes; its interior is occupied as well.
-    return sh.Polygon(_single(polygon(shapes)).exterior)
+    return sh.Polygon(_single(_polygon(shapes)).exterior)
 
 
 def _court(fp, layer, pads, fab):
     native = fp.GetCourtyard(layer)
     if native.OutlineCount():
-        return _single(polygon(native))
+        return _single(_polygon(native))
     fallback = sh.union_all([fab, *(d.poly0 for d in pads)])
     if fallback.is_empty:
-        fallback = polygon(fp.GetBoundingHull())
+        fallback = _polygon(fp.GetBoundingHull())
     return _single(fallback)
 
 
@@ -108,7 +121,7 @@ def _pads(k, fp, layer):
             geom = k.SHAPE_POLY_SET()
             d.TransformShapeToPolygon(geom, layer, 0, 250, k.ERROR_OUTSIDE)
             geom.Unfracture()  # Custom pads can encode a hole as a zero-width slit.
-            shape = _single(polygon(geom))
+            shape = _single(_polygon(geom))
         pads.append(PadSpec(d.GetNumber(), d.GetNetname(), pos.x, pos.y, shape, i))
     return pads
 
@@ -160,7 +173,7 @@ def _drills(k, fp, face, gap_nm):
             hole = k.SHAPE_POLY_SET()
             if not d.TransformHoleToPolygon(hole, 0, 250, k.ERROR_OUTSIDE):
                 raise ValueError(f"{fp.GetReference()}: cannot extract drill {i}")
-            yield ObstacleSpec(f"drill:{fp.GetReference()}:{i}", face, polygon(hole), gap_nm, "drill")
+            yield ObstacleSpec(f"drill:{fp.GetReference()}:{i}", face, _polygon(hole), gap_nm, "drill")
 
 
 def load_kicad_board(
@@ -189,7 +202,7 @@ def load_kicad_board(
     outlines = k.SHAPE_POLY_SET()
     if not board.GetBoardPolygonOutlines(outlines, False):
         raise ValueError("invalid Edge.Cuts")
-    edge = polygon(outlines)
+    edge = _polygon(outlines)
     allowed = edge.buffer(-edge_inset_mm * NM, join_style="mitre")
     if allowed.is_empty:
         allowed = edge
@@ -204,10 +217,20 @@ def load_kicad_board(
             and (zone.GetDoNotAllowPads() or zone.GetDoNotAllowFootprints())
         ):
             obstacles.append(
-                ObstacleSpec(f"zone{i}:{zone.GetZoneName()}", face, polygon(zone.Outline()), 0, "rule")
+                ObstacleSpec(f"zone{i}:{zone.GetZoneName()}", face, _polygon(zone.Outline()), 0, "rule")
             )
     pins = defaultdict(list)
     for ref, fp in sorted(_footprints(board).items()):
+        if hasattr(fp, "Zones"):
+            for zi, zone in enumerate(fp.Zones()):
+                if (
+                    zone.GetIsRuleArea()
+                    and zone.IsOnLayer(cu)
+                    and (zone.GetDoNotAllowPads() or zone.GetDoNotAllowFootprints())
+                ):
+                    obstacles.append(
+                        ObstacleSpec(f"fpzone:{ref}:{zi}:{zone.GetZoneName()}", face, _polygon(zone.Outline()), 0, "rule")
+                    )
         side = "B" if fp.IsFlipped() else "F"
         opposite = side != face
         role = _role(ref)

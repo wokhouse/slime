@@ -95,6 +95,35 @@ def plan_board(source: str | Path | BoardSpec, *, out_dir: str | Path | None = N
         mode = 'portfolio'
         cfg = replace(cfg, warm_poses=None, dirty_parts=())
         result = engine.solve_slime_portfolio(spec, cfg, verify=False)
+        # Phase 3.2: closed-loop Physarum-to-placement feedback epoch
+        physarum_notes: list[str] = []
+        if cfg.physarum_feedback_epochs > 0 and result.hard_ok:
+            from .route.physarum import solve_physarum_for_board_spec
+            from .plugins.bus_corridor_polish import rank_key
+
+            cur_rank = rank_key(spec, result)
+            for _epoch in range(cfg.physarum_feedback_epochs):
+                _guide, cong = solve_physarum_for_board_spec(spec, result.poses, remote_url=cfg.remote_url)
+                dirty = [ref for ref, val in sorted(cong.items(), key=lambda kv: -kv[1]) if val > 0.05][:6]
+                if not dirty:
+                    break
+                fb_cfg = replace(
+                    cfg,
+                    seeds=(result.seed_used,),
+                    num_threads=1,
+                    porosity_strength=cfg.porosity_strength * 1.25,
+                    alns_budget_ms=min(80.0, cfg.alns_budget_ms),
+                    warm_poses=result.poses,
+                    dirty_parts=tuple(dirty),
+                    physarum_feedback_epochs=0,
+                )
+                trial = engine.solve_slime_incremental(spec, result.poses, dirty, fb_cfg, verify=False)
+                if trial.hard_ok and rank_key(spec, trial) < cur_rank:
+                    result = trial
+                    cur_rank = rank_key(spec, trial)
+                    physarum_notes.append(f'improved rank via {", ".join(dirty)}')
+                else:
+                    break
     ctx.config = replace(cfg, verify=verify)
     for hook in active:
         result = hook.post_solve(spec, result, ctx)
@@ -114,7 +143,13 @@ def plan_board(source: str | Path | BoardSpec, *, out_dir: str | Path | None = N
             ranks[hook.name] = list(key)
     names = [hook.name for hook in active]
     report = diagnose_result(spec, result)
-    report.update(mode=mode, active_hooks=names, hook_notes=ctx.notes, hook_rank_keys=ranks)
+    report.update(
+        mode=mode,
+        active_hooks=names,
+        hook_notes=ctx.notes,
+        hook_rank_keys=ranks,
+        physarum_feedback_notes=locals().get('physarum_notes', []),
+    )
     plan = PlanArtifacts(result, report, None, None, None, None, names)
     if render and (board is None or directory is None):
         raise ValueError('render=True requires a .kicad_pcb source and out_dir')

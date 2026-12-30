@@ -12,7 +12,7 @@ from unittest.mock import patch
 import shapely as sh
 
 from slime import engine as rf
-from slime.detour import BranchSpec, DetourResult
+from slime.model import BranchSpec, DetourResult
 from slime.model import (
     BoardSpec,
     MovingRuleSpec,
@@ -23,8 +23,7 @@ from slime.model import (
     Pose,
     verify_hard_geometry,
 )
-from slime.onion import solve_onion_skin
-from slime.test_onion import make_two_onion_board
+from slime.test_fixtures import make_two_onion_board
 
 
 def pack(fmt, *values):
@@ -308,33 +307,22 @@ class LocalSolverTests(unittest.TestCase):
         self.assertTrue(res.fallback_reason)
         self.assertTrue(res.hard_ok, res.hard_error)
 
-    def test_benchmark_vs_onion_skin(self):
-        # End-to-end incl. Shapely verification/metrics on each side. No fragile
-        # latency assertion, and no comparison of different wirelength proxies.
+    def test_benchmark_slime_portfolio(self):
         spec = make_two_onion_board()
-        methods = {
-            'Slime': lambda seed: rf.solve_slime(spec, LOCAL, seed=seed, branches=BRANCHES),
-            'onion': lambda seed: solve_onion_skin(spec, seed=seed, branches=BRANCHES,
-                                                  detour_grid_mm=LOCAL.detour_grid_mm),
-        }
-        samples = {name: [] for name in methods}
-        for solve in methods.values():
-            solve(7)  # warm up imports and native code
+        samples = []
+        rf.solve_slime(spec, LOCAL, seed=7, branches=BRANCHES)
         for seed in (7, 13, 42):
-            for name, solve in methods.items():
-                start = perf_counter()
-                res = solve(seed)
-                elapsed = (perf_counter() - start) * 1000
-                if name == 'Slime':
-                    self.assertTrue(res.hard_ok, res.hard_error)
-                self.assertEqual(verify_hard_geometry(spec, res.poses), [])
-                samples[name].append(elapsed)
-                metrics = res.metrics
-                print(f"{name} seed={seed} wall_ms={elapsed:.3f} weighted_hpwl_mm={metrics['weighted_hpwl_mm']} "
-                      f"local_loop_mm={metrics['local_loop_mm']} crossings={metrics['ratsnest_crossings']} "
-                      f"input_found={res.detour_results['input'].found}")
-        for name, times in samples.items():
-            print(f'{name} median_wall_ms={median(times):.3f} max_wall_ms={max(times):.3f}')
+            start = perf_counter()
+            res = rf.solve_slime(spec, LOCAL, seed=seed, branches=BRANCHES)
+            elapsed = (perf_counter() - start) * 1000
+            self.assertTrue(res.hard_ok, res.hard_error)
+            self.assertEqual(verify_hard_geometry(spec, res.poses), [])
+            samples.append(elapsed)
+            metrics = res.metrics
+            print(f"Slime seed={seed} wall_ms={elapsed:.3f} weighted_hpwl_mm={metrics['weighted_hpwl_mm']} "
+                  f"local_loop_mm={metrics['local_loop_mm']} crossings={metrics['ratsnest_crossings']} "
+                  f"input_found={res.detour_results['input'].found}")
+        print(f'Slime median_wall_ms={median(samples):.3f} max_wall_ms={max(samples):.3f}')
 
 
 class RemoteWorkerTests(unittest.TestCase):

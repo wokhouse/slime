@@ -28,7 +28,7 @@ from slime.model import (
     part_pads_at,
     verify_hard_geometry,
 )
-from slime.test_onion import make_two_onion_board
+from slime.test_fixtures import make_two_onion_board
 
 LOCAL = rf.SlimeConfig(seeds=(7,), num_threads=1, remote_url="local", verify=True, enable_cg_alns=False)
 CONTROL = Path(__file__).resolve().parents[1] / "private/results/control/order.kicad_pcb"

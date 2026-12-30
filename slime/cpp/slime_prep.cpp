@@ -194,6 +194,7 @@ void solve(Matrix& a) {
             if (std::abs(a[i][k]) > std::abs(a[pivot][k])) pivot = i;
         if (pivot!=k) a[k].swap(a[pivot]);
         const auto& row = a[k];
+        if (std::abs(row[k]) < 1e-18) continue;
         for (int i=k+1; i<n; ++i) {
             auto& dst = a[i];
             if (dst[k]==0) continue;
@@ -203,6 +204,7 @@ void solve(Matrix& a) {
     }
     for (int i=n-1; i>=0; --i) {
         auto& dst = a[i];
+        if (std::abs(dst[i]) < 1e-18) continue;
         for (int k=i+1; k<n; ++k) {
             const double v = dst[k];
             if (v!=0) for (int j=n; j<cols; ++j) dst[j] -= v*a[k][j];

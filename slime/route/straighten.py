@@ -62,10 +62,11 @@ def enforce_octilinear_tracks(
         dy = v[1] - u[1]
         if math.hypot(dx, dy) < 1e-5:
             continue
-        adx, ady = abs(dx), abs(dy)
-        if adx < 1e-4 or ady < 1e-4 or abs(adx - ady) < 1e-4:
+        ang = math.degrees(math.atan2(dy, dx)) % 45.0
+        if min(ang, 45.0 - ang) <= 1e-4:
             out.append((nn, li, w, u, v))
             continue
+        adx, ady = abs(dx), abs(dy)
 
         d = min(adx, ady)
         sx = math.copysign(d, dx)
@@ -103,6 +104,7 @@ def straighten_octilinear_chains(
     rule_polys: Sequence[sh.Geometry] = (),
     *,
     max_passes: int = 3,
+    protected_nets: Sequence[str] = (),
 ) -> Tuple[List[TrackSeg], Dict[str, int]]:
     """Collapse multi-segment staircases into canonical 1- or 2-segment endpoint-mitered straight
     runs and push remaining mid-line parallel jogs to chain origins under exact Shapely DRC checks.
@@ -178,8 +180,9 @@ def straighten_octilinear_chains(
 
         chains: List[_Chain] = []
         untouched_indices: Set[int] = set()
+        protected_set = {"GND"} | set(eb.plane_nets) | set(protected_nets)
         for (nn, li), idxs in by_nl.items():
-            if nn == "GND" or nn in eb.plane_nets:
+            if nn in protected_set:
                 untouched_indices.update(idxs)
                 continue
             adj: Dict[Tuple[int, int], List[Tuple[Tuple[int, int], Tuple[float, float], Tuple[float, float], float, int]]] = defaultdict(list)
@@ -252,7 +255,8 @@ def straighten_octilinear_chains(
                     min_margin = min(min_margin, d - req_h)
             ptree = pad_trees.get(li)
             if ptree is not None:
-                for pi in ptree.query(line, predicate="dwithin", distance=hw + 0.35):
+                max_pclr = max((p[1] for p in pads_by_lay[li]), default=clr_mm)
+                for pi in ptree.query(line, predicate="dwithin", distance=hw + max_pclr + 0.02):
                     pnet, p_clr, pg = pads_by_lay[li][pi]
                     if pnet == nn:
                         continue
@@ -275,7 +279,9 @@ def straighten_octilinear_chains(
                         return -1.0
                     min_margin = min(min_margin, d - req_v)
             lb = line.bounds
-            pad_b = hw + 0.50 + clr_mm
+            max_tw = max((c.width for c in chains), default=w)
+            max_uw = max((u[1] for u in untouched_by_lay.get(li, ())), default=w)
+            pad_b = hw + 0.5 * max(max_tw, max_uw) + clr_mm + 0.02
             for o_idx, o_ch in enumerate(chains):
                 if o_idx == ch_idx or o_ch.layer != li or o_ch.net == nn:
                     continue

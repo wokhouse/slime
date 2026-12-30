@@ -1,19 +1,12 @@
-"""TDD test suite for the Onion-Skin Concentric Voronoi-Shell placement engine."""
-import unittest
-from pathlib import Path
-import sys
-
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+"""Shared synthetic board fixtures for slime unit tests."""
+from __future__ import annotations
 
 import shapely as sh
 
-from slime.model import NM, BoardSpec, NetSpec, PadSpec, PartSpec, Pose, verify_hard_geometry
-from slime.onion import peel_circuit_web, solve_onion_skin
+from slime.model import NM, BoardSpec, NetSpec, PadSpec, PartSpec
 
 
-def rect(cx_mm, cy_mm, w_mm, h_mm):
+def rect(cx_mm: float, cy_mm: float, w_mm: float, h_mm: float) -> sh.Polygon:
     return sh.box(
         round((cx_mm - w_mm / 2) * NM),
         round((cy_mm - h_mm / 2) * NM),
@@ -22,7 +15,7 @@ def rect(cx_mm, cy_mm, w_mm, h_mm):
     )
 
 
-def make_two_onion_board():
+def make_two_onion_board() -> BoardSpec:
     """Synthetic 36x24 mm board with 2 major IC nuclei (U1, U2), Shell-1 bypass caps,
     Shell-2 bridge coupling caps between U1 and U2, and a fixed connector J1 at left."""
     board = sh.box(0, 0, 36 * NM, 24 * NM)
@@ -32,7 +25,6 @@ def make_two_onion_board():
         "J1", "F", True, False, 3 * NM, 12 * NM, 0.0, rect(3, 12, 3.0, 6.0),
         [PadSpec("1", "IN_SIG", round(4.2 * NM), 12 * NM, rect(4.2, 12, 0.6, 0.6))], False, "conn",
     )
-    # Nucleus U1 (5x5) and Nucleus U2 (5x5)
     parts["U1"] = PartSpec(
         "U1", "F", False, True, 12 * NM, 12 * NM, 0.0, rect(12, 12, 5.0, 5.0),
         [
@@ -60,15 +52,12 @@ def make_two_onion_board():
             True, "passive",
         )
 
-    # Shell-1 bypass caps on U1 and U2
     add_2p("C1", 6, 4, "U1_V", "GND")
     add_2p("C2", 9, 4, "U1_V", "GND")
     add_2p("C3", 25, 4, "U2_V", "GND")
     add_2p("C4", 28, 4, "U2_V", "GND")
-    # Shell-2 bridge resistor/cap linking U1_OUT -> MID -> U2_IN (2 hops!)
     add_2p("R_BR", 18, 20, "U1_OUT", "MID")
     add_2p("C_BR", 21, 20, "MID", "U2_IN")
-    # Shell-2 outer load on U2_OUT
     add_2p("R_LOAD", 32, 20, "U2_OUT", "GND")
 
     nets = [
@@ -81,50 +70,3 @@ def make_two_onion_board():
         NetSpec("U2_OUT", 2, 6.0, [("U2", "3"), ("R_LOAD", "1")]),
     ]
     return BoardSpec("two_onion", "F", board, allowed, parts, [], nets, round(0.08 * NM), round(0.11 * NM))
-
-
-class OnionSkinTests(unittest.TestCase):
-    def test_peel_identifies_nuclei_shells_and_bridge_seam(self):
-        spec = make_two_onion_board()
-        web = peel_circuit_web(spec)
-        self.assertIn("U1", web.movable_nuclei)
-        self.assertIn("U2", web.movable_nuclei)
-        self.assertEqual(web.shell["U1"], 0)
-        self.assertEqual(web.shell["U2"], 0)
-        self.assertEqual(web.shell["C1"], 1)
-        self.assertEqual(web.owner1["C1"], "U1")
-        self.assertEqual(web.owner1["C3"], "U2")
-        # Bridge parts between U1 and U2 must detect secondary onion affinity
-        self.assertTrue(web.is_bridge["R_BR"] or web.is_bridge["C_BR"])
-
-    def test_onion_growth_produces_legal_concentric_layout(self):
-        spec = make_two_onion_board()
-        res = solve_onion_skin(spec, seed=7)
-        issues = verify_hard_geometry(spec, res.poses)
-        self.assertEqual(issues, [], f"Hard geometry issues: {issues}")
-        # U1 should sit to the left of U2 (closer to fixed J1)
-        self.assertLess(res.poses["U1"].x_nm, res.poses["U2"].x_nm)
-        # Bridge parts should sit in the middle seam between U1 and U2!
-        u1x, u2x = res.poses["U1"].x_nm, res.poses["U2"].x_nm
-        br_x = 0.5 * (res.poses["R_BR"].x_nm + res.poses["C_BR"].x_nm)
-        self.assertGreater(br_x, u1x - 2 * NM)
-        self.assertLess(br_x, u2x + 2 * NM)
-        # Physarum vascular field should have been computed during Shell 2/3 growth!
-        assert res.physarum_vein is not None
-        self.assertGreater(float(res.physarum_vein.max()), 0.5)
-
-    def test_wide_rail_decoupling_cap_pulls_to_parent_ic_and_supports_octilinear(self):
-        spec = make_two_onion_board()
-        res = solve_onion_skin(
-            spec, seed=7, angle_mode="octilinear",
-            parent_overrides={"R_LOAD": "U2"},
-        )
-        self.assertEqual(verify_hard_geometry(spec, res.poses), [])
-        # R_LOAD explicitly parented to U2 must stay close to U2 (< 6 mm)!
-        dx = (res.poses["R_LOAD"].x_nm - res.poses["U2"].x_nm) / NM
-        dy = (res.poses["R_LOAD"].y_nm - res.poses["U2"].y_nm) / NM
-        self.assertLess((dx * dx + dy * dy) ** 0.5, 6.5)
-
-
-if __name__ == "__main__":
-    unittest.main()

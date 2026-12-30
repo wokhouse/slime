@@ -16,8 +16,9 @@ import time
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
-import pcbnew as k
 import shapely as sh
+
+from slime._kicad import get_pcbnew, run_kicad_drc
 
 from slime.route.extract import ExtractedBoard, NM, extract_board, restore_donor_copper_zones
 from slime.route.physarum import PhysarumGuide, solve_physarum_2layer
@@ -375,18 +376,29 @@ def _order_terminals_mst(eb: ExtractedBoard, pad_keys: List[str]) -> List[str]:
     """Order terminals of a multi-pin net via Prim MST from first IC/connector pad."""
     if len(pad_keys) <= 2:
         return list(pad_keys)
-    left = list(pad_keys)
-    start = min(left, key=lambda pk: (not pk.startswith(("U", "J")), pk))
-    seq = [start]
-    left.remove(start)
-    while left:
-        best_p = min(
-            left,
-            key=lambda p: min(math.dist(eb.pads[p].xy_mm, eb.pads[s].xy_mm) for s in seq),
-        )
-        seq.append(best_p)
-        left.remove(best_p)
-    return seq
+    from scipy.sparse.csgraph import minimum_spanning_tree
+
+    start_idx = min(range(len(pad_keys)), key=lambda i: (not pad_keys[i].startswith(("U", "J")), pad_keys[i]))
+    coords = np.array([eb.pads[pk].xy_mm for pk in pad_keys], dtype=np.float64)
+    diff = coords[:, None, :] - coords[None, :, :]
+    dist = np.hypot(diff[:, :, 0], diff[:, :, 1])
+    mst = minimum_spanning_tree(dist)
+    rows, cols = mst.nonzero()
+    adj: List[List[int]] = [[] for _ in range(len(pad_keys))]
+    for r, c in zip(rows.tolist(), cols.tolist()):
+        adj[r].append(c)
+        adj[c].append(r)
+    seq_idx: List[int] = []
+    seen = {start_idx}
+    stack = [start_idx]
+    while stack:
+        u = stack.pop(0)
+        seq_idx.append(u)
+        for v in sorted(adj[u]):
+            if v not in seen:
+                seen.add(v)
+                stack.append(v)
+    return [pad_keys[i] for i in seq_idx]
 
 
 def emit_and_refill_kicad(
@@ -397,7 +409,7 @@ def emit_and_refill_kicad(
     double_refill: bool = True,
 ) -> Dict:
     """Emit all tracks and vias natively into KiCad 10, run canonical zone-refill DRC, and return full receipt."""
-    k.SwigPyIterator.next = k.SwigPyIterator.__next__
+    k = get_pcbnew()
     pcb_path = eb.pcb_path
     b = k.LoadBoard(str(pcb_path))
 
@@ -441,12 +453,7 @@ def emit_and_refill_kicad(
     assert k.SaveBoard(str(pcb_path), b, True)
 
     def run_drc(out_json: Path, refill: bool) -> Dict:
-        cmd = ["kicad-cli", "pcb", "drc", "--all-track-errors", "--severity-all", "--schematic-parity", "--format", "json", "-o", str(out_json)]
-        if refill:
-            cmd.extend(["--refill-zones", "--save-board"])
-        cmd.append(str(pcb_path))
-        subprocess.run(cmd, cwd=pcb_path.parent, check=True, capture_output=True, text=True, timeout=120)
-        return json.loads(out_json.read_bytes())
+        return run_kicad_drc(pcb_path, out_json, refill=refill, save_board=refill)
 
     d1 = run_drc(out_dir / "drc-refill1.json", refill=True)
     h1 = hashlib.sha256(pcb_path.read_bytes()).hexdigest()
@@ -574,7 +581,7 @@ def route_board(
     preseeded_net_names: Set[str] = set()
     if donor_pcb is not None and cfg.preseed_donor_nets:
         from slime.route.extract import _rasterize_geom
-        k.SwigPyIterator.next = k.SwigPyIterator.__next__
+        k = get_pcbnew()
         bd_pre = k.LoadBoard(str(donor_pcb.resolve()))
         bt_pre = k.LoadBoard(str(pcb_path))
         d_fps = {fp.GetReference(): fp for fp in bd_pre.GetFootprints()}
@@ -622,7 +629,7 @@ def route_board(
     phys_cost_by_net: Dict[str, np.ndarray] = {}
     rule_keepout_polys: List[sh.Geometry] = []
     if cfg.use_physarum or cfg.straighten_octilinear:
-        k.SwigPyIterator.next = k.SwigPyIterator.__next__
+        k = get_pcbnew()
         b_meta = k.LoadBoard(str(pcb_path))
         for z in b_meta.Zones():
             if z.GetIsRuleArea() and (z.GetDoNotAllowTracks() or z.GetDoNotAllowVias()):
@@ -1049,6 +1056,7 @@ def route_board(
             if nm and nm in eb.pour_nets and nm in eb.net_ids
         })
         if open_pour_nets:
+            k = get_pcbnew()
             b_ref = k.LoadBoard(str(eb.pcb_path))
             lid_to_ridx = {klid: idx for idx, klid in enumerate(eb.route_layer_ids)}
             for net_nm in open_pour_nets:
@@ -1448,6 +1456,7 @@ def route_board(
             })
             if open_pn:
                 # Re-run stitch check on open pour nets via available via inside unstitched islands
+                k = get_pcbnew()
                 b_ref2 = k.LoadBoard(str(eb.pcb_path))
                 for net_nm in open_pn:
                     nid = eb.net_ids[net_nm]
