@@ -1676,8 +1676,11 @@ def route_inmem(
             for li in range(n_rl):
                 ref_plane_polys[li] = ref_geom
     return_bias = (
-        build_return_path_cost_bias(
-            eb.W, eb.H, n_rl, eb.x0_mm, eb.y0_mm, eb.step_um / 1000.0, ref_plane_polys
+        np.ascontiguousarray(
+            build_return_path_cost_bias(
+                eb.W, eb.H, n_rl, eb.x0_mm, eb.y0_mm, eb.step_um / 1000.0, ref_plane_polys
+            ).ravel(),
+            dtype=np.float32,
         )
         if ref_plane_polys
         else None
@@ -1692,7 +1695,7 @@ def route_inmem(
             return cached
         arr = phys_guide.build_net_cost_bias(eb, net_name)
         if return_bias is not None and is_rf_or_clock_net(net_name):
-            arr = np.clip(arr * return_bias, 0.5, 2.5).astype(np.float32)
+            arr = np.ascontiguousarray(np.clip(arr * return_bias, 0.5, 2.5), dtype=np.float32)
         phys_cache[net_name] = arr
         while len(phys_cache) > _PHYS_CACHE_MAX:
             phys_cache.popitem(last=False)

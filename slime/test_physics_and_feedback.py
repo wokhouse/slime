@@ -88,6 +88,58 @@ class PhysicsSurrogateTests(unittest.TestCase):
         self.assertEqual(len(audit["split_crossings"]), 1)
         self.assertEqual(len(audit["missing_return_vias"]), 1)
 
+    def test_route_inmem_fast_clock_net_with_gnd_pour_and_physarum(self):
+        import numpy as np
+        from slime.compat._board_builder import (
+            NeutralBoardSpec,
+            NeutralPadSpec,
+            build_extracted_board,
+        )
+        from slime.route.config import RouteConfig
+        from slime.route.solver import route_inmem
+
+        board_poly = sh.box(0.0, 0.0, 16.0, 12.0)
+
+        def _pad(ref: str, num: str, net: str, x: float, y: float) -> NeutralPadSpec:
+            return NeutralPadSpec(
+                key=f"{ref}.{num}",
+                ref=ref,
+                num=num,
+                net=net,
+                xy_mm=(x, y),
+                layer_names=["F.Cu"],
+                cu_polys_by_layer={"F.Cu": sh.box(x - 0.3, y - 0.3, x + 0.3, y + 0.3)},
+            )
+
+        nb = NeutralBoardSpec(
+            source_path=Path("clk_return_test.kicad_pcb"),
+            board_poly=board_poly,
+            layer_names=["F.Cu", "B.Cu"],
+            pads=[
+                _pad("U1", "1", "BCLK", 3.0, 5.0),
+                _pad("U1", "2", "GND", 3.0, 7.0),
+                _pad("U2", "1", "BCLK", 13.0, 5.0),
+                _pad("U2", "2", "GND", 13.0, 7.0),
+            ],
+            pour_nets={"GND"},
+            pour_geoms={"GND": [("B.Cu", board_poly)]},
+        )
+        cfg = RouteConfig(
+            step_um=200,
+            max_iters=15,
+            use_physarum=True,
+            physarum_remote="local",
+            physarum_pitch_mm=1.0,
+            physarum_iters=4,
+            auto_config=False,
+            run_drc=False,
+        )
+        eb = build_extracted_board(nb, cfg)
+        res = route_inmem(eb, cfg)
+        self.assertTrue(res.converged)
+        self.assertTrue(any(seg[0] == "BCLK" for seg in res.tracks))
+        self.assertTrue(np.isfinite(sum(seg[2] for seg in res.tracks)))
+
     def test_rf_guard_excludes_control_false_positives(self):
         spec = make_two_onion_board()
         nets = [
