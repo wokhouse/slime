@@ -539,10 +539,50 @@ def architectural_metrics(
         for pd in p.pads:
             pad_lookup.setdefault((r, pd.num), pd)
 
+    # Extract internal Edge.Cuts slots (>=3 mm span) for geodesic detour auditing
+    slot_boxes = []
+    if hasattr(spec, "edge_poly") and spec.edge_poly is not None:
+        polys = list(sh.get_parts(spec.edge_poly)) if hasattr(sh, "get_parts") else [spec.edge_poly]
+        for ep in polys:
+            if not hasattr(ep, "interiors"):
+                continue
+            for ring in ep.interiors:
+                hx0, hy0, hx1, hy1 = sh.Polygon(ring).bounds
+                w_mm, h_mm = (hx1 - hx0) / NM, (hy1 - hy0) / NM
+                if max(w_mm, h_mm) >= 3.0:
+                    slot_boxes.append((hx0 / NM, hy0 / NM, hx1 / NM, hy1 / NM, w_mm >= h_mm))
+
+    def _slot_detour_edge_mm(a_nm, b_nm) -> float:
+        if not slot_boxes:
+            return 0.0
+        x0, y0 = a_nm[0] / NM, a_nm[1] / NM
+        x1, y1 = b_nm[0] / NM, b_nm[1] / NM
+        straight = math.hypot(x1 - x0, y1 - y0)
+        best = straight
+        seg = sh.LineString([(x0, y0), (x1, y1)])
+        for sx0, sy0, sx1, sy1, horiz in slot_boxes:
+            if not seg.intersects(sh.box(sx0, sy0, sx1, sy1)):
+                continue
+            if horiz:
+                yc = 0.5 * (sy0 + sy1)
+                lx, rx = sx0 - 0.5, sx1 + 0.5
+                d = min(math.hypot(x0 - lx, y0 - yc) + math.hypot(x1 - lx, y1 - yc),
+                        math.hypot(x0 - rx, y0 - yc) + math.hypot(x1 - rx, y1 - yc))
+            else:
+                xc = 0.5 * (sx0 + sx1)
+                ty, by = sy0 - 0.5, sy1 + 0.5
+                d = min(math.hypot(x0 - xc, y0 - ty) + math.hypot(x1 - xc, y1 - ty),
+                        math.hypot(x0 - xc, y0 - by) + math.hypot(x1 - xc, y1 - by))
+            if d > best:
+                best = d
+        return max(0.0, best - straight)
+
     weighted_hpwl = 0.0
     local_loop_mm = 0.0
     bus_hpwl_mm = 0.0
     total_mst_mm = 0.0
+    slot_detour_mm = 0.0
+    slot_crossings = 0
     for net in spec.nets:
         pts = []
         for r, pnum in net.pins:
@@ -557,7 +597,14 @@ def architectural_metrics(
         xs = [p[0] for p in pts]
         ys = [p[1] for p in pts]
         hpwl = ((max(xs) - min(xs)) + (max(ys) - min(ys))) / NM
-        mst = sum(math.hypot(a[0] - b[0], a[1] - b[1]) for a, b in _mst_edges(pts)) / NM
+        mst_edges = _mst_edges(pts)
+        mst = sum(math.hypot(a[0] - b[0], a[1] - b[1]) for a, b in mst_edges) / NM
+        if slot_boxes and len(pts) <= 16:
+            for a_pt, b_pt in mst_edges:
+                det = _slot_detour_edge_mm(a_pt, b_pt)
+                if det > 1.0:
+                    slot_detour_mm += det
+                    slot_crossings += 1
         weighted_hpwl += net.weight * hpwl
         if net.tier == 1:
             local_loop_mm += mst
@@ -662,6 +709,8 @@ def architectural_metrics(
         "bus_hpwl_mm": round(bus_hpwl_mm, 4),
         "signal_mst_mm": round(total_mst_mm, 4),
         "ratsnest_crossings": int(crossings),
+        "slot_crossings": int(slot_crossings),
+        "slot_detour_mm": round(slot_detour_mm, 4),
         "orientation_coherence": round(orientation_coherence, 4),
         "x_rails": int(x_rails),
         "y_rails": int(y_rails),

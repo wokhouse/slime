@@ -172,6 +172,54 @@ void validate(const BoardData& b, const SolverConfig& cfg) {
     for (const auto& group : cfg.explicit_couples) for (int i : group) part(i);
 }
 
+struct SlotBox {
+    double x0, y0, x1, y1; // mm
+    bool horizontal;
+};
+
+static bool seg_hits_slot(double x0, double y0, double x1, double y1, const SlotBox& s) {
+    // Liang-Barsky segment-AABB intersection against slot interior
+    double dx = x1 - x0, dy = y1 - y0;
+    double t0 = 0.0, t1 = 1.0;
+    auto clip = [&](double p, double q) {
+        if (std::abs(p) < 1e-12) return q >= 0.0;
+        double r = q / p;
+        if (p < 0.0) {
+            if (r > t1) return false;
+            if (r > t0) t0 = r;
+        } else {
+            if (r < t0) return false;
+            if (r < t1) t1 = r;
+        }
+        return true;
+    };
+    return clip(-dx, x0 - s.x0) && clip(dx, s.x1 - x0) &&
+           clip(-dy, y0 - s.y0) && clip(dy, s.y1 - y0) && t0 <= t1;
+}
+
+static double geodesic_mm(double x0, double y0, double x1, double y1, const std::vector<SlotBox>& slots) {
+    double d = std::hypot(x1 - x0, y1 - y0);
+    if (slots.empty()) return d;
+    constexpr double pad_mm = 0.5;
+    for (const auto& s : slots) {
+        if (!seg_hits_slot(x0, y0, x1, y1, s)) continue;
+        if (s.horizontal) {
+            double yc = 0.5 * (s.y0 + s.y1);
+            double lx = s.x0 - pad_mm, rx = s.x1 + pad_mm;
+            double dl = std::hypot(x0 - lx, y0 - yc) + std::hypot(x1 - lx, y1 - yc);
+            double dr = std::hypot(x0 - rx, y0 - yc) + std::hypot(x1 - rx, y1 - yc);
+            d = std::max(d, std::min(dl, dr));
+        } else {
+            double xc = 0.5 * (s.x0 + s.x1);
+            double ty = s.y0 - pad_mm, by = s.y1 + pad_mm;
+            double dt = std::hypot(x0 - xc, y0 - ty) + std::hypot(x1 - xc, y1 - ty);
+            double db = std::hypot(x0 - xc, y0 - by) + std::hypot(x1 - xc, y1 - by);
+            d = std::max(d, std::min(dt, db));
+        }
+    }
+    return d;
+}
+
 struct Link {
     int pad, peer, peer_pad;
     const NetSpec* net;
@@ -213,6 +261,7 @@ class Search {
     Mask grid;
     std::vector<int32_t> integral;
     std::vector<float> porosity;
+    std::vector<SlotBox> slots;
     Time deadline = Time::max();
     bool expired() const { return deadline != Time::max() && Clock::now() >= deadline; }
 
@@ -256,6 +305,22 @@ class Search {
     }
 
     void prepare() {
+        // Extract internal Edge.Cuts slots/cutouts (>=3 mm span) for geodesic wirelength.
+        slots.clear();
+        for (const auto& ep : b.edge_polys) {
+            for (const auto& hole : ep.holes) {
+                if (hole.size() < 3) continue;
+                int64_t hx0 = hole[0].x, hx1 = hole[0].x, hy0 = hole[0].y, hy1 = hole[0].y;
+                for (const auto& pt : hole) {
+                    hx0 = std::min(hx0, pt.x); hx1 = std::max(hx1, pt.x);
+                    hy0 = std::min(hy0, pt.y); hy1 = std::max(hy1, pt.y);
+                }
+                double w = (hx1 - hx0) * mm, h = (hy1 - hy0) * mm;
+                if (std::max(w, h) >= 3.0) {
+                    slots.push_back({hx0 * mm, hy0 * mm, hx1 * mm, hy1 * mm, w >= h});
+                }
+            }
+        }
         ac = shared_ac_ ? *shared_ac_ : auto_condition_board(b,cfg);
         web = shared_web_ ? *shared_web_ : peel_circuit_web(b,cfg.explicit_nuclei);
         for (const auto& net : b.nets) {
@@ -436,14 +501,16 @@ class Search {
     double layout_cost(int id, Pose q, XY t, Box box, const Ids& siblings) const {
         const auto& p = b.parts[id];
         const int level = web.shell[id], owner = web.owner1[id];
-        double score = distance(center(q),t)*mm*(level ? 1. : 12.);
+        double score = geodesic_mm(q.x_nm*mm, q.y_nm*mm, t.x*mm, t.y*mm, slots)*(level ? 1. : 12.);
         for (int64_t d : b.datum_x_nm) if (std::abs(d-q.x_nm) <= 125000) score -= level ? .4 : 3.;
         for (int64_t d : b.datum_y_nm) if (std::abs(d-q.y_nm) <= 125000) score -= level ? .4 : 3.;
         if (level == 0) return score;
         if (owner >= 0) {
             XY delta{double(q.x_nm-poses[owner].x_nm),double(q.y_nm-poses[owner].y_nm)};
             double radius = distance(delta,{});
-            score += (level == 1 ? .45 : web.is_bridge[id] ? .12 : .25)*radius*mm;
+            double geo_owner = geodesic_mm(q.x_nm*mm, q.y_nm*mm, poses[owner].x_nm*mm, poses[owner].y_nm*mm, slots);
+            score += (level == 1 ? .45 : web.is_bridge[id] ? .12 : .25)*geo_owner;
+            if (geo_owner > radius*mm + 1.0) score += (level == 1 ? 12.0 : 4.0);
             // Use the actual package axis (a native passive need not be horizontal).
             if (p.is_two_pin && p.pads.size() >= 2) {
                 auto a = pad(id,0,q), z = pad(id,1,q);
@@ -509,12 +576,19 @@ class Search {
                     const auto& e = links[i][k++];
                     if (!placed[e.peer]) continue;
                     Pt dest = pad(e.peer,e.peer_pad,poses[e.peer]);
-                    double d = sq(dest.x-start.x)+sq(dest.y-start.y);
+                    double d = slots.empty()
+                        ? std::hypot(double(dest.x-start.x)*mm, double(dest.y-start.y)*mm)
+                        : geodesic_mm(start.x*mm, start.y*mm, dest.x*mm, dest.y*mm, slots);
                     if (d < best) { best = d; end = dest; }
                 } while (k < links[i].size() && links[i][k].pad == link.pad && links[i][k].net == link.net);
                 if (!std::isfinite(best)) continue;
                 const double wl_gain = link.net->tier == 1 ? .12 : .05;
-                cost += wl_gain*link.net->weight*std::sqrt(best)*mm;
+                cost += wl_gain*link.net->weight*best;
+                if (!slots.empty()) {
+                    double straight = std::hypot(double(end.x-start.x)*mm, double(end.y-start.y)*mm);
+                    if (best > straight + 1.0)
+                        cost += (link.net->tier == 1 ? 1.5 : 0.6) * link.net->weight;
+                }
                 added.push_back({start.x*mm,start.y*mm,end.x*mm,end.y*mm,link.net->id});
                 double margin = std::max(.25, b.copper_gap_nm*mm+link.net->width_mm+.12);
                 cost += 1.25*separation_cost(added.back(),existing,margin);
@@ -596,8 +670,11 @@ class Search {
                 auto& near = it->second;
                 near.reserve(k);
                 const double tx = t.x+box.x0, ty = t.y+box.y0;
+                const double tcx = t.x*mm, tcy = t.y*mm;
                 for (Pt o : origins) {
-                    double d = sq(o.x-tx)+sq(o.y-ty);
+                    double d = slots.empty()
+                        ? (sq(o.x-tx)+sq(o.y-ty))
+                        : sq(geodesic_mm((o.x-box.x0)*mm, (o.y-box.y0)*mm, tcx, tcy, slots));
                     if (near.size() == k) {
                         if (d >= near.front().d) continue;
                         std::pop_heap(near.begin(),near.end()); near.pop_back();
@@ -738,7 +815,7 @@ class Search {
                 for (const auto& e : links[i]) {
                     if (!placed[e.peer]) continue;
                     auto a = pad(i,e.pad,q), z = pad(e.peer,e.peer_pad,poses[e.peer]);
-                    cost += e.weight*mm*std::hypot(double(a.x-z.x),double(a.y-z.y));
+                    cost += e.weight*geodesic_mm(a.x*mm, a.y*mm, z.x*mm, z.y*mm, slots);
                 }
                 return cost;
             };
@@ -778,7 +855,7 @@ class Search {
         r.crossings = count_segment_crossings(edges);
         r.total_wl_mm = r.tier1_wl_mm = 0;
         for (const auto& s : edges) {
-            double d = std::hypot(s.x1-s.x0,s.y1-s.y0);
+            double d = geodesic_mm(s.x0, s.y0, s.x1, s.y1, slots);
             r.total_wl_mm += d;
             if (tier1.contains(s.net_id)) r.tier1_wl_mm += d;
         }
@@ -794,10 +871,16 @@ class Search {
         count_incremental_crossings(edges,edges,nc);
         for (size_t k = 0; k < edges.size(); ++k) {
             const auto& s = edges[k];
-            if (!nc[k]) continue;
+            double slot_pen = 0.0;
+            if (!slots.empty()) {
+                double straight = std::hypot(s.x1 - s.x0, s.y1 - s.y0);
+                double geo = geodesic_mm(s.x0, s.y0, s.x1, s.y1, slots);
+                if (geo > straight + 1.0) slot_pen = 1.5 * (geo - straight);
+            }
+            if (!nc[k] && slot_pen <= 0.0) continue;
             for (int i = 0; i < n; ++i) {
                 for (const auto& link : links[i]) if (link.net->id == s.net_id) {
-                    heat[root[i]] += 2.*nc[k];
+                    heat[root[i]] += 2.*nc[k] + slot_pen;
                     break;
                 }
             }

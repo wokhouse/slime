@@ -324,6 +324,39 @@ class LocalSolverTests(unittest.TestCase):
                   f"input_found={res.detour_results['input'].found}")
         print(f'Slime median_wall_ms={median(samples):.3f} max_wall_ms={max(samples):.3f}')
 
+    def test_slot_aware_geodesic_avoids_straddling_cutout(self):
+        import shapely as sh
+        from slime.model import BoardSpec, NetSpec, PadSpec, PartSpec, NM
+        # 40x40 mm board with a 28x2 mm horizontal flex slot at Y=19..21 mm.
+        # Fixed IC U1 sits ABOVE the slot at (20, 15). Movable U2 connects to U1 via 4 strong nets.
+        # Even though (20, 25) is only 10 mm straight-line from U1 across the slot, the geodesic
+        # path around the 28 mm slot is ~32 mm; placing U2 ABOVE the slot (Y < 18) is ~8 mm!
+        edge = sh.box(0, 0, 40 * NM, 40 * NM).difference(sh.box(6 * NM, 19 * NM, 34 * NM, 21 * NM))
+        def mk_ic(ref, x_mm, y_mm, fixed):
+            c = sh.box(-2 * NM, -2 * NM, 2 * NM, 2 * NM)
+            pads = [
+                PadSpec(str(i + 1), f"N{i+1}", round((x_mm - 1.5 + i) * NM), round(y_mm * NM),
+                        sh.box(round((x_mm - 1.7 + i) * NM), round((y_mm - 0.3) * NM),
+                               round((x_mm - 1.3 + i) * NM), round((y_mm + 0.3) * NM)))
+                for i in range(4)
+            ]
+            court = sh.affinity.translate(c, round(x_mm * NM), round(y_mm * NM))
+            return PartSpec(ref=ref, face="F", fixed=fixed, can_rotate=not fixed,
+                            x0_nm=round(x_mm * NM), y0_nm=round(y_mm * NM), ang0_deg=0.0,
+                            court0=court, fab0=court, pads=pads, role="ic", is_two_pin=False)
+        u1 = mk_ic("U1", 20.0, 15.0, True)
+        # Put a fixed blocker immediately above U1 at (20, 10) and seed U2 below the slot at (20, 25)
+        u2 = mk_ic("U2", 20.0, 25.0, False)
+        nets = [NetSpec(name=f"N{i+1}", pins=[("U1", str(i + 1)), ("U2", str(i + 1))], weight=6.0, tier=1) for i in range(4)]
+        spec = BoardSpec(name="slot_test", face="F", edge_poly=edge, allowed_poly=edge,
+                         parts={"U1": u1, "U2": u2}, obstacles=[], nets=nets,
+                         gap_nm=round(0.25 * NM), copper_gap_nm=round(0.15 * NM))
+        res = rf.solve_slime(spec, LOCAL, seed=7)
+        self.assertTrue(res.hard_ok, res.hard_error)
+        self.assertLess(res.poses["U2"].y_nm / NM, 19.0,
+                        f"Expected U2 on same side (above slot Y<19), got Y={res.poses['U2'].y_nm / NM:.2f}")
+        self.assertEqual(res.metrics["slot_crossings"], 0)
+
 
 class RemoteWorkerTests(unittest.TestCase):
     def test_remote_health_and_solve(self):
