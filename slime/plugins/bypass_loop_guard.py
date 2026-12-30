@@ -393,7 +393,7 @@ def _find_best_cap_pose(
     # Compact 0.125 mm local pocket probe only when 0.25 mm SAT left cap > 2.2 mm from supply pin
     if best_d_rail > 2.2:
         fine_step = 125_000
-        span_nm = min(round((best_d_rail - 0.1) * NM), 3_000_000)
+        span_nm = 3_000_000 if not math.isfinite(best_d_rail) else min(round((best_d_rail - 0.1) * NM), 3_000_000)
         if span_nm >= fine_step:
             fine_cands: List[Tuple[float, int, int]] = []
             for fx in range(tx - span_nm, tx + span_nm + 1, fine_step):
