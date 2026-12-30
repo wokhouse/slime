@@ -22,6 +22,7 @@ from __future__ import annotations
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 import math
+import re
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 import numpy as np
@@ -85,6 +86,19 @@ class PairHop:
     @property
     def offset_mm(self) -> float:
         return 0.5 * (self.width_mm + self.gap_mm)
+
+
+@dataclass(frozen=True)
+class Fascicle:
+    """Biomimetic vascular fascicle: ordered co-directed multi-lane differential bus sharing endpoints."""
+
+    fascicle_id: str
+    hops: Tuple[PairHop, ...]
+    protocol_family: str       # "mipi" | "lvds" | "ddr" | "serial" | "other"
+    inter_match: bool          # True ONLY for forwarded-clock / source-synchronous buses
+    target_spread_mm: float    # target inter-pair length spread when inter_match=True
+    lane_pitch_mm: float       # center-to-center pitch between adjacent pairs in the sheath
+    normal_xy: Tuple[float, float] = (0.0, 1.0)  # consistent cross-bus ordering unit normal
 
 
 @dataclass
@@ -335,6 +349,107 @@ def discover_diff_pairs(
 
     res.extra_ribbon_widths_um = sorted(extra_widths)
     return res
+
+
+_INTER_MIPI_RE = re.compile(r"(?:MIPI|CSI|DSI|DPHY|CAM\d*)", re.IGNORECASE)
+_INTER_LVDS_RE = re.compile(r"(?:LVDS|OLDI|FPD)", re.IGNORECASE)
+_INTER_DDR_RE = re.compile(r"(?:DDR|DQS|DQ\d|CK_)", re.IGNORECASE)
+_INTRA_ONLY_RE = re.compile(r"(?:PCIE|PET\d|PER\d|USB|SATA|ETH|MDI|TRD\d|GMSL|SGMII|SERDES|RS485|CAN)", re.IGNORECASE)
+
+
+def classify_bus_protocol(net_names: Sequence[str]) -> Tuple[str, bool, float]:
+    """Protocol-aware match-group gate -> `(family, inter_match, target_spread_mm)`.
+
+    Matches empirical Zap25 human boards & primary specs:
+    - Forwarded-clock / source-synchronous (`MIPI`, `LVDS`, `DDR`): inter-pair length matching ON.
+    - Embedded-clock serial links (`PCIe`, `USB`, `SATA`, `1000BASE-T`, `GMSL2`): intra-pair ONLY
+      (adding inter-pair squigglies hurts insertion loss & crosstalk for zero timing gain).
+    """
+    joined = " ".join(net_names)
+    if _INTRA_ONLY_RE.search(joined):
+        return ("serial", False, 0.0)
+    if _INTER_MIPI_RE.search(joined):
+        return ("mipi", True, 0.12)
+    if _INTER_LVDS_RE.search(joined):
+        return ("lvds", True, 0.25)
+    if _INTER_DDR_RE.search(joined):
+        return ("ddr", True, 0.15)
+    return ("other", False, 0.0)
+
+
+def group_fascicles(eb: ExtractedBoard, hops: Sequence[PairHop]) -> List[Fascicle]:
+    """Group co-directed `PairHop`s sharing their primary IC/connector endpoint + protocol into ordered `Fascicle`s."""
+    if not hops:
+        return []
+    pad_cnt_by_ref: Dict[str, int] = defaultdict(int)
+    for pd in eb.pads.values():
+        pad_cnt_by_ref[pd.ref] += 1
+
+    buckets: Dict[Tuple[str, str], List[PairHop]] = defaultdict(list)
+    for hop in hops:
+        pa, pb = eb.pads[hop.p_pad_a], eb.pads[hop.p_pad_b]
+        fam, _, _ = classify_bus_protocol((hop.p_net, hop.n_net))
+        # Key by the larger endpoint component (IC/connector), so lanes terminating on individual
+        # series passives (R22/R24 or C102/C103) still belong to the same bus fascicle!
+        ca, cb = pad_cnt_by_ref[pa.ref], pad_cnt_by_ref[pb.ref]
+        if ca > cb:
+            anchor = pa.ref
+        elif cb > ca:
+            anchor = pb.ref
+        else:
+            anchor = f"{min(pa.ref, pb.ref)}_{max(pa.ref, pb.ref)}"
+        buckets[(anchor, fam)].append(hop)
+
+    fascicles: List[Fascicle] = []
+    for idx, ((anchor, _fam), group) in enumerate(sorted(buckets.items())):
+        if not group:
+            continue
+        # Compute mean bus travel vector and cross-bus normal for deterministic planar lane ordering
+        mids_a = [
+            (0.5 * (eb.pads[h.p_pad_a].xy_mm[0] + eb.pads[h.n_pad_a].xy_mm[0]),
+             0.5 * (eb.pads[h.p_pad_a].xy_mm[1] + eb.pads[h.n_pad_a].xy_mm[1]))
+            for h in group
+        ]
+        mids_b = [
+            (0.5 * (eb.pads[h.p_pad_b].xy_mm[0] + eb.pads[h.n_pad_b].xy_mm[0]),
+             0.5 * (eb.pads[h.p_pad_b].xy_mm[1] + eb.pads[h.n_pad_b].xy_mm[1]))
+            for h in group
+        ]
+        ax = sum(p[0] for p in mids_a) / len(mids_a)
+        ay = sum(p[1] for p in mids_a) / len(mids_a)
+        bx = sum(p[0] for p in mids_b) / len(mids_b)
+        by = sum(p[1] for p in mids_b) / len(mids_b)
+        dl = math.hypot(bx - ax, by - ay)
+        tx, ty = ((bx - ax) / dl, (by - ay) / dl) if dl > 1e-4 else (1.0, 0.0)
+        nx, ny = -ty, tx
+
+        # Order lanes 0..M-1 monotonically along cross-bus normal (nx, ny)
+        ordered = sorted(
+            group,
+            key=lambda h: (
+                0.5 * (eb.pads[h.p_pad_a].xy_mm[0] + eb.pads[h.n_pad_a].xy_mm[0]) * nx
+                + 0.5 * (eb.pads[h.p_pad_a].xy_mm[1] + eb.pads[h.n_pad_a].xy_mm[1]) * ny
+            ),
+        )
+        all_nets = [n for h in ordered for n in (h.p_net, h.n_net)]
+        fam_eff, inter_m, spread_mm = classify_bus_protocol(all_nets)
+        if len(ordered) < 2:
+            inter_m = False
+        w_med = sorted(h.width_mm for h in ordered)[len(ordered) // 2]
+        g_med = sorted(h.gap_mm for h in ordered)[len(ordered) // 2]
+        clr_mm = eb.clearance_um / 1000.0
+        # Comfortable EMI pitch: pair width (2w + g) + max(2.5*w, 2*clr)
+        lane_pitch = round(2.0 * w_med + g_med + max(2.5 * w_med, 2.0 * clr_mm), 4)
+        fascicles.append(Fascicle(
+            fascicle_id=f"fasc_{idx:02d}_{fam_eff}_{anchor}",
+            hops=tuple(ordered),
+            protocol_family=fam_eff,
+            inter_match=inter_m,
+            target_spread_mm=spread_mm,
+            lane_pitch_mm=lane_pitch,
+            normal_xy=(round(nx, 6), round(ny, 6)),
+        ))
+    return fascicles
 
 
 def _vec_to_dir8(dx: float, dy: float) -> int:
@@ -1040,6 +1155,7 @@ def route_diff_pair_poses(
     lcosts: Sequence[float],
     via_cost: float,
     phys_guide: Optional[Any] = None,
+    fascicles: Sequence[Fascicle] = (),
     fixed_copper_tracks: Sequence[TrackSeg] = (),
     fixed_copper_vias: Sequence[ViaPt] = (),
     fixed_copper_arcs: Sequence[Tuple[str, int, sh.Geometry]] = (),
@@ -1064,6 +1180,13 @@ def route_diff_pair_poses(
         pa, pb = eb.pads[h.p_pad_a], eb.pads[h.p_pad_b]
         prio = 0 if h.priority == "high_speed" else 1
         return (prio, pa.ref, round(pa.xy_mm[0] + pa.xy_mm[1], 2), math.hypot(pb.xy_mm[0] - pa.xy_mm[0], pb.xy_mm[1] - pa.xy_mm[1]))
+
+    # Map each hop to its fascicle lane slot (if part of an M >= 2 fascicle) for ordered vascular routing
+    hop_to_slot: Dict[str, Tuple[Fascicle, int]] = {}
+    for fasc in fascicles:
+        if len(fasc.hops) >= 2:
+            for li_f, fh in enumerate(fasc.hops):
+                hop_to_slot[fh.hop_id] = (fasc, li_f)
 
     ordered_hops = sorted(hops, key=_hop_sort_key)
 
@@ -1131,11 +1254,27 @@ def route_diff_pair_poses(
 
             guide_arr = None
             if phys_guide is not None:
-                pkey = hop.pair_id if hop.pair_id in phys_guide.net_flow else (
-                    hop.p_net if hop.p_net in phys_guide.net_flow else None
-                )
-                if pkey is not None:
-                    guide_arr = phys_guide.build_net_cost_bias(eb, pkey)
+                slot_info = hop_to_slot.get(hop.hop_id)
+                if (
+                    slot_info is not None
+                    and hasattr(phys_guide, "build_fascicle_slot_bias")
+                    and slot_info[0].fascicle_id in phys_guide.net_flow
+                ):
+                    fasc_o, lane_f = slot_info
+                    guide_arr = phys_guide.build_fascicle_slot_bias(
+                        eb,
+                        fasc_o.fascicle_id,
+                        lane_f,
+                        len(fasc_o.hops),
+                        fasc_o.lane_pitch_mm,
+                        fasc_o.normal_xy,
+                    )
+                else:
+                    pkey = hop.pair_id if hop.pair_id in phys_guide.net_flow else (
+                        hop.p_net if hop.p_net in phys_guide.net_flow else None
+                    )
+                    if pkey is not None:
+                        guide_arr = phys_guide.build_net_cost_bias(eb, pkey)
 
             committed = False
             fail_reason = "no_pose_path"

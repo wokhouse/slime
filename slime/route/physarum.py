@@ -451,18 +451,63 @@ class PhysarumGuide:
                     mod_y[li] = np.clip(mod_y[li] * sy, lo_d, hi_d)
         return np.ascontiguousarray(mod_x.ravel()), np.ascontiguousarray(mod_y.ravel())
 
+    def build_fascicle_slot_bias(
+        self,
+        eb: ExtractedBoard,
+        fascicle_id: str,
+        lane_idx: int,
+        n_lanes: int,
+        lane_pitch_mm: float,
+        normal_xy: Tuple[float, float],
+        *,
+        own_gain: float = 0.40,
+        foreign_gain: float = 0.65,
+        lo: float = 0.60,
+        hi: float = 1.85,
+    ) -> np.ndarray:
+        """Project ordered non-crossing parallel lane slot `lane_idx` across the Physarum fascicle sheath.
+
+        Shifts the converged fascicle arterial vein laterally along `normal_xy` by
+        `(lane_idx - 0.5*(n_lanes - 1)) * lane_pitch_mm` so sibling lanes glide into ordered parallel
+        channels while still repelling unrelated foreign veins.
+        """
+        step_mm = eb.step_um / 1000.0
+        xs_r = eb.x0_mm + np.arange(eb.W, dtype=np.float64) * step_mm
+        ys_r = eb.y0_mm + np.arange(eb.H, dtype=np.float64) * step_mm
+        ix_p = np.clip(np.floor((xs_r - self.x0_mm) / self.pitch_mm).astype(np.int32), 0, self.nx - 1)
+        iy_p = np.clip(np.floor((ys_r - self.y0_mm) / self.pitch_mm).astype(np.int32), 0, self.ny - 1)
+
+        lay_map = self._resolve_layer_map(eb)
+        tot_up = self.total_vein[lay_map][:, iy_p[:, None], ix_p[None, :]]
+        own_src = self.net_flow.get(fascicle_id)
+        if own_src is None:
+            return np.ascontiguousarray(np.clip(1.0 + foreign_gain * tot_up, lo, hi).astype(np.float32).ravel())
+
+        # Shift sampling coordinates by -slot_offset so the arterial peak lands on this lane's ordered slot!
+        slot_mm = (float(lane_idx) - 0.5 * float(max(1, n_lanes) - 1)) * lane_pitch_mm
+        nx_u, ny_u = float(normal_xy[0]), float(normal_xy[1])
+        ix_s = np.clip(np.floor((xs_r - slot_mm * nx_u - self.x0_mm) / self.pitch_mm).astype(np.int32), 0, self.nx - 1)
+        iy_s = np.clip(np.floor((ys_r - slot_mm * ny_u - self.y0_mm) / self.pitch_mm).astype(np.int32), 0, self.ny - 1)
+
+        fasc_up = own_src[lay_map][:, iy_p[:, None], ix_p[None, :]]
+        slot_up = own_src[lay_map][:, iy_s[:, None], ix_s[None, :]]
+        foreign_up = np.maximum(0.0, tot_up - fasc_up)
+        mod = np.clip(1.0 - own_gain * slot_up + foreign_gain * foreign_up, lo, hi).astype(np.float32)
+        return np.ascontiguousarray(mod.ravel())
+
 
 def infer_board_net_currents(
     eb: ExtractedBoard,
     *,
     eligible_nets: Optional[Set[str]] = None,
     diff_pair_hops: Sequence[Any] = (),
+    fascicles: Sequence[Any] = (),
 ) -> Dict[str, List[Tuple[str, float]]]:
     """Infer signed Kirchhoff current injections (Amps, balanced per net) for all multi-pad non-plane nets.
 
-    When `diff_pair_hops` is provided (Strategy A — Ribbon-Commodity Physarum), each active pair
-    `(p_net, n_net)` is collapsed into a single width-weighted ribbon commodity `hop.pair_id` so the
-    Hill saturation denominator carves a wider arterial corridor while eliminating P/N mutual repulsion.
+    - Multi-lane `fascicles` (M >= 2 pairs sharing endpoints) collapse into ONE weighted arterial
+      super-commodity in `L(D)P = S`, shrinking `K` on GPU while carving a wide shared vascular sheath.
+    - Standalone `diff_pair_hops` collapse each pair `(p_net, n_net)` into one ribbon commodity.
     """
     out: Dict[str, List[Tuple[str, float]]] = {}
     skip = set(eb.plane_nets.keys())
@@ -470,7 +515,38 @@ def infer_board_net_currents(
 
     min_w_mm = eb.width_um[0] / 1000.0
     clr_mm = eb.clearance_um / 1000.0
+
+    # 1. Vascular-fascicle super-commodities (M >= 2 co-directed bus pairs)
+    for fasc in fascicles:
+        f_hops = [
+            h for h in fasc.hops
+            if (eligible_nets is None or (h.p_net in eligible_nets and h.n_net in eligible_nets))
+            and h.p_net not in skip and h.n_net not in skip
+            and all(pk in eb.pads for pk in (h.p_pad_a, h.n_pad_a, h.p_pad_b, h.n_pad_b))
+        ]
+        if len(f_hops) < 2:
+            continue
+        m_lanes = len(f_hops)
+        h0 = f_hops[0]
+        scale = (2.0 * h0.width_mm + h0.gap_mm + clr_mm) / max(0.15, min_w_mm + clr_mm)
+        i_fasc = min(0.85, max(0.28, 0.14 * scale * m_lanes * 0.65))
+        per_pin = i_fasc / (2.0 * m_lanes)
+        entries: List[Tuple[str, float]] = []
+        for h in f_hops:
+            entries.extend([
+                (h.p_pad_a, +per_pin),
+                (h.n_pad_a, +per_pin),
+                (h.p_pad_b, -per_pin),
+                (h.n_pad_b, -per_pin),
+            ])
+            collapsed_nets.add(h.p_net)
+            collapsed_nets.add(h.n_net)
+        out[fasc.fascicle_id] = entries
+
+    # 2. Standalone ribbon commodities for single-pair hops
     for hop in diff_pair_hops:
+        if hop.p_net in collapsed_nets or hop.n_net in collapsed_nets:
+            continue
         if eligible_nets is not None and (hop.p_net not in eligible_nets or hop.n_net not in eligible_nets):
             continue
         if hop.p_net in skip or hop.n_net in skip:
@@ -860,8 +936,16 @@ def _mark_geom_bbox(
 def _alias_ribbon_flows(
     net_flow: Dict[str, np.ndarray],
     diff_pair_hops: Sequence[Any],
+    fascicles: Sequence[Any] = (),
 ) -> Dict[str, np.ndarray]:
-    """Alias each diff-pair's `(p_net, n_net)` onto its shared ribbon flow array."""
+    """Alias each fascicle/diff-pair's `(pair_id, p_net, n_net)` onto its shared arterial flow array."""
+    for fasc in fascicles:
+        f_arr = net_flow.get(fasc.fascicle_id)
+        if f_arr is not None:
+            for hop in fasc.hops:
+                net_flow.setdefault(hop.pair_id, f_arr)
+                net_flow.setdefault(hop.p_net, f_arr)
+                net_flow.setdefault(hop.n_net, f_arr)
     for hop in diff_pair_hops:
         arr = net_flow.get(hop.pair_id)
         if arr is not None:
@@ -885,6 +969,7 @@ def solve_physarum_2layer(
     remote_url: Optional[str] = None,
     eligible_nets: Optional[Set[str]] = None,
     diff_pair_hops: Sequence[Any] = (),
+    fascicles: Sequence[Any] = (),
 ) -> PhysarumGuide:
     """Solve 2-layer multi-commodity Physarum global corridors for a KiCad board.
 
@@ -897,7 +982,7 @@ def solve_physarum_2layer(
     currents = (
         net_currents
         if net_currents is not None
-        else infer_board_net_currents(eb, eligible_nets=eligible_nets, diff_pair_hops=diff_pair_hops)
+        else infer_board_net_currents(eb, eligible_nets=eligible_nets, diff_pair_hops=diff_pair_hops, fascicles=fascicles)
     )
     net_names = sorted(k for k, v in currents.items() if len(v) >= 2)
     K = len(net_names)
@@ -975,7 +1060,7 @@ def solve_physarum_2layer(
             return PhysarumGuide(
                 x0_mm=bx0, y0_mm=by0, pitch_mm=pitch_mm, nx=nx, ny=ny, n_layers=n_layers,
                 total_vein=total_2l,
-                net_flow=_alias_ribbon_flows({nn: flows_2l[i] for i, nn in enumerate(net_names)}, diff_pair_hops),
+                net_flow=_alias_ribbon_flows({nn: flows_2l[i] for i, nn in enumerate(net_names)}, diff_pair_hops, fascicles),
                 runtime_ms=elapsed_ms, n_nodes=n_nodes, backend="cuda",
                 fallback_reason=None,
             )
@@ -990,7 +1075,7 @@ def solve_physarum_2layer(
     return PhysarumGuide(
         x0_mm=bx0, y0_mm=by0, pitch_mm=pitch_mm, nx=nx, ny=ny, n_layers=n_layers,
         total_vein=total_2l,
-        net_flow=_alias_ribbon_flows({nn: flows_2l[i] for i, nn in enumerate(net_names)}, diff_pair_hops),
+        net_flow=_alias_ribbon_flows({nn: flows_2l[i] for i, nn in enumerate(net_names)}, diff_pair_hops, fascicles),
         runtime_ms=elapsed_ms, n_nodes=n_nodes, backend="scipy",
         fallback_reason=fallback_reason,
     )
@@ -2001,6 +2086,7 @@ def solve_physarum_nlayer(
     remote_url: Optional[str] = None,
     eligible_nets: Optional[Set[str]] = None,
     diff_pair_hops: Sequence[Any] = (),
+    fascicles: Sequence[Any] = (),
 ) -> PhysarumGuide:
     """Solve true L-layer multi-commodity Physarum (PH02/PHR2) for an `ExtractedBoard`.
 
@@ -2025,7 +2111,7 @@ def solve_physarum_nlayer(
     currents = (
         net_currents
         if net_currents is not None
-        else infer_board_net_currents(eb, eligible_nets=eligible_nets, diff_pair_hops=diff_pair_hops)
+        else infer_board_net_currents(eb, eligible_nets=eligible_nets, diff_pair_hops=diff_pair_hops, fascicles=fascicles)
     )
     net_names = sorted(k for k, v in currents.items() if len(v) >= 2)
     K = len(net_names)
@@ -2146,7 +2232,7 @@ def solve_physarum_nlayer(
                 ny=ny,
                 n_layers=n_layers,
                 total_vein=tot_nl,
-                net_flow=_alias_ribbon_flows({nn: flw_nl[i] for i, nn in enumerate(net_names)}, diff_pair_hops),
+                net_flow=_alias_ribbon_flows({nn: flw_nl[i] for i, nn in enumerate(net_names)}, diff_pair_hops, fascicles),
                 runtime_ms=elapsed_ms,
                 n_nodes=n_nodes,
                 backend="cuda",
@@ -2183,7 +2269,7 @@ def solve_physarum_nlayer(
         ny=ny,
         n_layers=n_layers,
         total_vein=tot_nl,
-        net_flow=_alias_ribbon_flows({nn: flw_nl[i] for i, nn in enumerate(net_names)}, diff_pair_hops),
+        net_flow=_alias_ribbon_flows({nn: flw_nl[i] for i, nn in enumerate(net_names)}, diff_pair_hops, fascicles),
         runtime_ms=elapsed_ms,
         n_nodes=n_nodes,
         backend="scipy",

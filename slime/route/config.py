@@ -378,6 +378,8 @@ class InMemRouteResult:
     plane_drop_misses: List[str] = field(default_factory=list)
     # Optional span-aware via records: (net, x_mm, y_mm, l_lo, l_hi, via_kind)
     via_spans: List[Tuple[str, float, float, int, int, int]] = field(default_factory=list)
+    # Optional native circular copper arcs: (net, lay_idx, width_mm, start_xy, mid_xy, end_xy)
+    arcs: List[Tuple[str, int, float, Tuple[float, float], Tuple[float, float], Tuple[float, float]]] = field(default_factory=list)
 
 
 def _parse_csv(raw: Optional[str]) -> List[str]:

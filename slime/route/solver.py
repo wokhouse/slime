@@ -1662,6 +1662,7 @@ def route_inmem(
     fixed_copper_via_specs: Sequence[Tuple[str, float, float, float, float, Optional[Set[int]]]] = (),
     phys_guide: Optional[PhysarumGuide] = None,
     diff_pair_hops: Sequence[Any] = (),
+    diff_pair_fascicles: Sequence[Any] = (),
     hs_return_nets: Optional[Set[str]] = None,
     on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
     cancel_event: Optional[Any] = None,
@@ -2515,6 +2516,7 @@ def route_inmem(
 
     neg_s = time.perf_counter() - t_neg
     tracks = simplify_collinear_tracks(tracks, vias)
+    arcs: List[Tuple[str, int, float, Tuple[float, float], Tuple[float, float], Tuple[float, float]]] = []
 
     if not cancelled:
         t_w = time.perf_counter()
@@ -2572,9 +2574,10 @@ def route_inmem(
                 )
         straighten_s = time.perf_counter() - t_st
 
-        # Milestone 1C: Post-cleanup coupling-derated, skew-local phase tuning on coupled diff pairs
-        if diff_pair_hops:
+        # P4 Slice 3: Local HiGHS Elastic Corridor Legalizer + Protocol-Gated Coupled Rounded-Arc Squigglies
+        if diff_pair_hops or diff_pair_fascicles:
             from slime.route.diffpairs import tune_diff_pair_skew
+            from slime.route.elastic import legalize_fascicle_corridor, tune_fascicle_bus_lengths
 
             tune_checker = ExactViaChecker.from_copper(
                 eb,
@@ -2583,14 +2586,34 @@ def route_inmem(
                 extra_cu_geoms=fixed_copper_arcs,
                 extra_via_specs=fixed_copper_via_specs,
             )
-            tracks, tune_stats = tune_diff_pair_skew(
-                eb,
-                diff_pair_hops,
-                tracks,
-                list(vias) + list(fixed_copper_vias),
-                exact_checker=tune_checker,
-            )
-            straighten_stats["diff_pair_bumps"] = int(tune_stats.get("bumps_added", 0))
+            if diff_pair_fascicles:
+                tracks, el_stats = legalize_fascicle_corridor(
+                    eb, diff_pair_fascicles, tracks, list(vias) + list(fixed_copper_vias),
+                    exact_checker=tune_checker,
+                )
+                tracks, arcs, bus_stats = tune_fascicle_bus_lengths(
+                    eb, diff_pair_fascicles, tracks, arcs, list(vias) + list(fixed_copper_vias),
+                    exact_checker=tune_checker,
+                )
+                straighten_stats["elastic_lanes_shifted"] = int(el_stats.get("lanes_shifted", 0))
+                straighten_stats["bus_arc_waves"] = int(bus_stats.get("waves_added", 0))
+                straighten_stats["bus_lanes_tuned"] = int(bus_stats.get("lanes_tuned", 0))
+                if el_stats.get("lanes_shifted", 0) or bus_stats.get("waves_added", 0):
+                    print(
+                        f"[route] elastic/bus: shifted={el_stats.get('lanes_shifted', 0)} "
+                        f"waves={bus_stats.get('waves_added', 0)} arcs={len(arcs)}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            if diff_pair_hops:
+                tracks, tune_stats = tune_diff_pair_skew(
+                    eb,
+                    diff_pair_hops,
+                    tracks,
+                    list(vias) + list(fixed_copper_vias),
+                    exact_checker=tune_checker,
+                )
+                straighten_stats["diff_pair_bumps"] = int(tune_stats.get("bumps_added", 0))
 
         # Place local return vias + HS return vias + pour stitching vias strictly per exact eligible pour/plane net (B7)
         # Never emit through-vias on a net locked to a single routing layer via layer_locked_nets!
@@ -2703,6 +2726,7 @@ def route_inmem(
         },
         plane_drop_misses=plane_drop_misses,
         via_spans=via_spans,
+        arcs=arcs,
     )
 
 
@@ -2930,8 +2954,8 @@ def route_board(
                     flush=True,
                 )
 
-        # Milestone 1A/1B (P4 Slice 1): Discover verified diff pairs -> Ribbon-Physarum -> Coupled-Pose C Core
-        from slime.route.diffpairs import discover_diff_pairs, route_diff_pair_poses
+        # P4 Slices 1-3: Discover diff pairs -> group vascular fascicles -> Fascicle-Physarum -> Coupled-Pose C Core
+        from slime.route.diffpairs import discover_diff_pairs, group_fascicles, route_diff_pair_poses
         from slime.sexpr_io import load_kicad_pro_netclasses
 
         _pro_cls_specs, _, _ = load_kicad_pro_netclasses(pcb_path.with_suffix(".kicad_pro"))
@@ -2942,6 +2966,7 @@ def route_board(
             dru=dru_pre,
         )
         dp_hops_all = dp_discovery.hops
+        dp_fascicles_all = group_fascicles(eb, dp_hops_all)
         hs_return_nets = set(dp_discovery.hs_nets)
 
         # Pre-compute Physarum guide once so backup seed retries reuse it at zero extra cost
@@ -2968,6 +2993,7 @@ def route_board(
                     remote_url=eff_cfg.physarum_remote,
                     eligible_nets=eligible_nets,
                     diff_pair_hops=dp_hops_all,
+                    fascicles=dp_fascicles_all,
                 )
             else:
                 shared_phys_guide = solve_physarum_2layer(
@@ -2981,6 +3007,7 @@ def route_board(
                     remote_url=eff_cfg.physarum_remote,
                     eligible_nets=eligible_nets,
                     diff_pair_hops=dp_hops_all,
+                    fascicles=dp_fascicles_all,
                 )
             print(
                 f"[slime] physarum ({shared_phys_guide.backend}): "
@@ -2999,6 +3026,7 @@ def route_board(
                 lcosts=default_layer_costs(L, eff_cfg),
                 via_cost=eff_cfg.via_cost,
                 phys_guide=shared_phys_guide,
+                fascicles=dp_fascicles_all,
                 fixed_copper_tracks=list(preserved.tracks) + list(preseeded_tracks),
                 fixed_copper_vias=list(preserved.vias) + list(preseeded_vias),
                 fixed_copper_arcs=preserved.arc_polys,
@@ -3091,6 +3119,7 @@ def route_board(
                 fixed_copper_via_specs=preserved.via_specs,
                 phys_guide=shared_phys_guide,
                 diff_pair_hops=coupled_dp_hops,
+                diff_pair_fascicles=dp_fascicles_all if coupled_dp_hops else (),
                 hs_return_nets=hs_return_nets,
                 on_progress=on_progress,
                 cancel_event=cancel_event,
@@ -3112,6 +3141,7 @@ def route_board(
                 verify_readonly=False,
                 preserve_uuids=preserve_uuids_opt,
                 via_spans=res_i.via_spans if (a_cfg.allow_blind_buried_vias or a_cfg.allow_microvias) else None,
+                arcs=res_i.arcs,
             )
             sh_stats: Dict[str, int] = {
                 "stage1a": 0,
@@ -3357,6 +3387,7 @@ def route_board(
                             verify_readonly=False,
                             preserve_uuids=preserve_uuids_opt,
                             via_spans=vspans_i,
+                            arcs=res_i.arcs,
                         )
                 finally:
                     kh.close()
@@ -3540,6 +3571,7 @@ def route_board(
                     verify_readonly=True,
                     preserve_uuids=preserve_uuids_opt,
                     via_spans=vspans_fin,
+                    arcs=inmem_res.arcs,
                 )
             emit_s_total += time.perf_counter() - t_fin
 

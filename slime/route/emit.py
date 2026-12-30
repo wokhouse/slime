@@ -175,6 +175,7 @@ def emit_and_refill_kicad(
     verify_readonly: bool = True,
     preserve_uuids: Optional[Set[str]] = None,
     via_spans: Optional[Sequence[Tuple[str, float, float, int, int, int]]] = None,
+    arcs: Sequence[Tuple[str, int, float, Tuple[float, float], Tuple[float, float], Tuple[float, float]]] = (),
 ) -> Dict:
     """Emit all tracks and vias natively into KiCad 10 and optionally run canonical zone-refill DRC.
 
@@ -239,6 +240,27 @@ def emit_and_refill_kicad(
             seg.SetNet(net_obj)
             seg.SetNetCode(net_obj.GetNetCode())
         emitted_tracks += 1
+
+    # Emit native KiCad circular arcs (e.g. concentric rounded 90-deg coupled meanders)
+    emitted_arcs = 0
+    for net, lay_idx, w_mm, u, mid, v in arcs:
+        if math.hypot(u[0] - v[0], u[1] - v[1]) < 1e-5:
+            continue
+        if net and net not in net_by_name:
+            raise ValueError(f"Cannot emit arc on unknown board net {net!r}")
+        arc = k.PCB_ARC(b)
+        arc.SetStart(k.VECTOR2I(round(u[0] * NM), round(u[1] * NM)))
+        arc.SetMid(k.VECTOR2I(round(mid[0] * NM), round(mid[1] * NM)))
+        arc.SetEnd(k.VECTOR2I(round(v[0] * NM), round(v[1] * NM)))
+        arc.SetWidth(round(w_mm * NM))
+        arc.SetLayer(eb.route_layer_ids[lay_idx])
+        b.Add(arc)
+        net_obj = net_by_name.get(net)
+        if net_obj is not None:
+            arc.SetNet(net_obj)
+            arc.SetNetCode(net_obj.GetNetCode())
+        emitted_arcs += 1
+    _ = emitted_arcs
 
     # Net- and span-aware via deduplication keyed by (net, x, y, l_lo, l_hi)
     via_records = resolve_via_emit_records(eb, vias, via_spans=via_spans)
