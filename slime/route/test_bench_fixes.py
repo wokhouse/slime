@@ -102,6 +102,42 @@ class TestBenchFixes(unittest.TestCase):
             self.assertEqual(effective_via_clearance_um(eb), 150)
             self.assertAlmostEqual(effective_via_clearance_mm(eb), 0.150, places=6)
 
+    def test_extract_protects_board_copper_text_and_footprint_copper_graphics(self) -> None:
+        from slime._kicad import pcbnew
+        from slime.route.extract import extract_board
+
+        k = pcbnew()
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "cu_art.kicad_pcb"
+            # Minimal valid 2-layer board with a <no net> board copper graphic rect + copper text on F.Cu
+            p.write_text(
+                '(kicad_pcb (version 20240108) (generator "test")\n'
+                '  (general (thickness 1.6))\n'
+                '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))\n'
+                '  (setup (pad_to_mask_clearance 0))\n'
+                '  (net 0 "") (net 1 "A")\n'
+                '  (gr_rect (start 0 0) (end 20 20) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))\n'
+                '  (gr_rect (start 8 8) (end 12 12) (stroke (width 0.1) (type solid)) (fill solid) (layer "F.Cu"))\n'
+                '  (footprint "R" (layer "F.Cu") (at 3 10)\n'
+                '    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "A"))\n'
+                '    (fp_rect (start 1.5 -1) (end 3.0 1) (stroke (width 0.1) (type solid)) (fill solid) (layer "F.Cu")))\n'
+                '  (footprint "R2" (layer "F.Cu") (at 17 10)\n'
+                '    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "A")))\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            # Verify k loads it cleanly and extract_board adds both F.Cu graphics to keep_tracks & keep_vias
+            b = k.LoadBoard(str(p))
+            self.assertIsNotNone(b)
+            eb = extract_board(p, step_um=200)
+            self.assertGreaterEqual(len(eb.keep_tracks[0]), 2)
+            self.assertGreaterEqual(len(eb.keep_vias), 2)
+            # Center of the F.Cu copper rect (10, 10) must be walled off (-1) for both tracks and vias
+            ix = round((10.0 - eb.x0_mm) / (eb.step_um / 1000.0))
+            iy = round((10.0 - eb.y0_mm) / (eb.step_um / 1000.0))
+            self.assertEqual(int(eb.static[0, 0, iy, ix]), -1)
+            self.assertEqual(int(eb.static[len(eb.width_um), 0, iy, ix]), -1)
+
     def test_auto_configure_widens_poured_and_split_plane_power_skips_ctrl(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             eb = _make_eb(Path(td))

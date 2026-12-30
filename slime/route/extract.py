@@ -193,6 +193,25 @@ def _parse_dru_hole_clearances(dru_text: str, base_hole_um: int) -> Tuple[int, i
     return dru_hole_um, dru_slot_um
 
 
+def _drawing_to_shapely(k, item, layer_id: int) -> sh.Geometry:
+    """Convert a KiCad board/footprint graphic or text item on `layer_id` into Shapely geometry."""
+    if hasattr(item, "Cast"):
+        item = item.Cast()
+    ps = k.SHAPE_POLY_SET()
+    if hasattr(item, "TransformTextToPolySet"):
+        item.TransformTextToPolySet(ps, 0, 25_000, k.ERROR_OUTSIDE)
+    elif hasattr(item, "TransformShapeToPolygon"):
+        item.TransformShapeToPolygon(ps, layer_id, 0, 25_000, k.ERROR_OUTSIDE)
+    else:
+        return sh.Polygon()
+    if ps.OutlineCount() == 0:
+        return sh.Polygon()
+    try:
+        return _poly_set_to_shapely(ps)
+    except ValueError:
+        return sh.Polygon()
+
+
 def _parse_kicad_netclass_tokens(raw_name: str) -> Set[str]:
     """Normalize KiCad 10 composite netclass string (e.g. `'Power,Default'` -> `{'Power'}`)."""
     parts = [tok.strip() for tok in str(raw_name or "").split(",") if tok.strip()]
@@ -1015,29 +1034,70 @@ def extract_board(
     for nn in net_ids:
         net_classes.setdefault(nn, {"Default"})
 
-    # Protect board-level silkscreen drawings from vias and mask openings from tracks
+    # Protect board-level silkscreen/mask drawings AND copper artwork/text/net-tie polygons
+    rli_by_name = {ln: li for li, ln in enumerate(route_layers)}
     mask_to_rli = {}
     for li, ln in enumerate(route_layers):
         if ln == "F.Cu":
             mask_to_rli["F.Mask"] = li
         elif ln == "B.Cu":
             mask_to_rli["B.Mask"] = li
+    cu_clr_mm = clearance_um / 1000.0
+    cu_via_clr_mm = max(cu_clr_mm, hole_clr_um / 1000.0 - (via_od_um - via_drill_um) / 2000.0)
+
+    def _add_copper_graphic(g_cu: sh.Geometry, rli: int, own_pads_union: Optional[sh.Geometry] = None) -> None:
+        if g_cu is None or g_cu.is_empty:
+            return
+        tr_obs = g_cu.buffer(cu_clr_mm)
+        via_obs = g_cu.buffer(cu_via_clr_mm)
+        if own_pads_union is not None and not own_pads_union.is_empty:
+            tr_obs = tr_obs.difference(own_pads_union)
+            via_obs = via_obs.difference(own_pads_union)
+        if not tr_obs.is_empty:
+            keep_tracks[rli].append(tr_obs)
+        if not via_obs.is_empty:
+            keep_vias.append(via_obs)
+
     for d in b.GetDrawings():
-        ln = b.GetLayerName(d.GetLayer())
+        d_lid = d.GetLayer()
+        ln = b.GetLayerName(d_lid)
+        if ln in rli_by_name:
+            _add_copper_graphic(_drawing_to_shapely(k, d, d_lid), rli_by_name[ln])
+            continue
         if ln not in ("F.Silkscreen", "B.Silkscreen", "F.Mask", "B.Mask"):
             continue
-        ps = k.SHAPE_POLY_SET()
-        if hasattr(d, "TransformTextToPolySet"):
-            d.TransformTextToPolySet(ps, 0, 25_000, k.ERROR_OUTSIDE)
-        else:
-            d.TransformShapeToPolygon(ps, d.GetLayer(), 0, 25_000, k.ERROR_OUTSIDE)
-        g = _poly_set_to_shapely(ps)
+        g = _drawing_to_shapely(k, d, d_lid)
         if not g.is_empty:
             if ln in mask_to_rli:
                 via_exclude_paste.append(g)
                 keep_tracks[mask_to_rli[ln]].append(g.buffer(0.05))
             else:
                 via_exclude_silk.append(g)
+
+    # Protect footprint copper graphics (e.g. net-tie copper bridges, logos, fiducial artwork)
+    # Subtracting the footprint's own pad copper keeps net-tie pads open to their own nets while
+    # enforcing full track clearance and via hole_clearance for all foreign copper.
+    for fp in footprints:
+        fp_ref = fp.GetReference()
+        fp_cu_by_rli: Dict[int, List[sh.Geometry]] = defaultdict(list)
+        for item in fp.GraphicalItems():
+            it_lid = item.GetLayer()
+            ln = b.GetLayerName(it_lid)
+            if ln not in rli_by_name:
+                continue
+            g_fp = _drawing_to_shapely(k, item, it_lid)
+            if not g_fp.is_empty:
+                fp_cu_by_rli[rli_by_name[ln]].append(g_fp)
+        if not fp_cu_by_rli:
+            continue
+        for rli, gs in fp_cu_by_rli.items():
+            own_pad_geoms = [
+                pinfo.cu_polys[rli]
+                for pinfo in pads.values()
+                if pinfo.ref == fp_ref and rli in pinfo.cu_polys and not pinfo.cu_polys[rli].is_empty
+            ]
+            own_u = sh.union_all(own_pad_geoms).buffer(0.02) if own_pad_geoms else None
+            _add_copper_graphic(sh.union_all(gs), rli, own_pads_union=own_u)
 
     # Build static obstacle grid: int16[(K+1), L, H, W]
     # 0 = free, -1 = hard wall, >0 = owned by net_id (passable only by that net)
