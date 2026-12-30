@@ -706,6 +706,8 @@ def _solve_physarum_scipy(
         add_edges(lay, 1, -1, pitch_mm * math.sqrt(2.0), diag_penalty)
 
     if n_layers >= 2:
+        # Keep PH01 SciPy via-gating aligned with CUDA physarum_cuda.cu (gates layer 0).
+        # PH02 (L-layer) gates both outer faces (l_lo == 0 and l_hi == nl - 1).
         both = (valid[0] > 0) & (valid[1] > 0) & (resist[0] < PHYSARUM.via_resist_gate)
         ys_i, xs_i = np.nonzero(both)
         if len(xs_i):
@@ -808,6 +810,7 @@ def solve_physarum_2layer(
     net_currents: Optional[Dict[str, List[Tuple[str, float]]]] = None,
     rule_keepouts: Sequence[sh.Geometry] = (),
     fp_bodies: Sequence[sh.Geometry] = (),
+    fp_bodies_back: Sequence[sh.Geometry] = (),
     pitch_mm: float = DEFAULT_PHYSARUM_PITCH_MM,
     n_iters: int = DEFAULT_PHYSARUM_ITERS,
     gamma: float = DEFAULT_PHYSARUM_GAMMA,
@@ -854,6 +857,9 @@ def solve_physarum_2layer(
     front_body = np.zeros((ny, nx), dtype=bool)
     for bg in fp_bodies:
         _mark_geom_bbox(front_body, bg, bx0, by0, pitch_mm, nx, ny)
+    back_body = np.zeros((ny, nx), dtype=bool)
+    for bg in fp_bodies_back:
+        _mark_geom_bbox(back_body, bg, bx0, by0, pitch_mm, nx, ny)
 
     valid = np.zeros((n_layers, ny, nx), dtype=np.uint8)
     valid[0] = (interior & (~keep_mask)).astype(np.uint8)
@@ -868,8 +874,10 @@ def solve_physarum_2layer(
             iy = int(np.clip(round((py - by0) / pitch_mm - 0.5), 0, ny - 1))
             lay = 0 if (0 in pad.layers or not pad.layers) else 1
             valid[lay, iy, ix] = 1
-            if lay == 0:
+            if lay == 0 or 0 in pad.layers or not pad.layers:
                 front_body[iy, ix] = False
+            if lay == 1 or 1 in pad.layers:
+                back_body[iy, ix] = False
             sources[k_i, lay, iy, ix] += float(cur)
         s_sum = float(sources[k_i].sum())
         if abs(s_sum) > 1e-7:
@@ -883,7 +891,7 @@ def solve_physarum_2layer(
 
     resist = np.ones((n_layers, ny, nx), dtype=np.float32)
     resist[0] = np.where(front_body, 3.2, 1.0).astype(np.float32)
-    resist[1] = np.full((ny, nx), 1.28, dtype=np.float32)
+    resist[1] = np.where(back_body, 3.2, 1.28).astype(np.float32)
 
     n_nodes = int(valid.sum())
     url = resolve_remote_url(remote_url)
@@ -970,7 +978,9 @@ def solve_physarum_for_board_spec(
             continue
         court = part_court_at(part, poses[ref])
         if not court.is_empty:
-            resist[0, sh.intersects_xy(court, gx_nm, gy_nm)] = 3.2
+            lay = 1 if part.face == "B" else 0
+            bmask = sh.intersects_xy(court, gx_nm, gy_nm)
+            resist[lay, bmask] = np.maximum(resist[lay, bmask], 3.2)
 
     pad_xy_mm: Dict[Tuple[str, str], Tuple[float, float]] = {}
     for ref, part in spec.parts.items():
@@ -1012,10 +1022,12 @@ def solve_physarum_for_board_spec(
             return ix, iy
 
         sx, sy = _cell(pts[src_idx][2])
-        s_grid[0, sy, sx] += amp
+        src_lay = 1 if spec.parts[pts[src_idx][0]].face == "B" else 0
+        s_grid[src_lay, sy, sx] += amp
         for (r, _pn, xy), w_i in zip(s_pts, weights):
             tx, ty = _cell(xy)
-            s_grid[0, ty, tx] -= amp * (w_i / wsum)
+            t_lay = 1 if spec.parts[r].face == "B" else 0
+            s_grid[t_lay, ty, tx] -= amp * (w_i / wsum)
         if np.count_nonzero(s_grid) < 2:
             continue
         net_names.append(net.name)
@@ -1906,6 +1918,7 @@ def solve_physarum_nlayer(
     net_currents: Optional[Dict[str, List[Tuple[str, float]]]] = None,
     rule_keepouts: Sequence[sh.Geometry] = (),
     fp_bodies: Sequence[sh.Geometry] = (),
+    fp_bodies_back: Sequence[sh.Geometry] = (),
     pitch_mm: float = DEFAULT_PHYSARUM_PITCH_MM,
     n_iters: int = DEFAULT_PHYSARUM_ITERS,
     gamma: float = DEFAULT_PHYSARUM_GAMMA,
@@ -1969,6 +1982,9 @@ def solve_physarum_nlayer(
     front_body = np.zeros((ny, nx), dtype=bool)
     for bg in fp_bodies:
         _mark_geom_bbox(front_body, bg, bx0, by0, pitch_mm, nx, ny)
+    back_body = np.zeros((ny, nx), dtype=bool)
+    for bg in fp_bodies_back:
+        _mark_geom_bbox(back_body, bg, bx0, by0, pitch_mm, nx, ny)
 
     valid = np.zeros((n_layers, ny, nx), dtype=np.uint8)
     base_valid_2d = (interior & (~keep_mask)).astype(np.uint8)
@@ -1993,6 +2009,7 @@ def solve_physarum_nlayer(
             px, py = pad.xy_mm
             ix = int(np.clip(round((px - bx0) / pitch_mm - 0.5), 0, nx - 1))
             iy = int(np.clip(round((py - by0) / pitch_mm - 0.5), 0, ny - 1))
+            cand_s: List[int] = []
             if pad.layers:
                 cand_s = [route_to_stack[rli] for rli in pad.layers if 0 <= rli < len(route_to_stack)]
                 cand_s = [si for si in cand_s if ls_list[si].role != LAYER_PLANE_DEDICATED]
@@ -2002,8 +2019,10 @@ def solve_physarum_nlayer(
             if ls_list[lay].role == LAYER_PLANE_DEDICATED:
                 lay = default_bot if ls_list[default_bot].role != LAYER_PLANE_DEDICATED else default_top
             valid[lay, iy, ix] = 1
-            if lay == 0:
+            if lay == 0 or 0 in cand_s:
                 front_body[iy, ix] = False
+            if (n_layers > 1) and (lay == n_layers - 1 or (n_layers - 1) in cand_s):
+                back_body[iy, ix] = False
             sources[k_i, lay, iy, ix] += float(cur)
         s_sum = float(sources[k_i].sum())
         if abs(s_sum) > 1e-7:
@@ -2018,6 +2037,8 @@ def solve_physarum_nlayer(
     resist = np.ones((n_layers, ny, nx), dtype=np.float32)
     if n_layers > 0 and ls_list[0].role != LAYER_PLANE_DEDICATED:
         resist[0] = np.where(front_body, 3.2, 1.0).astype(np.float32)
+    if n_layers > 1 and ls_list[n_layers - 1].role != LAYER_PLANE_DEDICATED:
+        resist[n_layers - 1] = np.where(back_body, 3.2, resist[n_layers - 1]).astype(np.float32)
 
     n_nodes = int(valid.sum())
     url = resolve_remote_url(remote_url)
