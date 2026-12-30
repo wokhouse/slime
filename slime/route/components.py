@@ -322,9 +322,10 @@ def rebuild_kh_with_copper(
         extra_cu_geoms=extra_cu_geoms,
         extra_via_specs=extra_via_specs,
     )
+    via_clr_um = max(eb.clearance_um, eb.hole_clr_um - (eb.via_od_um - eb.via_drill_um) // 2)
     return KernelHandle(
         eb.W, eb.H, L, eb.step_um, eb.clearance_um, eb.width_um,
-        eb.via_od_um, eb.clearance_um, static_now,
+        eb.via_od_um, via_clr_um, static_now,
         via_drill_um=eb.via_drill_um, hole_to_hole_um=eb.hole_to_hole_um,
     )
 

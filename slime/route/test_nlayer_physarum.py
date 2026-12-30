@@ -19,11 +19,9 @@ from slime.route.extract import ExtractedBoard, PadInfo
 from slime.route.kernel import KernelHandle
 from slime.route.physarum import (
     LAYER_PLANE_DEDICATED,
-    LAYER_PLANE_MIXED,
     LAYER_SIG_ANY,
     LAYER_SIG_H,
     LAYER_SIG_V,
-    PH02_FLAG_FP16_BBOX,
     VIA_KIND_BLIND,
     VIA_KIND_BURIED,
     VIA_KIND_MICROVIA,
@@ -32,12 +30,10 @@ from slime.route.physarum import (
     PhysarumGuide,
     ViaTypeSpec,
     _solve_physarum_nlayer_scipy,
-    build_default_via_specs,
     build_stackup_layer_specs,
     decode_physarum_v2_response,
     encode_physarum_v2_request,
     encode_physarum_v2_response,
-    solve_physarum_nlayer,
 )
 from slime.route.solver import route_inmem
 

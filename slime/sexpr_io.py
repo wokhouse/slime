@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import re
-from typing import Dict, List, Optional, Tuple, Union
+from typing import List, Optional, Tuple, Union
 
 
 SExprAtom = str
@@ -177,6 +177,7 @@ class DruRulesSummary:
     hole_to_hole_um: int = 0
     edge_clearance_um: int = 0
     conditional_rules: Tuple[str, ...] = ()
+    netclass_min_widths_um: Tuple[Tuple[str, str, int], ...] = ()
 
 
 def parse_kicad_dru(dru_path: str | Path) -> DruRulesSummary:
@@ -194,6 +195,7 @@ def parse_kicad_dru(dru_path: str | Path) -> DruRulesSummary:
     h2h = 0
     edge_clr = 0
     cond_names: List[str] = []
+    nc_min_widths: List[Tuple[str, str, int]] = []
 
     for node in forest:
         if not isinstance(node, list) or not node or node[0] != "rule":
@@ -201,6 +203,7 @@ def parse_kicad_dru(dru_path: str | Path) -> DruRulesSummary:
         rule_name = str(node[1]) if len(node) > 1 and isinstance(node[1], str) else ""
         severity = "error"
         cond_str = ""
+        layer_scope = ""
         constraints: List[Tuple[str, Optional[int]]] = []
         for sub in node[1:]:
             if not isinstance(sub, list) or not sub:
@@ -210,6 +213,8 @@ def parse_kicad_dru(dru_path: str | Path) -> DruRulesSummary:
                 severity = str(sub[1]).lower()
             elif head == "condition" and len(sub) >= 2:
                 cond_str = str(sub[1])
+            elif head == "layer" and len(sub) >= 2:
+                layer_scope = str(sub[1]).strip()
             elif head == "constraint" and len(sub) >= 2:
                 ctype = str(sub[1])
                 min_um: Optional[int] = None
@@ -222,6 +227,7 @@ def parse_kicad_dru(dru_path: str | Path) -> DruRulesSummary:
         if cond_str:
             cond_names.append(rule_name or cond_str)
         is_slot_cond = "slot" in cond_str.lower() or "oval" in cond_str.lower() or "slot" in rule_name.lower()
+        nc_match = re.match(r"^\s*A\.NetClass\s*==\s*['\"]([^'\"]+)['\"]\s*$", cond_str)
         for ctype, min_um in constraints:
             if min_um is None:
                 continue
@@ -234,8 +240,11 @@ def parse_kicad_dru(dru_path: str | Path) -> DruRulesSummary:
                     slot_clr = max(slot_clr, min_um)
             elif ctype == "clearance" and not cond_str:
                 clr = max(clr, min_um)
-            elif ctype == "track_width" and not cond_str:
-                trk = max(trk, min_um)
+            elif ctype == "track_width":
+                if not cond_str:
+                    trk = max(trk, min_um)
+                elif nc_match:
+                    nc_min_widths.append((nc_match.group(1), layer_scope, min_um))
             elif ctype == "via_diameter" and not cond_str:
                 via_od = max(via_od, min_um)
             elif ctype == "via_drill" and not cond_str:
@@ -255,6 +264,7 @@ def parse_kicad_dru(dru_path: str | Path) -> DruRulesSummary:
         hole_to_hole_um=h2h,
         edge_clearance_um=edge_clr,
         conditional_rules=tuple(cond_names),
+        netclass_min_widths_um=tuple(nc_min_widths),
     )
 
 

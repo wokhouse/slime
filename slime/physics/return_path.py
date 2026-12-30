@@ -50,7 +50,7 @@ def audit_return_paths(
     if not fast_nets:
         return {"split_crossings": split_crossings, "missing_return_vias": missing_return_vias, "ok": True}
 
-    for nn, li, w, u, v in tracks:
+    for nn, li, _w, u, v in tracks:
         if nn not in fast_nets:
             continue
         plane = ref_plane_polys_by_layer.get(li)

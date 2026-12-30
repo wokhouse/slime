@@ -838,6 +838,14 @@ def solve_physarum_2layer(
     nx = max(6, int(math.ceil((bx1 - bx0) / pitch_mm)))
     ny = max(6, int(math.ceil((by1 - by0) / pitch_mm)))
     n_layers = 2
+    while (
+        (K > 0 and K * n_layers * ny * nx > MAX_PHYSARUM_ELEMENTS)
+        or nx > PHYSARUM.max_grid_dim
+        or ny > PHYSARUM.max_grid_dim
+    ):
+        pitch_mm *= 1.25
+        nx = max(6, int(math.ceil((bx1 - bx0) / pitch_mm)))
+        ny = max(6, int(math.ceil((by1 - by0) / pitch_mm)))
     _validate_ph_dims(nx, ny, n_layers, K, require_commodities=False)
     xs = bx0 + (np.arange(nx) + 0.5) * pitch_mm
     ys = by0 + (np.arange(ny) + 0.5) * pitch_mm
@@ -1961,6 +1969,14 @@ def solve_physarum_nlayer(
     bx0, by0, bx1, by1 = eb.board_poly.bounds
     nx = max(6, int(math.ceil((bx1 - bx0) / pitch_mm)))
     ny = max(6, int(math.ceil((by1 - by0) / pitch_mm)))
+    while (
+        (K > 0 and K * n_layers * ny * nx > MAX_PHYSARUM_ELEMENTS)
+        or nx > PHYSARUM.max_grid_dim
+        or ny > PHYSARUM.max_grid_dim
+    ):
+        pitch_mm *= 1.25
+        nx = max(6, int(math.ceil((bx1 - bx0) / pitch_mm)))
+        ny = max(6, int(math.ceil((by1 - by0) / pitch_mm)))
     _validate_ph2_dims(nx, ny, n_layers, K, len(vs_list), require_commodities=False)
     _validate_ph2_specs(ls_list, vs_list, n_layers, pitch_mm, n_iters, gamma, dt, plane_cut_alpha)
 

@@ -111,7 +111,7 @@ __all__ = [
 ]
 
 _HIGH_PWR_NET_RE = re.compile(
-    r"(?:^|[_-])(?:SW\d*|LX\d*|BST\d*|VBUS|VBAT|BAT\d*|VSYS\w*|SYS|VIN\w*|5V|V5|5\.0V|PWR)(?:$|[_-])",
+    r"(?:^|[_-])(?:SW\d*|LX\d*|BST\d*|VBUS|VBAT|BAT\d*|VSYS\w*|SYS|VIN\w*|5V\w*|V5|5\.0V|12V\w*|12\.0V|POE\w*|PWR)(?:$|[_-])",
     re.IGNORECASE,
 )
 _LOGIC_PWR_NET_RE = re.compile(
@@ -123,7 +123,7 @@ _LOW_PWR_NET_RE = re.compile(
     re.IGNORECASE,
 )
 _SIGNAL_CTRL_NET_RE = re.compile(
-    r"(?:^|[_-])(?:BTN|EN|ENABLE|GOOD|PG|OK|STAT|FLAG|DET|MON|LED|RST|RESET|IRQ|INT|WAKE|SLEEP|CTRL|SEL|SENS|SENSE|BOOT|KEY|N)(?:$|[_-])",
+    r"(?:^|[_-])(?:BTN|EN|ENABLE|ON|OFF|DIS|GOOD|PG|OK|STAT|FLAG|DET|MON|LED|RST|RESET|IRQ|INT|WAKE|SLEEP|CTRL|SEL|SENS|SENSE|BOOT|KEY|N)(?:$|[_-])",
     re.IGNORECASE,
 )
 
@@ -163,16 +163,44 @@ def auto_configure_board(eb: ExtractedBoard, cfg: RouteConfig) -> RouteConfig:
 
     min_w_mm = eb.width_um[0] / 1000.0
     max_w_mm = max(eb.width_um) / 1000.0
-    high_w = max(round(min_w_mm + 0.16, 3), 0.45 if max_w_mm >= 0.44 else 0.40)
-    logic_w = max(round(min_w_mm + 0.12, 3), 0.35)
-    low_w = max(round(min_w_mm + 0.10, 3), 0.28)
+    high_w = max(round(min_w_mm + 0.30, 3), 1.00 if max_w_mm >= 0.44 else 0.70)
+    logic_w = max(round(min_w_mm + 0.20, 3), 0.50)
+    low_w = max(round(min_w_mm + 0.14, 3), 0.35)
 
     merged_targets = dict(cfg.target_widths_mm)
     added_targets = False
+    # Seed target widths from .kicad_pro netclass track_width for non-Default classes (e.g. POWER 0.5-0.8 mm).
+    # Only sets target_widths_mm (for continuous open-space widening), never hard min_widths_mm at tight escapes.
+    pro_nc_widths: Dict[str, float] = {}
+    pro_path = eb.pcb_path.with_suffix(".kicad_pro") if getattr(eb, "pcb_path", None) else None
+    if pro_path is not None and pro_path.is_file():
+        try:
+            _pro_d = json.loads(pro_path.read_text(encoding="utf-8", errors="replace"))
+            _classes = ((_pro_d.get("net_settings") or {}).get("classes") or []) if isinstance(_pro_d, dict) else []
+            for _ce in _classes:
+                if (
+                    isinstance(_ce, dict)
+                    and isinstance(_ce.get("name"), str)
+                    and _ce["name"].strip() not in ("", "Default")
+                    and _ce.get("track_width") is not None
+                ):
+                    tw_mm = float(_ce["track_width"])
+                    if math.isfinite(tw_mm) and tw_mm > min_w_mm:
+                        pro_nc_widths[_ce["name"].strip()] = round(tw_mm, 3)
+        except (OSError, json.JSONDecodeError, ValueError, TypeError):
+            pass
+
+    net_classes_map = getattr(eb, "net_classes", None) or {}
     for nn, pks in eb.net_pads.items():
-        if len(pks) < 2 or is_ground_net(nn) or nn in eb.pour_nets or nn in eb.plane_nets:
+        if len(pks) < 2 or is_ground_net(nn):
             continue
         if lookup_target_width(nn, merged_targets) is not None:
+            continue
+        # Honor explicit non-Default netclass width even on poured rails (trunks into pads/islands)
+        nc_tw = max((pro_nc_widths.get(c, 0.0) for c in net_classes_map.get(nn, ())), default=0.0)
+        if nc_tw > min_w_mm:
+            merged_targets[nn] = nc_tw
+            added_targets = True
             continue
         base = signal_basename(nn)
         if not base or _SIGNAL_CTRL_NET_RE.search(base):
@@ -2003,9 +2031,10 @@ def route_inmem(
         )
     multi_via_active = bool(route_via_types and len(route_via_types) > 1)
 
+    via_clr_um = max(eb.clearance_um, eb.hole_clr_um - (eb.via_od_um - eb.via_drill_um) // 2)
     with KernelHandle(
         eb.W, eb.H, L, eb.step_um, eb.clearance_um, eb.width_um,
-        eb.via_od_um, eb.clearance_um, eb.static,
+        eb.via_od_um, via_clr_um, eb.static,
         via_drill_um=eb.via_drill_um, hole_to_hole_um=eb.hole_to_hole_um,
         via_types=route_via_types,
     ) as kh:
@@ -2586,7 +2615,7 @@ def route_inmem(
                         eb.net_ids[pnm],
                         all_stitch_vias,
                         existing_tracks=all_stitch_tracks,
-                        pitch_mm=2.8 if L == 2 else 3.2,
+                        pitch_mm=2.8 if L == 2 else 5.0,
                         layer_locked_nets=eff_cfg.layer_locked_nets,
                     )
                     gnd_stitch.extend(added_st)
@@ -2750,7 +2779,7 @@ def route_board(
             step_um_eff = infer_step_um_from_pcb(pcb_path)
         elif raw_cfg.auto_config and step_um_eff == DEFAULT_STEP_UM:
             auto_step, min_pitch_um = infer_step_and_pitch_from_pcb(pcb_path, default_step_um=DEFAULT_STEP_UM)
-            if min_pitch_um > 0 and (min_pitch_um % step_um_eff != 0):
+            if (min_pitch_um > 0 and (min_pitch_um % step_um_eff != 0)) or (min_pitch_um == 0 and auto_step > step_um_eff):
                 step_um_eff = auto_step
 
         from dataclasses import replace as _dc_replace
@@ -2770,10 +2799,17 @@ def route_board(
         if merged_min_widths != dict(raw_cfg.min_widths_mm):
             raw_cfg = _dc_replace(raw_cfg, min_widths_mm=merged_min_widths)
 
+        from slime.sexpr_io import parse_kicad_dru
+
+        dru_pre = parse_kicad_dru(pcb_path.with_suffix(".kicad_dru"))
         extra_min_widths = [
             math.ceil(w * 1000.0 - 1e-6)
             for w in raw_cfg.min_widths_mm.values()
         ]
+        # Pre-seed exact .kicad_dru scoped netclass min widths (e.g. 180 um outer) into width ladder
+        for _nc_nm, _lscope, _min_um in dru_pre.netclass_min_widths_um:
+            if _min_um > 0 and _min_um not in extra_min_widths:
+                extra_min_widths.append(_min_um)
         eb = extract_board(
             pcb_path,
             step_um=step_um_eff,
@@ -2783,6 +2819,19 @@ def route_board(
             max_grid_cells=raw_cfg.max_grid_cells,
             extra_widths_um=extra_min_widths,
         )
+        # Apply unscoped and outer-layer .kicad_dru netclass track_width minima during routing so
+        # outer tracks get full clearance; emit.py clamps inner layers down to any narrower inner rule.
+        if dru_pre.netclass_min_widths_um:
+            dru_mw = dict(raw_cfg.min_widths_mm)
+            for _nc_nm, _lscope, _min_um in dru_pre.netclass_min_widths_um:
+                if _min_um <= 0 or _lscope.lower() == "inner":
+                    continue
+                _mw_mm = _min_um / 1000.0
+                for _nn, _cls_set in (getattr(eb, "net_classes", None) or {}).items():
+                    if _nc_nm in _cls_set and (_nn not in dru_mw or _mw_mm > dru_mw[_nn]):
+                        dru_mw[_nn] = _mw_mm
+            if dru_mw != dict(raw_cfg.min_widths_mm):
+                raw_cfg = _dc_replace(raw_cfg, min_widths_mm=dru_mw)
         ext_s = time.perf_counter() - t_ext
         eff_cfg = auto_configure_board(eb, raw_cfg)
         L = len(eb.route_layers)
@@ -3298,6 +3347,24 @@ def route_board(
                 break
             if sc[0] == 0 and sc[1] == 0 and sc[2] == 0 and sc[3] == 0 and sc[4] == 0:
                 break
+            # Persist best non-clean attempt into failed-project before starting slower backup retries
+            # so an external timeout/SIGTERM never discards a completed low-violation board.
+            if best_win is cand and (idx_a + 1) < len(attempt_cfgs):
+                ckpt_pub = out_dir / "failed-project"
+                if (
+                    not ckpt_pub.is_symlink()
+                    and not _is_same_or_within(in_path, ckpt_pub)
+                    and (donor_resolved is None or not _is_same_or_within(donor_resolved, ckpt_pub))
+                ):
+                    ckpt_tmp = Path(tempfile.mkdtemp(prefix=".ckpt-", dir=str(out_dir)))
+                    try:
+                        shutil.copytree(stage_dir, ckpt_tmp, dirs_exist_ok=True, symlinks=True)
+                        (ckpt_tmp / pcb_path.name).write_bytes(best_win["pcb_bytes"])
+                        mark_dir_owned(ckpt_tmp)
+                        assert_owned_or_empty_dir(ckpt_pub)
+                        replace_dir_atomically(ckpt_tmp, ckpt_pub, require_owned=True)
+                    except Exception:
+                        shutil.rmtree(ckpt_tmp, ignore_errors=True)
 
         if best_win is None:
             raise RuntimeError("No routing attempts executed")

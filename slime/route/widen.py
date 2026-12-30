@@ -90,10 +90,12 @@ def widen_tracks_continuous(
         for net, g_li, geom in extra_cu_geoms:
             if g_li == li and geom is not None and not geom.is_empty:
                 items.append((net, geom, 0.0, clr, None))
+        v_drill_r = eb.via_drill_um / 2000.0
+        v_clr_eff = max(clr, hclr + v_drill_r - vrad)
         for net, vx, vy in vias:
-            items.append((net, sh.Point(vx, vy), vrad, clr, None))
+            items.append((net, sh.Point(vx, vy), vrad, v_clr_eff, None))
         for net, vx, vy in extra_vias:
-            items.append((net, sh.Point(vx, vy), vrad, clr, None))
+            items.append((net, sh.Point(vx, vy), vrad, v_clr_eff, None))
         for net, vx, vy, v_od, v_drill, v_lays in extra_via_specs:
             if v_lays is None or li in v_lays:
                 vr_i = max(vrad, 0.5 * v_od)

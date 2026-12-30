@@ -519,7 +519,29 @@ def _infer_step_and_pitch_from_board(k, b, default_step_um: int = 80) -> Tuple[i
                     pitches_um.append(val)
                     break
     if not pitches_um:
-        return pick_step_um_for_pitch(0, default_step_um=default_step_um), 0
+        fallback = default_step_um if default_step_um > 0 else 100
+        auto_step = max(50, min(125, int(fallback)))
+        # For large pure-TH/coarse boards with no fine-pitch SMD IC rows, scale up
+        # so the routing grid stays compact and fast (e.g. pic-programmer 162x101 mm -> 200 um).
+        try:
+            ob = b.GetBoardEdgesBoundingBox()
+            bw_mm = max(0.0, ob.GetWidth() / NM)
+            bh_mm = max(0.0, ob.GetHeight() / NM)
+            area_mm2 = bw_mm * bh_mm
+            if area_mm2 > 0:
+                cells_at_auto = area_mm2 / ((auto_step / 1000.0) ** 2)
+                if cells_at_auto > 800_000:
+                    for cand in (100, 125, 160, 200, 250):
+                        if cand < auto_step:
+                            continue
+                        if area_mm2 / ((cand / 1000.0) ** 2) <= 550_000:
+                            auto_step = cand
+                            break
+                    else:
+                        auto_step = 250
+        except Exception:
+            pass
+        return auto_step, 0
     min_pitch_um = min(pitches_um)
     return pick_step_um_for_pitch(min_pitch_um, default_step_um=default_step_um), min_pitch_um
 
@@ -650,11 +672,43 @@ def extract_board(
         math.ceil(ds.GetSmallestClearanceValue() / 1000.0 - 1e-9),
         math.ceil(min_clr_board / 1000.0 - 1e-9),
     )
-    via_od_um = via_od_override_um or max(350, math.ceil(ds.m_ViasMinSize / 1000.0 - 1e-9))
+    min_annular_um = max(0, math.ceil(int(getattr(ds, "m_ViasMinAnnularWidth", 0) or 0) / 1000.0 - 1e-9))
     via_drill_um = via_drill_override_um or max(150, math.ceil(ds.m_MinThroughDrill / 1000.0 - 1e-9))
+    via_od_um = via_od_override_um or max(
+        350,
+        math.ceil(ds.m_ViasMinSize / 1000.0 - 1e-9),
+        via_drill_um + 2 * min_annular_um,
+    )
     hole_clr_um = max(180, math.ceil(ds.m_HoleClearance / 1000.0 - 1e-9))
     hole_to_hole_um = max(220, math.ceil(ds.m_HoleToHoleMin / 1000.0 - 1e-9))
     edge_clr_um = max(250, math.ceil(ds.m_CopperEdgeClearance / 1000.0 - 1e-9))
+
+    # Honor slightly stricter active netclass clearances (e.g. POWER 0.28 mm vs Default 0.25 mm)
+    # when the class actually carries nets on this board, without letting HV mains classes blow up the grid.
+    pro_early = pcb_path.with_suffix(".kicad_pro")
+    if pro_early.is_file():
+        try:
+            _pro_d = json.loads(pro_early.read_text(encoding="utf-8", errors="replace"))
+            _ns = _pro_d.get("net_settings") if isinstance(_pro_d, dict) else None
+            _classes = _ns.get("classes") if isinstance(_ns, dict) else None
+            if isinstance(_classes, list):
+                _cls_clr: Dict[str, int] = {}
+                for _ce in _classes:
+                    if isinstance(_ce, dict) and isinstance(_ce.get("name"), str) and _ce.get("clearance") is not None:
+                        _cls_clr[_ce["name"].strip()] = math.ceil(float(_ce["clearance"]) * 1000.0 - 1e-9)
+                _used_cls: Set[str] = set()
+                _ni_early = b.GetNetInfo() if hasattr(b, "GetNetInfo") else None
+                if _ni_early is not None and hasattr(_ni_early, "NetsByName"):
+                    for _rn, _no in _ni_early.NetsByName().items():
+                        if str(_rn) and _no is not None and hasattr(_no, "GetNetClassName"):
+                            _used_cls.update(_parse_kicad_netclass_tokens(_no.GetNetClassName()))
+                _base_clr = clearance_um
+                for _cn in _used_cls:
+                    _cv = _cls_clr.get(_cn, 0)
+                    if _cv > clearance_um and (_cv - _base_clr) <= 60:
+                        clearance_um = _cv
+        except (OSError, json.JSONDecodeError, ValueError, TypeError):
+            pass
 
     # Parse optional .kicad_dru custom rule floors with full S-expr parser
     from slime.sexpr_io import parse_kicad_dru
@@ -1054,7 +1108,7 @@ def extract_board(
         owner = pinfo.net_id if pinfo.net_id > 0 else -1
         pclr = max(clr_mm, pinfo.clearance_mm)
         pad_radii_w = [pclr + hw + grid_pad_mm for hw in half_widths_mm]
-        pad_via_r = pclr + via_half_mm + grid_pad_mm
+        pad_via_r = max(pclr + via_half_mm, hole_clr_mm + via_drill_mm / 2.0) + grid_pad_mm
         for li, pg in pinfo.cu_polys.items():
             _stamp_geom_multiradius_owner(
                 static, li, pg, owner, pad_radii_w, pad_via_r,

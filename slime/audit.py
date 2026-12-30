@@ -432,7 +432,7 @@ def audit_board(
     from slime.physics.return_path import audit_return_paths
 
     ref_by_idx: dict[int, sh.Geometry] = {}
-    for idx, (lid, _ln) in enumerate(cu_layers):
+    for idx, (_lid, _ln) in enumerate(cu_layers):
         adj = [
             gnd_merged_by_lid[o_lid]
             for o_idx, (o_lid, _oln) in enumerate(cu_layers)

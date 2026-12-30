@@ -300,14 +300,19 @@ def straighten_octilinear_chains(
                     max_pad_clr_by_lay[li] = p_clr
 
     pad_trees = {li: sh.STRtree([g for _, _, g in lst]) if lst else None for li, lst in pads_by_lay.items()}
+    via_drill_r_mm = eb.via_drill_um / 2000.0
+    via_eff_r_mm = max(via_r_mm, via_drill_r_mm + max(0.0, hole_clr_mm - clr_mm))
     via_geoms = [
-        (nn, sh.Point(vx, vy).buffer(via_r_mm, quad_segs=8), _pt_key((vx, vy)))
+        (nn, sh.Point(vx, vy).buffer(via_eff_r_mm, quad_segs=8), _pt_key((vx, vy)))
         for nn, vx, vy in vias
     ]
     for nn, vx, vy in extra_vias:
-        via_geoms.append((nn, sh.Point(vx, vy).buffer(via_r_mm, quad_segs=8), _pt_key((vx, vy))))
-    for nn, vx, vy, v_od, _v_drill, _v_lays in extra_via_specs:
-        via_geoms.append((nn, sh.Point(vx, vy).buffer(max(via_r_mm, 0.5 * v_od), quad_segs=8), _pt_key((vx, vy))))
+        via_geoms.append((nn, sh.Point(vx, vy).buffer(via_eff_r_mm, quad_segs=8), _pt_key((vx, vy))))
+    for nn, vx, vy, v_od, v_drill, _v_lays in extra_via_specs:
+        vr_i = max(via_r_mm, 0.5 * v_od)
+        vd_r = max(via_drill_r_mm, 0.5 * (v_drill or 0.0))
+        veff_i = max(vr_i, vd_r + max(0.0, hole_clr_mm - clr_mm))
+        via_geoms.append((nn, sh.Point(vx, vy).buffer(veff_i, quad_segs=8), _pt_key((vx, vy))))
     via_tree = sh.STRtree([g for _, g, _ in via_geoms]) if via_geoms else None
     via_pts_by_net: Dict[str, Set[Tuple[int, int]]] = defaultdict(set)
     for nn, _, vkey in via_geoms:
