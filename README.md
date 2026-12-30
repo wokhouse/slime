@@ -122,6 +122,22 @@ Install `slime-pcb` (`pip install -e .`) to expose `slime`, `slime-freerouting`,
   python3 integrations/kicad/build_pcm_zip.py
   ```
 
+## Board silkscreen badge
+
+Drop the `1:1 mm` KiCad Newstroke silkscreen badge (`15.79 × 3.52 mm`, pure vector paths with no font dependencies) onto your boards:
+
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/slime-made-badge-white.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/slime-made-badge.svg">
+    <img alt="made with slime — wokhouse/slime" src="assets/slime-made-badge.svg" width="260">
+  </picture>
+</p>
+
+- Dark ink (`#14171A`): [`assets/slime-made-badge.svg`](assets/slime-made-badge.svg)
+- White ink (`#FFFFFF`): [`assets/slime-made-badge-white.svg`](assets/slime-made-badge-white.svg)
+- Standalone brand marks: [`assets/slime-icon.svg`](assets/slime-icon.svg), [`assets/slime-favicon.svg`](assets/slime-favicon.svg), [`assets/slime-icon-mono.svg`](assets/slime-icon-mono.svg)
+
 ## Optional network offload (compute & 3D rendering)
 
 `slime` runs locally on CPU by default. If you have a faster multi-core or CUDA GPU workstation on your LAN or VPN, you can offload heavy steps over the network:
