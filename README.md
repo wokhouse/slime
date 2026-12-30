@@ -20,7 +20,7 @@
 
 Prior maze routers rely on ordering nets one by one, so early routes claim shared channels before later nets run. However, `slime` solves Kirchhoff's Laplacian across all $K$ nets together (`L(D)P = S`) and updates edge conductance `D` from total flux. Because the solver runs on the active copper grid, circular outlines, mounting holes, and antenna keepouts shape the flow before routing starts.
 
-`slime plan` groups the netlist into rings of components around each IC. It balances each IC's territory with Power Diagrams sized by optimal transport. It then checks room for traces to leave IC pins and adds *Physarum* guidance so parts land with space to route.
+`slime plan` lowers the board (and any sibling `.kicad_sch` schematic) into a typed **Pin-Relation IR** (`flying_cap`, `hot_loop`, `esd_guard`, `decouples`, `rc_snubber`, `resistor_ladder`, `series_inline`, `diff_pair`, `bus_bundle`, and directed `power_stage`). Instead of flat netlist rings and Voronoi territories, it solves an active-device Laplacian with per-IC local passive-area halos, orients ICs by cyclic pin-edge uncrossing, protects fine-pitch QFN signal rows with a signal-only escape porosity field (while letting bypass and flying caps hug their exact pads), packs relation-priority `0°/45°/90°` micro-cells, and refines hotspots with C++20 CG-ALNS and *Physarum* feedback.
 
 The *Physarum* field guides the router, and discrete rules keep the board within fab limits. The C router (`slime/route/kernel.c`) enforces clearances, via rules, and per-pad overrides. `slime/route/straighten.py` miters pad escapes to exact `0°/45°/90°` and moves small trace jogs out of tight corners. The pipeline then stitches ground islands with vias and runs `kicad-cli pcb drc`.
 
@@ -30,7 +30,7 @@ The *Physarum* field guides the router, and discrete rules keep the board within
 
 ## Pipeline steps
 
-1. `slime plan` groups parts around each IC, balances Power Diagrams, checks room around IC pins, and refines placement with C++20 local search (`slime.engine`, `slime.onion`, pluggable hooks in `slime/plugins/`).
+1. `slime plan` extracts typed pin-to-pin relations (`slime.schematic`, `slime.relations`), spreads active ICs with local passive-area halos, computes signal-only QFN escape porosity, packs relation-priority octilinear micro-cells, and refines placement with C++20 local search (`slime.engine`, `SL01`/`SL02`, pluggable hooks in `slime/plugins/`).
 2. `slime.route.physarum` solves the 2-layer *Physarum* conductance field locally with SciPy sparse LU, or remotely on CUDA over TCP.
 3. `slime route` runs the `80 µm` C router with the *Physarum* cost map, straightens tracks to `0°/45°/90°`, stitches ground planes, and runs KiCad 10 DRC.
 
@@ -64,6 +64,7 @@ On an RTX 4090 (`sm_89`, 72 MB L2), batched CUDA solves dropped from 0.952 ms pe
 
 | Stage | Board / Workload | Measured Time | Backend |
 |---|---|---:|---|
+| `slime plan` (Pin-Relation IR) | 54 mm `WT-54v2`, 89 movable parts (4 seeds) | **456.9 ms** | C++20/OpenMP (`libslime.so`, `SL02`) |
 | `slime plan` | 27-part circuit (`44×30 mm`) | **174–278 ms** | C++20/OpenMP (`libslime.so`) |
 | 2-layer *Physarum* (single) | 54 mm PCB, 5,796 nodes × 62 nets | **99.5 ms** | RTX 4090 CUDA (incl. LAN RPC) |
 | 2-layer *Physarum* (`B = 128`) | 128 boards in parallel (~60 MB) | **0.282 ms / board** | RTX 4090 CUDA (in L2 cache) |
@@ -93,7 +94,7 @@ uv pip install --python .venv/bin/python -e .
 # Build native C++20 shared library (plus optional CUDA slime_server) and run C++ tests
 make -C slime/cpp all test
 
-# Place an unrouted KiCad 10 board (or activate `.venv/bin/activate` and run `slime`)
+# Place an unrouted KiCad 10 board (auto-loads sibling .kicad_sch for SL02 pin-relation hints, or pass --schematic)
 .venv/bin/slime plan board.kicad_pcb -o /tmp/slime-plan --angle-mode octilinear
 
 # Route a KiCad 10 board with Physarum guidance + pure 0/45/90 straightening + KiCad DRC
