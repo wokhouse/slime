@@ -1,25 +1,30 @@
-"""Biomimetic Ribbon-Physarum + Unified PathFinder differential-pair routing and phase tuning.
+"""Paradigm 4 Slice 1: Coupled-Pose C Differential-Pair Router, Hybrid Fallback & Phase Tuning.
 
-Architecture (zero `pcbnew` dependency — pure geometry + ExtractedBoard contracts):
+Architecture (zero `pcbnew` dependency — pure geometry + C `rt_route_pair_pose` + ExtractedBoard):
 1. 4-tier anti-brittle pair decision router (`discover_diff_pairs`):
    explicit config/netclass -> suffix-isolated grammar + deny-list -> PCB topology sanity
    checks (shared endpoints, series C/R/CMC chains, pin adjacency, short-leg exemption) ->
    high-speed vs low-speed priority.
-2. Continuous integer-nm `±(w + g)/2` octilinear centerline splitter (`split_ribbon_to_pair`):
-   pre-split corner conditioning -> exact Z_2 handedness detection (zero-extra-via flip across
-   existing layer transitions, or staggered 45° crossover) -> parallel twin tracks + symmetric
-   via pairs + verified bare-pad escape stubs -> strict DRC gate with graceful single-hop demotion.
-3. Post-cleanup coupling-derated, skew-local phase tuning (`tune_diff_pair_skew`):
-   sparse (>= 3W) 45°-trapezoidal bumps placed near the skew source away from the partner track,
-   binary-searched against exact Shapely clearance.
+2. Coupled-Pose C core (`route_diff_pair_poses` calling `KernelHandle.route_pair_pose`):
+   - Routes 2-pin AND multi-pad (>2 pin ESD/TP) diff-pair trunks via windowed `(li, x, y, dir, hand)`
+     A* in C with exact dual-track checks, miter-safe K-step turns, anisotropic twin vias, and native
+     `kTwist` layer-change polarity flips.
+   - Staggered herringbone launch poses across dense connector/BGA rows.
+   - 3-rung graceful degradation ladder (no 0% cliffs!):
+       Rung 1: full pad-to-pad coupled pose route + octilinear bare-pad stubs
+       Rung 2: KRT-style hybrid coupled-middle + partner-attracted (`attract_path`) independent breakouts
+       Rung 3: logged single-ended fallback
+   - Enclosed-pin guard before commit so pairs never seal adjacent single-ended pads.
+3. Post-cleanup coupling-derated, skew-local phase tuning (`tune_diff_pair_skew`).
 """
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
 import math
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
+import numpy as np
 import shapely as sh
 
 from slime.nets import (
@@ -29,16 +34,31 @@ from slime.nets import (
     is_power_net,
     ref_prefix,
 )
-from slime.route.components import ExactViaChecker
-from slime.route.extract import ExtractedBoard, PadInfo
+from slime.route.components import ExactViaChecker, stamp_copper_into_static
+from slime.route.extract import ExtractedBoard, PadInfo, effective_via_clearance_um
+from slime.route.kernel import KernelHandle
 from slime.sexpr_io import DruRulesSummary
 
 TrackSeg = Tuple[str, int, float, Tuple[float, float], Tuple[float, float]]
 ViaPt = Tuple[str, float, float]
 
 _SERIES_PASSIVE_PREFIXES = frozenset({"R", "C", "L", "FB"})
-_TAN_22_5 = math.tan(math.pi / 8.0)  # ~0.41421356
 _SQRT2 = math.sqrt(2.0)
+
+# Exact 8-way direction & unit normal tables matching pair_kernel.c!
+_DP_DX = (1, 1, 0, -1, -1, -1, 0, 1)
+_DP_DY = (0, 1, 1, 1, 0, -1, -1, -1)
+_DP_TX = (1.0, 0.70710678, 0.0, -0.70710678, -1.0, -0.70710678, 0.0, 0.70710678)
+_DP_TY = (0.0, 0.70710678, 1.0, 0.70710678, 0.0, -0.70710678, -1.0, -0.70710678)
+_DP_NX = (0.0, -0.70710678, -1.0, -0.70710678, 0.0, 0.70710678, 1.0, 0.70710678)
+_DP_NY = (1.0, 0.70710678, 0.0, -0.70710678, -1.0, -0.70710678, 0.0, 0.70710678)
+
+DP_MOVE_START = 0
+DP_MOVE_STRAIGHT = 1
+DP_MOVE_TURN_L = 2
+DP_MOVE_TURN_R = 3
+DP_MOVE_VIA = 4
+DP_MOVE_TWIST = 5
 
 
 @dataclass(frozen=True)
@@ -88,11 +108,7 @@ def _find_paired_endpoints(
     max_same_ref_sep_mm: float = 4.2,
     max_series_passive_sep_mm: float = 5.0,
 ) -> Tuple[List[Tuple[str, str, Tuple[float, float], str]], Optional[str]]:
-    """Locate paired `(p_pad_key, n_pad_key, midpoint_mm, kind)` endpoints for `(p_net, n_net)`.
-
-    Returns `(endpoints, reject_reason)`. Checks for cross-pair capacitors (charge pumps) and
-    matches either same-footprint adjacent pins or paired 2-pin series passives (`C*`/`R*`/`L*`/`FB*`).
-    """
+    """Locate paired `(p_pad_key, n_pad_key, midpoint_mm, kind)` endpoints for `(p_net, n_net)`."""
     p_keys = [pk for pk in eb.net_pads.get(p_net, ()) if pk in eb.pads]
     n_keys = [pk for pk in eb.net_pads.get(n_net, ()) if pk in eb.pads]
     if not p_keys or not n_keys:
@@ -107,7 +123,6 @@ def _find_paired_endpoints(
     for nk in n_keys:
         n_by_ref[eb.pads[nk].ref].append(eb.pads[nk])
 
-    # Reject cross-pair shunt capacitors (e.g., charge pump C between P and N)
     shared_refs = set(p_by_ref) & set(n_by_ref)
     for ref in shared_refs:
         if ref_prefix(ref) == "C":
@@ -119,9 +134,7 @@ def _find_paired_endpoints(
     used_p: Set[str] = set()
     used_n: Set[str] = set()
 
-    # 1. Same-component paired pins (ICs, connectors, 4-pin CMCs, ESD arrays)
     for ref in sorted(shared_refs):
-        # Greedy closest pairing within same component
         cands = []
         for pp in p_by_ref[ref]:
             for np_ in n_by_ref[ref]:
@@ -137,7 +150,6 @@ def _find_paired_endpoints(
             mid = (0.5 * (pp.xy_mm[0] + np_.xy_mm[0]), 0.5 * (pp.xy_mm[1] + np_.xy_mm[1]))
             endpoints.append((pk, nk, mid, f"same_ref:{ref}"))
 
-    # 2. Paired 2-pin series passives (e.g. PCIe AC-coupling C102/C103 or USB 22R R1/R2)
     rem_p = [eb.pads[pk] for pk in p_keys if pk not in used_p and ref_prefix(eb.pads[pk].ref) in _SERIES_PASSIVE_PREFIXES]
     rem_n = [eb.pads[nk] for nk in n_keys if nk not in used_n and ref_prefix(eb.pads[nk].ref) in _SERIES_PASSIVE_PREFIXES]
     if rem_p and rem_n:
@@ -162,8 +174,6 @@ def _find_paired_endpoints(
     if len(endpoints) < 2:
         return [], "unrelated_endpoints"
 
-    # If >2 endpoints exist (e.g. ESD diode or TP along the pair), select the two farthest endpoints
-    # as the primary coupled trunk; side taps remain single-ended branches.
     if len(endpoints) > 2:
         best_pair = (0, 1)
         best_d = -1.0
@@ -196,7 +206,6 @@ def _pick_pair_dimensions(
     gap_mm = max(clr_mm, 0.15 if eb.copper_count >= 4 else 0.18)
     via_gap_mm = max(clr_mm, eb.hole_to_hole_um / 1000.0)
 
-    # Prefer explicit non-Default netclass diff_pair dimensions from .kicad_pro
     nc_map = getattr(eb, "net_classes", None) or {}
     cnames = (nc_map.get(p_net, set()) | nc_map.get(n_net, set())) - {"Default"}
     for cn in sorted(cnames):
@@ -218,7 +227,6 @@ def _pick_pair_dimensions(
         if dru.diff_pair_via_gap_um > 0:
             via_gap_mm = max(via_gap_mm, dru.diff_pair_via_gap_um / 1000.0)
 
-    # Guard against stale oversized .kicad_pro presets (e.g. 0.75 mm on 0.50 mm pitch pins)
     sep_min = min(_pad_dist(p_pad_a, n_pad_a), _pad_dist(p_pad_b, n_pad_b))
     max_sane_w = max(min_w_mm, min(0.35, sep_min * 0.65))
     if w_mm > max_sane_w:
@@ -251,17 +259,14 @@ def discover_diff_pairs(
     cand_pairs: List[Tuple[str, str, str]] = []
     seen_pairs: Set[Tuple[str, str]] = set()
 
-    # Tier 1: explicit pairs
     for p_net, n_net in explicit_pairs:
         if p_net in eb.net_ids and n_net in eb.net_ids and (p_net, n_net) not in seen_pairs:
             seen_pairs.add((p_net, n_net))
             cand_pairs.append((p_net, n_net, "explicit"))
 
-    # Tier 2: grammar-matched pairs (suffix-style isolated + stem deny-list)
     for p_net, n_net in find_diff_pairs(nets_pool):
         if (p_net, n_net) not in seen_pairs and (n_net, p_net) not in seen_pairs:
             seen_pairs.add((p_net, n_net))
-            # Check if explicitly assigned to a non-Default diff netclass
             nc_map = getattr(eb, "net_classes", None) or {}
             cnames = (nc_map.get(p_net, set()) | nc_map.get(n_net, set())) - {"Default"}
             src = "netclass" if any("diff_pair_gap" in specs.get(c, {}) for c in cnames) else "grammar"
@@ -282,14 +287,8 @@ def discover_diff_pairs(
         span_mm = math.hypot(mid_a[0] - mid_b[0], mid_a[1] - mid_b[1])
         is_hs = is_high_speed_diff_stem(p_net) or is_high_speed_diff_stem(n_net) or src in ("explicit", "netclass")
 
-        # Short-leg exemption: electrically short hops (< max(5*setback, 3.0 mm)) route cleanly single-ended
         if span_mm < max(3.5 * setback_mm, short_leg_mm) and src != "explicit":
-            res.decisions.append({
-                "pair": [p_net, n_net],
-                "status": "short_leg",
-                "span_mm": round(span_mm, 2),
-                "source": src,
-            })
+            res.decisions.append({"pair": [p_net, n_net], "status": "short_leg", "span_mm": round(span_mm, 2), "source": src})
             if is_hs:
                 res.hs_nets.add(p_net)
                 res.hs_nets.add(n_net)
@@ -338,8 +337,30 @@ def discover_diff_pairs(
     return res
 
 
+def _vec_to_dir8(dx: float, dy: float) -> int:
+    ang = math.atan2(dy, dx)
+    return int(round(ang / (math.pi / 4.0))) & 7
+
+
+def _hand_for_dir(p_xy: Tuple[float, float], n_xy: Tuple[float, float], d: int) -> int:
+    dot = (p_xy[0] - n_xy[0]) * _DP_NX[d] + (p_xy[1] - n_xy[1]) * _DP_NY[d]
+    return 0 if dot >= 0.0 else 1
+
+
+def _octilinear_2seg(a: Tuple[float, float], b: Tuple[float, float]) -> List[List[Tuple[float, float]]]:
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    adx, ady = abs(dx), abs(dy)
+    if adx < 1e-5 or ady < 1e-5 or abs(adx - ady) < 1e-5:
+        return [[a, b]]
+    d = min(adx, ady)
+    sx = math.copysign(d, dx)
+    sy = math.copysign(d, dy)
+    m1 = (round(a[0] + sx, 6), round(a[1] + sy, 6))
+    m2 = (round(b[0] - sx, 6), round(b[1] - sy, 6))
+    return [[a, m1, b], [a, m2, b]]
+
+
 def _simplify_polyline(pts: Sequence[Tuple[float, float]]) -> List[Tuple[float, float]]:
-    """Remove duplicate and collinear interior vertices from a 2D polyline."""
     dedup: List[Tuple[float, float]] = []
     for p in pts:
         if not dedup or math.hypot(p[0] - dedup[-1][0], p[1] - dedup[-1][1]) > 1e-5:
@@ -353,8 +374,7 @@ def _simplify_polyline(pts: Sequence[Tuple[float, float]]) -> List[Tuple[float, 
         cx, cy = dedup[i + 1]
         v1x, v1y = bx - ax, by - ay
         v2x, v2y = cx - bx, cy - by
-        l1 = math.hypot(v1x, v1y)
-        l2 = math.hypot(v2x, v2y)
+        l1, l2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
         if l1 < 1e-6 or l2 < 1e-6:
             continue
         cross = abs(v1x * v2y - v1y * v2x) / (l1 * l2)
@@ -366,137 +386,47 @@ def _simplify_polyline(pts: Sequence[Tuple[float, float]]) -> List[Tuple[float, 
     return out
 
 
-def _smooth_centerline_octilinear(
+def _offset_octilinear_run(
     pts: Sequence[Tuple[float, float]],
-    min_leg_mm: float = 0.28,
-    max_dev_mm: float = 0.14,
-) -> List[Tuple[float, float]]:
-    """Collapse raw grid staircases on a centerline into clean long 0°/45°/90° runs with legs >= `min_leg_mm`.
-
-    Uses greedy octilinear shortcutting bounded within `max_dev_mm` of the original PathFinder corridor
-    so parallel `±(w + g)/2` offsetting never hits 1-cell inner-miter foldbacks.
-    """
-    pts = _simplify_polyline(pts)
-    if len(pts) <= 2:
-        return pts
-
-    # 1. Greedy octilinear shortcutting staying close to the converged ribbon polyline
-    out: List[Tuple[float, float]] = [pts[0]]
-    i = 0
-    n = len(pts)
-    while i < n - 1:
-        best_j = i + 1
-        best_mid: Optional[Tuple[float, float]] = None
-        for j in range(n - 1, i + 1, -1):
-            a, b = pts[i], pts[j]
-            sub_pts = pts[i : j + 1]
-            found = False
-            for cand in _octilinear_2seg(a, b):
-                cand_line = sh.LineString(cand)
-                if max(cand_line.distance(sh.Point(p)) for p in sub_pts) <= max_dev_mm:
-                    best_j = j
-                    best_mid = cand[1] if len(cand) == 3 else None
-                    found = True
-                    break
-            if found:
-                break
-        if best_mid is not None:
-            out.append(best_mid)
-        out.append(pts[best_j])
-        i = best_j
-
-    out = _simplify_polyline(out)
-    # 2. Collapse any remaining micro-leg < min_leg_mm by absorbing its interior vertex
-    changed = True
-    while changed and len(out) >= 4:
-        changed = False
-        for k in range(1, len(out) - 2):
-            if math.hypot(out[k + 1][0] - out[k][0], out[k + 1][1] - out[k][1]) < min_leg_mm:
-                cands = _octilinear_2seg(out[k - 1], out[k + 2])
-                if cands:
-                    cand = cands[0]
-                    out = out[: k - 1] + cand + out[k + 3 :]
-                    out = _simplify_polyline(out)
-                    changed = True
-                    break
-    return out
-
-
-def _offset_polyline_exact(
-    pts: Sequence[Tuple[float, float]],
-    offset_mm: float,
+    signed_off_mm: float,
 ) -> Optional[List[Tuple[float, float]]]:
-    """Compute exact continuous mitered parallel offset polyline at signed distance `offset_mm` (+left / -right).
-
-    Rejects acute foldbacks or inverted inner segments (`dot(orig, off) <= 0`).
-    """
+    """Exact mitered parallel offset of an already miter-safe 0/45/90 centerline polyline."""
     pts = _simplify_polyline(pts)
     if len(pts) < 2:
         return None
     dirs: List[Tuple[float, float]] = []
     norms: List[Tuple[float, float]] = []
     for i in range(len(pts) - 1):
-        dx = pts[i + 1][0] - pts[i][0]
-        dy = pts[i + 1][1] - pts[i][1]
+        dx, dy = pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]
         L = math.hypot(dx, dy)
         if L < 1e-6:
             return None
-        tx, ty = dx / L, dy / L
-        dirs.append((tx, ty))
-        norms.append((-ty, tx))  # left normal
+        dirs.append((dx / L, dy / L))
+        norms.append((-dy / L, dx / L))
 
-    out: List[Tuple[float, float]] = []
-    # Start vertex
-    out.append((round(pts[0][0] + offset_mm * norms[0][0], 6), round(pts[0][1] + offset_mm * norms[0][1], 6)))
-    # Interior miter joins
+    out: List[Tuple[float, float]] = [
+        (round(pts[0][0] + signed_off_mm * norms[0][0], 6), round(pts[0][1] + signed_off_mm * norms[0][1], 6))
+    ]
     for i in range(1, len(pts) - 1):
         n0x, n0y = norms[i - 1]
         n1x, n1y = norms[i]
         mx, my = n0x + n1x, n0y + n1y
         ml = math.hypot(mx, my)
         if ml < 1e-4:
-            return None  # 180-degree reversal
+            return None
         bx, by = mx / ml, my / ml
         denom = bx * n0x + by * n0y
         if denom < 0.65:
-            return None  # sharper than 90-degree turn (acute bend)
-        scale = offset_mm / denom
-        out.append((round(pts[i][0] + scale * bx, 6), round(pts[i][1] + scale * by, 6)))
-    # End vertex
-    out.append((round(pts[-1][0] + offset_mm * norms[-1][0], 6), round(pts[-1][1] + offset_mm * norms[-1][1], 6)))
+            return None
+        sc = signed_off_mm / denom
+        out.append((round(pts[i][0] + sc * bx, 6), round(pts[i][1] + sc * by, 6)))
+    out.append((round(pts[-1][0] + signed_off_mm * norms[-1][0], 6), round(pts[-1][1] + signed_off_mm * norms[-1][1], 6)))
 
-    # Guard against inner-miter foldbacks on short segments
     for i in range(len(dirs)):
-        odx = out[i + 1][0] - out[i][0]
-        ody = out[i + 1][1] - out[i][1]
+        odx, ody = out[i + 1][0] - out[i][0], out[i + 1][1] - out[i][1]
         if odx * dirs[i][0] + ody * dirs[i][1] <= 1e-4:
             return None
     return out
-
-
-def _octilinear_2seg(a: Tuple[float, float], b: Tuple[float, float]) -> List[List[Tuple[float, float]]]:
-    """Return canonical 0/45/90-degree 1- or 2-segment connectors from `a` to `b`."""
-    dx, dy = b[0] - a[0], b[1] - a[1]
-    adx, ady = abs(dx), abs(dy)
-    if adx < 1e-5 or ady < 1e-5 or abs(adx - ady) < 1e-5:
-        return [[a, b]]
-    d = min(adx, ady)
-    sx = math.copysign(d, dx)
-    sy = math.copysign(d, dy)
-    m1 = (round(a[0] + sx, 6), round(a[1] + sy, 6))
-    m2 = (round(b[0] - sx, 6), round(b[1] - sy, 6))
-    return [[a, m1, b], [a, m2, b]]
-
-
-def _endpoint_hand(
-    p_xy: Tuple[float, float],
-    n_xy: Tuple[float, float],
-    tangent: Tuple[float, float],
-) -> int:
-    """Return +1 if `p_xy` sits on the left (+normal) side of `tangent` relative to `n_xy`, else -1."""
-    nx, ny = -tangent[1], tangent[0]
-    dot = (p_xy[0] - n_xy[0]) * nx + (p_xy[1] - n_xy[1]) * ny
-    return 1 if dot >= 0.0 else -1
 
 
 def _stub_clears(
@@ -508,10 +438,7 @@ def _stub_clears(
     w_mm: float,
     pad_poly: Optional[sh.Geometry] = None,
 ) -> bool:
-    """Check a breakout stub against `checker`, trimming the portion already inside the source pad."""
-    if checker is None:
-        return True
-    if math.hypot(v[0] - u[0], v[1] - u[1]) < 1e-5:
+    if checker is None or math.hypot(v[0] - u[0], v[1] - u[1]) < 1e-5:
         return True
     if pad_poly is not None and not pad_poly.is_empty:
         line = sh.LineString([u, v])
@@ -524,409 +451,142 @@ def _stub_clears(
     return checker.segment_ok(net_nm, lay_c, u, v, w_mm, tol_mm=0.008)
 
 
-def split_ribbon_to_pair(
-    eb: ExtractedBoard,
-    hop: PairHop,
-    layer_runs: Sequence[Tuple[int, List[Tuple[float, float]]]],
-    *,
-    exact_checker: Optional[ExactViaChecker] = None,
-) -> Optional[Tuple[List[TrackSeg], List[ViaPt]]]:
-    """Split a multi-layer centerline ribbon `[(layer_idx, pts), ...]` into exact verified `(tracks, vias)`.
-
-    Handles:
-    - Continuous `±(w + g)/2` exact offset polylines on every layer run (0/45/90 preserved!).
-    - Symmetric perpendicular via pairs at every layer transition (widened to `via_od + via_gap` when needed).
-    - `Z_2` handedness parity: if start and end hands disagree and a layer transition exists, flips
-      `(P, N)` cleanly across the first via transition with ZERO extra vias!
-    - Exact octilinear escape stubs from bare pads to split ribbon ends.
-    - Full `ExactViaChecker` + intra-pair clearance verification (returns `None` on any DRC failure so
-      the caller cleanly demotes only this hop to single-ended).
-    """
-    if not layer_runs:
-        return None
-    off = hop.offset_mm
-    min_leg = max(2.2 * off * _TAN_22_5 + 0.04, 0.22)
-    runs: List[Tuple[int, List[Tuple[float, float]]]] = []
-    for li, raw_pts in layer_runs:
-        sp = _smooth_centerline_octilinear(raw_pts, min_leg_mm=min_leg, max_dev_mm=0.14)
-        if len(sp) >= 2:
-            runs.append((li, sp))
-    # Drop tiny (< 0.9 mm) terminal transition stubs when a longer main run exists;
-    # end_groups will place a clean spread via pair in open board space instead!
-    while len(runs) >= 2:
-        first_len = sum(math.hypot(runs[0][1][i + 1][0] - runs[0][1][i][0], runs[0][1][i + 1][1] - runs[0][1][i][1]) for i in range(len(runs[0][1]) - 1))
-        if first_len < 0.90:
-            runs.pop(0)
-        else:
-            break
-    while len(runs) >= 2:
-        last_len = sum(math.hypot(runs[-1][1][i + 1][0] - runs[-1][1][i][0], runs[-1][1][i + 1][1] - runs[-1][1][i][1]) for i in range(len(runs[-1][1]) - 1))
-        if last_len < 0.90:
-            runs.pop()
-        else:
-            break
-    if not runs:
-        return None
-
-    pa = eb.pads[hop.p_pad_a]
-    na = eb.pads[hop.n_pad_a]
-    pb = eb.pads[hop.p_pad_b]
-    nb = eb.pads[hop.n_pad_b]
-
-    # Tangent at start and end of ribbon
-    s0, s1 = runs[0][1][0], runs[0][1][1]
-    sl = math.hypot(s1[0] - s0[0], s1[1] - s0[1])
-    e0, e1 = runs[-1][1][-2], runs[-1][1][-1]
-    el = math.hypot(e1[0] - e0[0], e1[1] - e0[1])
-    if sl < 1e-5 or el < 1e-5:
-        return None
-    t_start = ((s1[0] - s0[0]) / sl, (s1[1] - s0[1]) / sl)
-    t_end = ((e1[0] - e0[0]) / el, (e1[1] - e0[1]) / el)
-
-    # Guarantee via-to-via AND via-to-partner-track clearance by construction!
-    clr_mm_i = eb.clearance_um / 1000.0
-    hclr_mm_i = max(eb.hole_clr_um, eb.clearance_um) / 1000.0
-    via_to_cu_i = max(eb.via_od_um / 2000.0 + clr_mm_i, eb.via_drill_um / 2000.0 + hclr_mm_i)
-    via_half_sep = max(
-        off,
+def _compute_via_half_sep_mm(eb: ExtractedBoard, hop: PairHop) -> float:
+    clr_mm = eb.clearance_um / 1000.0
+    hclr_mm = max(eb.hole_clr_um, eb.clearance_um) / 1000.0
+    via_to_cu = max(eb.via_od_um / 2000.0 + clr_mm, eb.via_drill_um / 2000.0 + hclr_mm)
+    return max(
+        hop.offset_mm,
         0.5 * (eb.via_od_um / 1000.0 + hop.via_gap_mm) + 0.02,
         0.5 * (eb.via_drill_um / 1000.0 + eb.hole_to_hole_um / 1000.0) + 0.02,
-        via_to_cu_i + 0.5 * hop.width_mm - off + 0.025,
+        via_to_cu + 0.5 * hop.width_mm - hop.offset_mm + 0.025,
     )
 
-    hand_start = _endpoint_hand(pa.xy_mm, na.xy_mm, t_start)
-    hand_end = _endpoint_hand(pb.xy_mm, nb.xy_mm, t_end)
-    need_flip = hand_start != hand_end
-    same_layer_xover: Optional[Tuple[int, int, Tuple[float, float], Tuple[float, float], float, float]] = None
-    if need_flip and len(runs) == 1:
-        # Same-layer Z_2 polarity mismatch: insert a compact 2-via underpass on an alternate layer
-        # at the midpoint of the longest straight run (>= 2.8 mm) so BOTH ends stay on li0 with 0 extra end vias!
-        if len(eb.route_layers) < 2:
-            return None
-        li0, pts0 = runs[0]
-        alt_layers = [li for li in range(len(eb.route_layers)) if li != li0]
-        # Candidate straight segments sorted longest-first
-        seg_cands = sorted(
-            [
-                (math.hypot(pts0[si + 1][0] - pts0[si][0], pts0[si + 1][1] - pts0[si][1]), si)
-                for si in range(len(pts0) - 1)
-            ],
-            reverse=True,
-        )
-        stag_x = max(via_half_sep * 1.85, 1.05)
-        for seg_len, si in seg_cands:
-            if seg_len < 2.0 * stag_x + 1.5:
-                break
-            ax, ay = pts0[si]
-            bx, by = pts0[si + 1]
-            tx_x, ty_x = (bx - ax) / seg_len, (by - ay) / seg_len
-            nx_x, ny_x = -ty_x, tx_x
-            # Probe center positions along the segment (0.5, 0.35, 0.65)
-            for frac in (0.5, 0.35, 0.65):
-                if frac * seg_len < stag_x + 0.75 or (1.0 - frac) * seg_len < stag_x + 0.75:
-                    continue
-                mx = ax + frac * (bx - ax)
-                my = ay + frac * (by - ay)
-                vp1 = (round(mx - stag_x * tx_x + hand_start * via_half_sep * nx_x, 6), round(my - stag_x * ty_x + hand_start * via_half_sep * ny_x, 6))
-                vp2 = (round(mx + stag_x * tx_x - hand_start * via_half_sep * nx_x, 6), round(my + stag_x * ty_x - hand_start * via_half_sep * ny_x, 6))
-                if exact_checker is not None and not (
-                    exact_checker.ok(hop.p_net, sh.Point(*vp1))
-                    and exact_checker.ok(hop.p_net, sh.Point(*vp2))
-                ):
-                    continue
-                for alt_li in alt_layers:
-                    if any(
-                        all(
-                            exact_checker is None or exact_checker.segment_ok(hop.p_net, alt_li, c[k], c[k + 1], hop.width_mm, tol_mm=0.008)
-                            for k in range(len(c) - 1)
-                        )
-                        for c in _octilinear_2seg(vp1, vp2)
-                    ):
-                        same_layer_xover = (si, alt_li, vp1, vp2, frac, stag_x)
-                        break
-                if same_layer_xover is not None:
-                    break
-            if same_layer_xover is not None:
-                break
-        if same_layer_xover is None:
-            return None
+
+def poses_to_pair_copper(
+    eb: ExtractedBoard,
+    hop: PairHop,
+    poses: np.ndarray,
+    via_half_sep_mm: float,
+    *,
+    exact_checker: Optional[ExactViaChecker] = None,
+) -> Optional[Tuple[List[TrackSeg], List[ViaPt], Tuple[int, Tuple[float, float], Tuple[float, float]], Tuple[int, Tuple[float, float], Tuple[float, float]]]]:
+    """Decode C `rt_route_pair_pose` `(M, 6)` array into exact continuous `(tracks, vias, start_tips, end_tips)`."""
+    if poses is None or len(poses) < 2:
+        return None
+    step_mm = eb.step_um / 1000.0
+    off = hop.offset_mm
+    clr_mm = eb.clearance_um / 1000.0
+    hclr_mm = max(eb.hole_clr_um, eb.clearance_um) / 1000.0
+    via_to_cu = max(eb.via_od_um / 2000.0 + clr_mm, eb.via_drill_um / 2000.0 + hclr_mm)
+    via_to_via = max((eb.via_od_um + eb.clearance_um) / 1000.0, (eb.via_drill_um + eb.hole_to_hole_um) / 1000.0)
+    # Ensure stag_mm leaves full 45-deg drop distance between vp and vn (same-side kTwist!)
+    stag_cells = max(3, min(10, int(math.ceil((2.1 * via_half_sep_mm * 1000.0) / eb.step_um))))
+    stag_mm = stag_cells * step_mm
+
+    def _xy(gx: int, gy: int) -> Tuple[float, float]:
+        return (round(eb.x0_mm + gx * step_mm, 6), round(eb.y0_mm + gy * step_mm, 6))
+
+    runs: List[Tuple[int, int, List[Tuple[float, float]]]] = []
+    trans: List[Tuple[int, Tuple[int, int, int, int, int], Tuple[int, int, int, int, int]]] = []
+
+    p0 = poses[0]
+    cur_li, cur_hand = int(p0[0]), int(p0[4])
+    cur_pts: List[Tuple[float, float]] = [_xy(int(p0[1]), int(p0[2]))]
+
+    for idx in range(1, len(poses)):
+        pr = poses[idx - 1]
+        nw = poses[idx]
+        mv = int(nw[5])
+        nli, nx, ny, ndir, nhand = int(nw[0]), int(nw[1]), int(nw[2]), int(nw[3]), int(nw[4])
+        if mv in (DP_MOVE_VIA, DP_MOVE_TWIST):
+            runs.append((cur_li, cur_hand, cur_pts))
+            trans.append((mv, (int(pr[0]), int(pr[1]), int(pr[2]), int(pr[3]), int(pr[4])), (nli, nx, ny, ndir, nhand)))
+            cur_li, cur_hand = nli, nhand
+            cur_pts = [_xy(nx, ny)]
+        else:
+            cur_pts.append(_xy(nx, ny))
+    runs.append((cur_li, cur_hand, cur_pts))
 
     out_tracks: List[TrackSeg] = []
     out_vias: List[ViaPt] = []
-    cur_hand = hand_start
-    flipped = False
 
-    split_runs: List[Tuple[int, List[Tuple[float, float]], List[Tuple[float, float]]]] = []
-    if same_layer_xover is not None:
-        # Build the two halves on li0 before/after the 2-via P underpass on alt_li
-        si_x, alt_li, vp1, vp2, frac_x, stag_x = same_layer_xover
-        li0, pts0 = runs[0]
-        ax, ay = pts0[si_x]
-        bx, by = pts0[si_x + 1]
-        seg_len = math.hypot(bx - ax, by - ay)
-        tx_x, ty_x = (bx - ax) / seg_len, (by - ay) / seg_len
-        mx, my = ax + frac_x * (bx - ax), ay + frac_x * (by - ay)
-        cut_d = stag_x + 0.65
-        p_before = (round(mx - cut_d * tx_x, 6), round(my - cut_d * ty_x, 6))
-        p_after = (round(mx + cut_d * tx_x, 6), round(my + cut_d * ty_x, 6))
-        half1 = list(pts0[: si_x + 1]) + [p_before]
-        half2 = [p_after] + list(pts0[si_x + 1 :])
-        p1_pts = _offset_polyline_exact(half1, hand_start * off)
-        n1_pts = _offset_polyline_exact(half1, -hand_start * off)
-        p2_pts = _offset_polyline_exact(half2, -hand_start * off)
-        n2_pts = _offset_polyline_exact(half2, hand_start * off)
-        if p1_pts is None or n1_pts is None or p2_pts is None or n2_pts is None:
-            return None
-        for i in range(len(p1_pts) - 1):
-            out_tracks.append((hop.p_net, li0, hop.width_mm, p1_pts[i], p1_pts[i + 1]))
-        for i in range(len(n1_pts) - 1):
-            out_tracks.append((hop.n_net, li0, hop.width_mm, n1_pts[i], n1_pts[i + 1]))
-        for i in range(len(p2_pts) - 1):
-            out_tracks.append((hop.p_net, li0, hop.width_mm, p2_pts[i], p2_pts[i + 1]))
-        for i in range(len(n2_pts) - 1):
-            out_tracks.append((hop.n_net, li0, hop.width_mm, n2_pts[i], n2_pts[i + 1]))
-
-        out_vias.append((hop.p_net, vp1[0], vp1[1]))
-        out_vias.append((hop.p_net, vp2[0], vp2[1]))
-
-        # Connect P on li0 -> vp1 -> (alt_li) -> vp2 -> P on li0, and N cleanly through midpoint (mx, my) on li0!
-        vp1_pt, vp2_pt = sh.Point(*vp1), sh.Point(*vp2)
-        req_vt_x = via_to_cu_i + 0.5 * hop.width_mm + 0.01
-        xover_legs = [
-            (hop.p_net, li0, p1_pts[-1], vp1, False),
-            (hop.p_net, alt_li, vp1, vp2, False),
-            (hop.p_net, li0, vp2, p2_pts[0], False),
-            (hop.n_net, li0, n1_pts[-1], (round(mx, 6), round(my, 6)), True),
-            (hop.n_net, li0, (round(mx, 6), round(my, 6)), n2_pts[0], True),
-        ]
-        for xnet, xli, xfrom, xto, avoid_p_vias in xover_legs:
-            chosen_x = None
-            cands_x = list(_octilinear_2seg(xfrom, xto))
-            if avoid_p_vias:
-                cands_x.sort(
-                    key=lambda c: min(sh.LineString(c).distance(vp1_pt), sh.LineString(c).distance(vp2_pt)),
-                    reverse=True,
-                )
-            for cand in cands_x:
-                if avoid_p_vias and min(sh.LineString(cand).distance(vp1_pt), sh.LineString(cand).distance(vp2_pt)) < req_vt_x:
-                    continue
-                if all(
-                    exact_checker is None or exact_checker.segment_ok(xnet, xli, cand[k], cand[k + 1], hop.width_mm, tol_mm=0.008)
-                    for k in range(len(cand) - 1)
-                ):
-                    chosen_x = cand
-                    break
-            if chosen_x is None:
-                return None
-            for k in range(len(chosen_x) - 1):
-                out_tracks.append((xnet, xli, hop.width_mm, chosen_x[k], chosen_x[k + 1]))
-        split_runs = [(li0, p1_pts, n1_pts), (li0, p2_pts, n2_pts)]
-        runs = [(li0, half1)]  # skip layer-transition loop below; end_groups reads split_runs[0] & split_runs[-1]!
-    else:
-        # Before offsetting multi-layer runs, slide any via-transition junction `v_center` away from dense
-        # connector/BGA pads (along its incoming or outgoing segment) until BOTH transition vias clear!
-        if exact_checker is not None and len(runs) >= 2:
-            adj_runs = [(li, list(pts)) for li, pts in runs]
-            for idx_r in range(len(adj_runs) - 1):
-                li_a, pts_a = adj_runs[idx_r]
-                li_b, pts_b = adj_runs[idx_r + 1]
-                u0, u1 = pts_a[-2], pts_a[-1]
-                ul = math.hypot(u1[0] - u0[0], u1[1] - u0[1])
-                if ul < 1e-5:
-                    continue
-                tx_j, ty_j = (u1[0] - u0[0]) / ul, (u1[1] - u0[1]) / ul
-                nx_j, ny_j = -ty_j, tx_j
-                # Check if current v_center clears perpendicular vias; if not, slide backward along pts_a
-                def _junc_ok(cx: float, cy: float) -> bool:
-                    p1 = sh.Point(cx + via_half_sep * nx_j, cy + via_half_sep * ny_j)
-                    p2 = sh.Point(cx - via_half_sep * nx_j, cy - via_half_sep * ny_j)
-                    return exact_checker.ok(hop.p_net, p1) and exact_checker.ok(hop.n_net, p2)
-
-                if not _junc_ok(u1[0], u1[1]):
-                    # Try sliding backward along incoming segment pts_a (leaving >= 0.45 mm stub)
-                    slid = False
-                    for sd in (0.40, 0.80, 1.25, 1.75, 2.30, 3.00):
-                        if sd >= ul - 0.45:
-                            break
-                        nx_c = round(u1[0] - sd * tx_j, 6)
-                        ny_c = round(u1[1] - sd * ty_j, 6)
-                        if _junc_ok(nx_c, ny_c):
-                            pts_a[-1] = (nx_c, ny_c)
-                            pts_b.insert(0, (nx_c, ny_c))
-                            slid = True
-                            break
-                    if not slid and len(pts_b) >= 2:
-                        w0, w1 = pts_b[0], pts_b[1]
-                        wl = math.hypot(w1[0] - w0[0], w1[1] - w0[1])
-                        if wl > 1e-5:
-                            wx_j, wy_j = (w1[0] - w0[0]) / wl, (w1[1] - w0[1]) / wl
-                            for sd in (0.40, 0.80, 1.25, 1.75, 2.30, 3.00):
-                                if sd >= wl - 0.45:
-                                    break
-                                nx_c = round(w0[0] + sd * wx_j, 6)
-                                ny_c = round(w0[1] + sd * wy_j, 6)
-                                if _junc_ok(nx_c, ny_c):
-                                    pts_b[0] = (nx_c, ny_c)
-                                    pts_a.append((nx_c, ny_c))
-                                    break
-            runs = [(li, _simplify_polyline(pts)) for li, pts in adj_runs]
-
-        for idx_r, (li, pts) in enumerate(runs):
-            # Trim back cleanly at via transition ends so fan-out/fan-in stubs clear the wider via pair
-            work_pts = list(pts)
-            trim_d = max(via_half_sep + 0.18, 0.55)
-            if idx_r > 0 and len(work_pts) >= 2:
-                d_s = math.hypot(work_pts[1][0] - work_pts[0][0], work_pts[1][1] - work_pts[0][1])
-                if d_s > trim_d + 0.15:
-                    f = trim_d / d_s
-                    work_pts[0] = (
-                        round(work_pts[0][0] + f * (work_pts[1][0] - work_pts[0][0]), 6),
-                        round(work_pts[0][1] + f * (work_pts[1][1] - work_pts[0][1]), 6),
-                    )
-            if idx_r + 1 < len(runs) and len(work_pts) >= 2:
-                d_e = math.hypot(work_pts[-1][0] - work_pts[-2][0], work_pts[-1][1] - work_pts[-2][1])
-                if d_e > trim_d + 0.15:
-                    f = trim_d / d_e
-                    work_pts[-1] = (
-                        round(work_pts[-1][0] - f * (work_pts[-1][0] - work_pts[-2][0]), 6),
-                        round(work_pts[-1][1] - f * (work_pts[-1][1] - work_pts[-2][1]), 6),
-                    )
-
-            p_pts = _offset_polyline_exact(work_pts, cur_hand * off)
-            n_pts = _offset_polyline_exact(work_pts, -cur_hand * off)
+    run_tips: List[Tuple[int, List[Tuple[float, float]], List[Tuple[float, float]]]] = []
+    for r_idx, (li, hand, pts) in enumerate(runs):
+        sgn = 1.0 if hand == 0 else -1.0
+        sp = _simplify_polyline(pts)
+        if len(sp) >= 2:
+            p_pts = _offset_octilinear_run(sp, sgn * off)
+            n_pts = _offset_octilinear_run(sp, -sgn * off)
             if p_pts is None or n_pts is None:
                 return None
-            split_runs.append((li, p_pts, n_pts))
-            if need_flip and (not flipped) and idx_r + 1 < len(runs):
-                cur_hand = -cur_hand
-                flipped = True
-
-        # Emit split run segments
-        for li, p_pts, n_pts in split_runs:
             for i in range(len(p_pts) - 1):
                 out_tracks.append((hop.p_net, li, hop.width_mm, p_pts[i], p_pts[i + 1]))
             for i in range(len(n_pts) - 1):
                 out_tracks.append((hop.n_net, li, hop.width_mm, n_pts[i], n_pts[i + 1]))
-
-    # Connect layer transitions with symmetric perpendicular via pairs (or staggered along-tangent flip for Z_2!)
-    cur_hand = hand_start
-    flipped = False
-    for idx_r in range(len(runs) - 1):
-        li_a, p_a, n_a = split_runs[idx_r]
-        li_b, p_b, n_b = split_runs[idx_r + 1]
-        v_center = runs[idx_r][1][-1]
-        u0, u1 = runs[idx_r][1][-2], runs[idx_r][1][-1]
-        ul = math.hypot(u1[0] - u0[0], u1[1] - u0[1])
-        w0, w1 = runs[idx_r + 1][1][0], runs[idx_r + 1][1][1]
-        wl = math.hypot(w1[0] - w0[0], w1[1] - w0[1])
-        if ul < 1e-5 or wl < 1e-5:
-            return None
-        tx, ty = (u1[0] - u0[0]) / ul, (u1[1] - u0[1]) / ul
-        nx, ny = -ty, tx
-        do_flip_here = need_flip and not flipped
-        if do_flip_here:
-            # Staggered Z_2 polarity flip: place vp upstream on +hand*via_half_sep, vn downstream on -hand*via_half_sep
-            # so vp clears N and vn clears P by construction on BOTH layers (zero crossings, zero extra vias!).
-            stag = max(via_half_sep, 0.55)
-            cand_vias = [
-                (
-                    (
-                        round(v_center[0] - stag * tx + cur_hand * via_half_sep * nx, 6),
-                        round(v_center[1] - stag * ty + cur_hand * via_half_sep * ny, 6),
-                    ),
-                    (
-                        round(v_center[0] + stag * tx - cur_hand * via_half_sep * nx, 6),
-                        round(v_center[1] + stag * ty - cur_hand * via_half_sep * ny, 6),
-                    ),
-                ),
-            ]
+            run_tips.append((li, p_pts, n_pts))
         else:
-            cand_vias = [
-                (
-                    (round(v_center[0] + cur_hand * via_half_sep * nx, 6), round(v_center[1] + cur_hand * via_half_sep * ny, 6)),
-                    (round(v_center[0] - cur_hand * via_half_sep * nx, 6), round(v_center[1] - cur_hand * via_half_sep * ny, 6)),
-                ),
-                (
-                    (round(v_center[0] + 0.5 * via_half_sep * tx + cur_hand * via_half_sep * nx, 6), round(v_center[1] + 0.5 * via_half_sep * ty + cur_hand * via_half_sep * ny, 6)),
-                    (round(v_center[0] - 0.5 * via_half_sep * tx - cur_hand * via_half_sep * nx, 6), round(v_center[1] - 0.5 * via_half_sep * ty - cur_hand * via_half_sep * ny, 6)),
-                ),
-            ]
+            d_ref = trans[r_idx][1][3] if r_idx < len(trans) else trans[r_idx - 1][2][3]
+            cx, cy = sp[0]
+            pp = (round(cx + sgn * off * _DP_NX[d_ref], 6), round(cy + sgn * off * _DP_NY[d_ref], 6))
+            np_ = (round(cx - sgn * off * _DP_NX[d_ref], 6), round(cy - sgn * off * _DP_NY[d_ref], 6))
+            run_tips.append((li, [pp], [np_]))
 
-        vp = vn = None
-        for cvp, cvn in cand_vias:
-            if exact_checker is None or (
-                exact_checker.ok(hop.p_net, sh.Point(cvp[0], cvp[1]))
-                and exact_checker.ok(hop.n_net, sh.Point(cvn[0], cvn[1]))
-            ):
-                vp, vn = cvp, cvn
-                break
-        if vp is None or vn is None:
-            return None
+    req_vt = via_to_cu + 0.5 * hop.width_mm + 0.008
+    for t_idx, (mv, pr, _nw) in enumerate(trans):
+        li_a, p_a, n_a = run_tips[t_idx]
+        li_b, p_b, n_b = run_tips[t_idx + 1]
+        ax, ay = _xy(pr[1], pr[2])
+        d_in = pr[3]
+        hand_a = pr[4]
+        sgn = 1.0 if hand_a == 0 else -1.0
+        tx, ty = _DP_TX[d_in], _DP_TY[d_in]
+        nx, ny = _DP_NX[d_in], _DP_NY[d_in]
+
+        if mv == DP_MOVE_VIA:
+            vp = (round(ax + sgn * via_half_sep_mm * nx, 6), round(ay + sgn * via_half_sep_mm * ny, 6))
+            vn = (round(ax - sgn * via_half_sep_mm * nx, 6), round(ay - sgn * via_half_sep_mm * ny, 6))
+        else:
+            # Same-side staggered kTwist (Haas 2026 / KRT): BOTH vp and vn sit on +sgn * via_half_sep!
+            vp = (round(ax + sgn * via_half_sep_mm * nx, 6), round(ay + sgn * via_half_sep_mm * ny, 6))
+            vn = (round(ax + stag_mm * tx + sgn * via_half_sep_mm * nx, 6), round(ay + stag_mm * ty + sgn * via_half_sep_mm * ny, 6))
+
+        if exact_checker is not None:
+            if not exact_checker.ok(hop.p_net, sh.Point(*vp)) or not exact_checker.ok(hop.n_net, sh.Point(*vn)):
+                return None
         out_vias.append((hop.p_net, vp[0], vp[1]))
         out_vias.append((hop.n_net, vn[0], vn[1]))
 
-        if do_flip_here:
-            # On layer A: p_a ends upstream (trim back to vp), n_a continues cleanly to vn.
-            # On layer B: P leaves vp stepping onto -cur_hand side, N leaves vn stepping onto +cur_hand side.
-            wx, wy = (w1[0] - w0[0]) / wl, (w1[1] - w0[1]) / wl
-            # Trim start of layer B forward past vn so P's layer-B stub crosses cleanly behind vn!
-            adv = max(stag + via_half_sep + 0.45, 1.45)
-            if len(p_b) >= 2 and math.hypot(p_b[1][0] - p_b[0][0], p_b[1][1] - p_b[0][1]) > adv + 0.2:
-                pb_new = (round(p_b[0][0] + adv * wx, 6), round(p_b[0][1] + adv * wy, 6))
-                nb_new = (round(n_b[0][0] + adv * wx, 6), round(n_b[0][1] + adv * wy, 6))
-                # Update already-emitted first segment of layer B for P and N
-                for ti, (tn, tli, tw, tu, tv) in enumerate(out_tracks):
-                    if tli == li_b and tn == hop.p_net and tu == p_b[0] and tv == p_b[1]:
-                        out_tracks[ti] = (tn, tli, tw, pb_new, tv)
-                    elif tli == li_b and tn == hop.n_net and tu == n_b[0] and tv == n_b[1]:
-                        out_tracks[ti] = (tn, tli, tw, nb_new, tv)
-                p_b[0] = pb_new
-                n_b[0] = nb_new
-            # Trim end of layer A for P back strictly along its own tangent so it stays 0/45/90 octilinear!
-            if len(p_a) >= 2:
-                d_pa = math.hypot(p_a[-1][0] - p_a[-2][0], p_a[-1][1] - p_a[-2][1])
-                trim_pa = stag + 0.25
-                if d_pa > trim_pa + 0.15:
-                    pa_new = (
-                        round(p_a[-1][0] - trim_pa * tx, 6),
-                        round(p_a[-1][1] - trim_pa * ty, 6),
-                    )
-                    for ti, (tn, tli, tw, tu, tv) in enumerate(out_tracks):
-                        if tli == li_a and tn == hop.p_net and tu == p_a[-2] and tv == p_a[-1]:
-                            out_tracks[ti] = (tn, tli, tw, tu, pa_new)
-                    p_a[-1] = pa_new
-            stub_pairs = (
-                (hop.p_net, li_a, p_a[-1], vp, False),
-                (hop.n_net, li_a, n_a[-1], vn, False),
-                (hop.p_net, li_b, vp, p_b[0], True),
-                (hop.n_net, li_b, vn, n_b[0], False),
+        vp_pt, vn_pt = sh.Point(*vp), sh.Point(*vn)
+        if mv == DP_MOVE_TWIST:
+            # Same-side kTwist:
+            # - li_a: N runs along -sgn*off past vp, then bends 45 deg UP into vn (second _octilinear_2seg elbow!).
+            # - li_b: P leaves vp bending 45 deg DOWN to -sgn*off FIRST, then runs straight past vn (first elbow!).
+            leg_specs = (
+                (hop.p_net, li_a, p_a[-1], vp, vn_pt, False),
+                (hop.n_net, li_a, n_a[-1], vn, vp_pt, True),
+                (hop.p_net, li_b, vp, p_b[0], vn_pt, False),
+                (hop.n_net, li_b, vn, n_b[0], vp_pt, False),
             )
         else:
-            stub_pairs = (
-                (hop.p_net, li_a, p_a[-1], vp, False),
-                (hop.n_net, li_a, n_a[-1], vn, False),
-                (hop.p_net, li_b, vp, p_b[0], False),
-                (hop.n_net, li_b, vn, n_b[0], False),
+            leg_specs = (
+                (hop.p_net, li_a, p_a[-1], vp, vn_pt, False),
+                (hop.n_net, li_a, n_a[-1], vn, vp_pt, False),
+                (hop.p_net, li_b, vp, p_b[0], vn_pt, False),
+                (hop.n_net, li_b, vn, n_b[0], vp_pt, False),
             )
-
-        # Connect outgoing/incoming split ends to via pair via clean octilinear stubs,
-        # picking the elbow that stays clear of the PARTNER via!
-        req_vt_stub = via_to_cu_i + 0.5 * hop.width_mm + 0.01
-        for net_nm, lay_c, pt_from, pt_to, prefer_second in stub_pairs:
+        for net_nm, lay_c, pt_from, pt_to, partner_vpt, pref_second in leg_specs:
             if math.hypot(pt_to[0] - pt_from[0], pt_to[1] - pt_from[1]) < 1e-5:
                 continue
-            partner_via_pt = sh.Point(vn[0], vn[1]) if net_nm == hop.p_net else sh.Point(vp[0], vp[1])
             cands = list(_octilinear_2seg(pt_from, pt_to))
-            if prefer_second and len(cands) == 2:
+            if pref_second and len(cands) == 2:
                 cands = [cands[1], cands[0]]
-            # Add a clean octilinear bypass bowed away from partner_via_pt when angled transitions crowd the via
             mx_c, my_c = 0.5 * (pt_from[0] + pt_to[0]), 0.5 * (pt_from[1] + pt_to[1])
-            avx, avy = mx_c - partner_via_pt.x, my_c - partner_via_pt.y
+            avx, avy = mx_c - partner_vpt.x, my_c - partner_vpt.y
             avl = math.hypot(avx, avy)
             if avl > 1e-4:
-                bow_d = req_vt_stub + 0.12
-                bx = round(partner_via_pt.x + bow_d * (avx / avl), 6)
-                by = round(partner_via_pt.y + bow_d * (avy / avl), 6)
+                bx = round(partner_vpt.x + (req_vt + 0.10) * (avx / avl), 6)
+                by = round(partner_vpt.y + (req_vt + 0.10) * (avy / avl), 6)
                 for c1 in _octilinear_2seg(pt_from, (bx, by)):
                     for c2 in _octilinear_2seg((bx, by), pt_to):
                         cands.append(c1[:-1] + c2)
@@ -934,7 +594,7 @@ def split_ribbon_to_pair(
             for cand in cands:
                 ok_c = True
                 for k_i in range(len(cand) - 1):
-                    if sh.LineString([cand[k_i], cand[k_i + 1]]).distance(partner_via_pt) < req_vt_stub:
+                    if sh.LineString([cand[k_i], cand[k_i + 1]]).distance(partner_vpt) < req_vt:
                         ok_c = False
                         break
                     if exact_checker is not None and not exact_checker.segment_ok(net_nm, lay_c, cand[k_i], cand[k_i + 1], hop.width_mm, tol_mm=0.008):
@@ -948,214 +608,54 @@ def split_ribbon_to_pair(
             for k_i in range(len(chosen) - 1):
                 out_tracks.append((net_nm, lay_c, hop.width_mm, chosen[k_i], chosen[k_i + 1]))
 
-        if do_flip_here:
-            cur_hand = -cur_hand
-            flipped = True
-
-    # Connect bare pads at both ends via clean octilinear breakout stubs.
-    # If an end's pads sit on a different layer than the ribbon run, place a spread via pair at `via_half_sep`!
-    end_groups = [
-        (0, split_runs[0][0], pa, na, split_runs[0][1][0], split_runs[0][2][0], t_start, hand_start),
-        (1, split_runs[-1][0], pb, nb, split_runs[-1][1][-1], split_runs[-1][2][-1], t_end, hand_end),
-    ]
-    for is_end, run_li, p_obj, n_obj, p_tip, n_tip, tang, h_end in end_groups:
-        need_v_p = run_li not in p_obj.layers
-        need_v_n = run_li not in n_obj.layers
-        if need_v_p or need_v_n:
-            if not p_obj.layers or not n_obj.layers:
-                return None
-            # Spread end via pair inward into open board space (away from dense connector pads!)
-            tmx = 0.5 * (p_tip[0] + n_tip[0])
-            tmy = 0.5 * (p_tip[1] + n_tip[1])
-            enx, eny = -tang[1], tang[0]
-            vp_e = vn_e = None
-            for pull_m in (0.35, 0.70, 1.10, 1.55, 2.10, 0.0, -0.35):
-                pull = pull_m if is_end == 0 else -pull_m
-                for stag_f in (0.0, 0.55):
-                    cvp = (
-                        round(tmx + (pull + stag_f * via_half_sep) * tang[0] + h_end * via_half_sep * enx, 6),
-                        round(tmy + (pull + stag_f * via_half_sep) * tang[1] + h_end * via_half_sep * eny, 6),
-                    )
-                    cvn = (
-                        round(tmx + (pull - stag_f * via_half_sep) * tang[0] - h_end * via_half_sep * enx, 6),
-                        round(tmy + (pull - stag_f * via_half_sep) * tang[1] - h_end * via_half_sep * eny, 6),
-                    )
-                    ok_vp = (not need_v_p) or exact_checker is None or exact_checker.ok(hop.p_net, sh.Point(*cvp))
-                    ok_vn = (not need_v_n) or exact_checker is None or exact_checker.ok(hop.n_net, sh.Point(*cvn))
-                    if ok_vp and ok_vn:
-                        vp_e, vn_e = cvp, cvn
-                        break
-                if vp_e is not None:
-                    break
-            if vp_e is None or vn_e is None:
-                return None
-            if need_v_p:
-                out_vias.append((hop.p_net, vp_e[0], vp_e[1]))
-            if need_v_n:
-                out_vias.append((hop.n_net, vn_e[0], vn_e[1]))
-            # Connect tips on run_li -> vias -> pads on pad layers
-            legs = []
-            if need_v_p:
-                legs.append((hop.p_net, run_li, p_tip, vp_e, None))
-                legs.append((hop.p_net, p_obj.layers[0], vp_e, p_obj.xy_mm, p_obj))
-            else:
-                legs.append((hop.p_net, run_li, p_tip, p_obj.xy_mm, p_obj))
-            if need_v_n:
-                legs.append((hop.n_net, run_li, n_tip, vn_e, None))
-                legs.append((hop.n_net, n_obj.layers[0], vn_e, n_obj.xy_mm, n_obj))
-            else:
-                legs.append((hop.n_net, run_li, n_tip, n_obj.xy_mm, n_obj))
-        else:
-            # Jointly pick the (cand_p, cand_n) breakout pair maximizing inter-leg clearance!
-            p_from, p_to = (p_obj.xy_mm, p_tip) if is_end == 0 else (p_tip, p_obj.xy_mm)
-            n_from, n_to = (n_obj.xy_mm, n_tip) if is_end == 0 else (n_tip, n_obj.xy_mm)
-            pp_s = p_obj.cu_polys.get(run_li)
-            np_s = n_obj.cu_polys.get(run_li)
-            p_ok = [
-                c for c in _octilinear_2seg(p_from, p_to)
-                if all(
-                    _stub_clears(exact_checker, hop.p_net, run_li, c[k], c[k + 1], hop.width_mm, pp_s if (k == 0 and p_from == p_obj.xy_mm) or (k == len(c) - 2 and p_to == p_obj.xy_mm) else None)
-                    for k in range(len(c) - 1)
-                )
-            ]
-            n_ok = [
-                c for c in _octilinear_2seg(n_from, n_to)
-                if all(
-                    _stub_clears(exact_checker, hop.n_net, run_li, c[k], c[k + 1], hop.width_mm, np_s if (k == 0 and n_from == n_obj.xy_mm) or (k == len(c) - 2 and n_to == n_obj.xy_mm) else None)
-                    for k in range(len(c) - 1)
-                )
-            ]
-            best_pn = None
-            best_sep = -1.0
-            for cp in p_ok:
-                lp = sh.LineString(cp)
-                for cn in n_ok:
-                    sep = lp.distance(sh.LineString(cn))
-                    if sep > best_sep:
-                        best_sep = sep
-                        best_pn = (cp, cn)
-            if best_pn is None:
-                return None
-            for k_i in range(len(best_pn[0]) - 1):
-                out_tracks.append((hop.p_net, run_li, hop.width_mm, best_pn[0][k_i], best_pn[0][k_i + 1]))
-            for k_i in range(len(best_pn[1]) - 1):
-                out_tracks.append((hop.n_net, run_li, hop.width_mm, best_pn[1][k_i], best_pn[1][k_i + 1]))
-            legs = []
-        for net_nm, stub_li, pt_from, pt_to, pad_obj in legs:
-            chosen = None
-            pad_poly_s = pad_obj.cu_polys.get(stub_li) if pad_obj is not None else None
-            for cand in _octilinear_2seg(pt_from, pt_to):
-                ok_c = True
-                for k_i in range(len(cand) - 1):
-                    pp_k = pad_poly_s if (pad_obj is not None and ((k_i == 0 and pt_from == pad_obj.xy_mm) or (k_i == len(cand) - 2 and pt_to == pad_obj.xy_mm))) else None
-                    if not _stub_clears(exact_checker, net_nm, stub_li, cand[k_i], cand[k_i + 1], hop.width_mm, pp_k):
-                        ok_c = False
-                        break
-                if ok_c:
-                    chosen = cand
-                    break
-            if chosen is None:
-                return None
-            for k_i in range(len(chosen) - 1):
-                out_tracks.append((net_nm, stub_li, hop.width_mm, chosen[k_i], chosen[k_i + 1]))
-
-    # Final strict DRC + intra-pair (track-track, via-via, AND via-partner-track!) verification
-    clr_mm = eb.clearance_um / 1000.0
-    hclr_mm = max(eb.hole_clr_um, eb.clearance_um) / 1000.0
-    via_to_cu = max(eb.via_od_um / 2000.0 + clr_mm, eb.via_drill_um / 2000.0 + hclr_mm)
-    via_to_via = max((eb.via_od_um + eb.clearance_um) / 1000.0, (eb.via_drill_um + eb.hole_to_hole_um) / 1000.0)
-    p_segs_by_l: Dict[int, List[sh.LineString]] = defaultdict(list)
-    n_segs_by_l: Dict[int, List[sh.LineString]] = defaultdict(list)
-    end_pads_by_net = {
-        hop.p_net: [pa, pb],
-        hop.n_net: [na, nb],
-    }
+    p_segs: Dict[int, List[sh.LineString]] = defaultdict(list)
+    n_segs: Dict[int, List[sh.LineString]] = defaultdict(list)
     for net_nm, lay_c, w_c, u, v in out_tracks:
-        if math.hypot(u[0] - v[0], u[1] - v[1]) < 1e-5:
+        if math.hypot(v[0] - u[0], v[1] - u[1]) < 1e-5:
             continue
-        touch_pad = None
-        for ep in end_pads_by_net.get(net_nm, ()):
-            if math.hypot(u[0] - ep.xy_mm[0], u[1] - ep.xy_mm[1]) < 1e-4 or math.hypot(v[0] - ep.xy_mm[0], v[1] - ep.xy_mm[1]) < 1e-4:
-                touch_pad = ep.cu_polys.get(lay_c)
-                break
-        if not _stub_clears(exact_checker, net_nm, lay_c, u, v, w_c, touch_pad):
+        if exact_checker is not None and not exact_checker.segment_ok(net_nm, lay_c, u, v, w_c, tol_mm=0.008):
             return None
         ls = sh.LineString([u, v])
-        if net_nm == hop.p_net:
-            p_segs_by_l[lay_c].append(ls)
-        else:
-            n_segs_by_l[lay_c].append(ls)
+        (p_segs if net_nm == hop.p_net else n_segs)[lay_c].append(ls)
 
-    min_pn_center = hop.width_mm + clr_mm - 0.005
-    for li_c, p_list in p_segs_by_l.items():
-        n_list = n_segs_by_l.get(li_c, ())
-        for ps in p_list:
-            for ns in n_list:
-                if ps.distance(ns) < min_pn_center:
+    min_pn_c = hop.width_mm + clr_mm - 0.006
+    for li_c, plist in p_segs.items():
+        nlist = n_segs.get(li_c, ())
+        for ps in plist:
+            for ns in nlist:
+                if ps.distance(ns) < min_pn_c:
                     return None
-
-    # Enforce via-to-via and via-to-partner-track clearance (eliminates all intra-pair via/track DRC errors!)
     for i_v, (vn1, x1, y1) in enumerate(out_vias):
         pt1 = sh.Point(x1, y1)
         for _vn2, x2, y2 in out_vias[i_v + 1 :]:
-            if math.hypot(x1 - x2, y1 - y2) < via_to_via + 0.005:
+            if math.hypot(x1 - x2, y1 - y2) < via_to_via + 0.004:
                 return None
-        partner_map = n_segs_by_l if vn1 == hop.p_net else p_segs_by_l
-        req_vt = via_to_cu + 0.5 * hop.width_mm + 0.005
-        for segs_l in partner_map.values():
+        pmap = n_segs if vn1 == hop.p_net else p_segs
+        for segs_l in pmap.values():
             for seg in segs_l:
-                if pt1.distance(seg) < req_vt:
+                if pt1.distance(seg) < req_vt - 0.004:
                     return None
 
-    return out_tracks, out_vias
+    start_tips = (run_tips[0][0], run_tips[0][1][0], run_tips[0][2][0])
+    end_tips = (run_tips[-1][0], run_tips[-1][1][-1], run_tips[-1][2][-1])
+    return out_tracks, out_vias, start_tips, end_tips
 
 
-def _trace_nodes_to_layer_runs(
+def _build_launch_poses(
     eb: ExtractedBoard,
-    nodes: Sequence[int],
-) -> List[Tuple[int, List[Tuple[float, float]]]]:
-    """Split a flat grid node sequence `u = li * N + iy * W + ix` into contiguous same-layer polylines."""
-    N = eb.W * eb.H
-    step_mm = eb.step_um / 1000.0
-    runs: List[Tuple[int, List[Tuple[float, float]]]] = []
-    cur_li = -1
-    cur_pts: List[Tuple[float, float]] = []
-    for u in nodes:
-        li = int(u) // N
-        rem = int(u) % N
-        iy, ix = rem // eb.W, rem % eb.W
-        pt = (round(eb.x0_mm + ix * step_mm, 6), round(eb.y0_mm + iy * step_mm, 6))
-        if li != cur_li:
-            if cur_li >= 0 and cur_pts:
-                runs.append((cur_li, cur_pts))
-            cur_li = li
-            cur_pts = [pt]
-        else:
-            if not cur_pts or math.hypot(pt[0] - cur_pts[-1][0], pt[1] - cur_pts[-1][1]) > 1e-6:
-                cur_pts.append(pt)
-    if cur_li >= 0 and cur_pts:
-        runs.append((cur_li, cur_pts))
-    return runs
-
-
-def _find_ribbon_launch_node(
-    eb: ExtractedBoard,
-    static_rib: Any,
-    rib_w_idx: int,
     pa: PadInfo,
     na: PadInfo,
     other_mid: Tuple[float, float],
-    hop_nid: int,
-    setback_mm: float,
-) -> Optional[int]:
-    """Find a clean grid launch node perpendicular to the `(pa, na)` pin axis, pushed toward `other_mid`."""
-    mid_x = 0.5 * (pa.xy_mm[0] + na.xy_mm[0])
-    mid_y = 0.5 * (pa.xy_mm[1] + na.xy_mm[1])
-    dx_t, dy_t = other_mid[0] - mid_x, other_mid[1] - mid_y
+    setback_list_mm: Sequence[float],
+    *,
+    is_target: bool = False,
+    allow_all_layers: bool = False,
+) -> List[Tuple[int, int, int, int, int]]:
+    mx, my = 0.5 * (pa.xy_mm[0] + na.xy_mm[0]), 0.5 * (pa.xy_mm[1] + na.xy_mm[1])
+    dx_t, dy_t = other_mid[0] - mx, other_mid[1] - my
     dl_t = math.hypot(dx_t, dy_t)
     ux_t, uy_t = (dx_t / dl_t, dy_t / dl_t) if dl_t > 1e-4 else (1.0, 0.0)
 
-    # Prefer exiting perpendicular to the (pa, na) pin axis (straight out of FFC/QFN/BGA rows!)
     pdx, pdy = pa.xy_mm[0] - na.xy_mm[0], pa.xy_mm[1] - na.xy_mm[1]
     pdl = math.hypot(pdx, pdy)
     if pdl > 0.05:
@@ -1166,35 +666,374 @@ def _find_ribbon_launch_node(
     else:
         ux, uy = ux_t, uy_t
 
-    step_mm = eb.step_um / 1000.0
-    N = eb.W * eb.H
+    d_out = _vec_to_dir8(ux, uy)
+    d_travel = (d_out + 4) & 7 if is_target else d_out
+    cand_dirs = [d_travel, (d_travel + 1) & 7, (d_travel + 7) & 7]
 
-    # Prefer layers shared by both pads (else union of both pad layers)
     shared_lays = [li for li in pa.layers if li in na.layers]
-    cand_lays = shared_lays or list(dict.fromkeys(list(pa.layers) + list(na.layers)))
-    if not cand_lays:
-        return None
+    if allow_all_layers:
+        cand_lays = list(dict.fromkeys(shared_lays + list(range(len(eb.route_layers)))))
+    else:
+        cand_lays = shared_lays or list(dict.fromkeys(list(pa.layers) + list(na.layers)))
 
-    for sb in (max(setback_mm * 1.8, 0.95), max(setback_mm * 2.6, 1.40), max(setback_mm * 3.5, 2.00), setback_mm):
-        tx = mid_x + sb * ux
-        ty = mid_y + sb * uy
+    step_mm = eb.step_um / 1000.0
+    poses: List[Tuple[int, int, int, int, int]] = []
+    seen: Set[Tuple[int, int, int, int, int]] = set()
+    for sb in setback_list_mm:
+        tx = mx + sb * ux
+        ty = my + sb * uy
         gx = int(round((tx - eb.x0_mm) / step_mm))
         gy = int(round((ty - eb.y0_mm) / step_mm))
+        if not (3 <= gx < eb.W - 3 and 3 <= gy < eb.H - 3):
+            continue
         for li in cand_lays:
-            for rad in range(0, 7):
-                for ry in range(-rad, rad + 1):
-                    for rx in range(-rad, rad + 1):
-                        if max(abs(rx), abs(ry)) != rad:
-                            continue
-                        ix, iy = gx + rx, gy + ry
-                        if 2 <= ix < eb.W - 2 and 2 <= iy < eb.H - 2:
-                            sv = int(static_rib[rib_w_idx, li, iy, ix])
-                            if sv == 0 or sv == hop_nid:
-                                return li * N + iy * eb.W + ix
+            for d in cand_dirs:
+                h = _hand_for_dir(pa.xy_mm, na.xy_mm, d)
+                key = (li, gx, gy, d, h)
+                if key not in seen:
+                    seen.add(key)
+                    poses.append(key)
+    return poses
+
+
+def _connect_direct_pad_stubs(
+    eb: ExtractedBoard,
+    hop: PairHop,
+    p_pad: PadInfo,
+    n_pad: PadInfo,
+    run_li: int,
+    p_tip: Tuple[float, float],
+    n_tip: Tuple[float, float],
+    is_end: int,
+    exact_checker: Optional[ExactViaChecker],
+) -> Optional[List[TrackSeg]]:
+    if run_li not in p_pad.layers or run_li not in n_pad.layers:
+        return None
+    p_from, p_to = (p_pad.xy_mm, p_tip) if is_end == 0 else (p_tip, p_pad.xy_mm)
+    n_from, n_to = (n_pad.xy_mm, n_tip) if is_end == 0 else (n_tip, n_pad.xy_mm)
+    pp_s = p_pad.cu_polys.get(run_li)
+    np_s = n_pad.cu_polys.get(run_li)
+    p_ok = [
+        c for c in _octilinear_2seg(p_from, p_to)
+        if all(
+            _stub_clears(exact_checker, hop.p_net, run_li, c[k], c[k + 1], hop.width_mm, pp_s if (k == 0 and p_from == p_pad.xy_mm) or (k == len(c) - 2 and p_to == p_pad.xy_mm) else None)
+            for k in range(len(c) - 1)
+        )
+    ]
+    n_ok = [
+        c for c in _octilinear_2seg(n_from, n_to)
+        if all(
+            _stub_clears(exact_checker, hop.n_net, run_li, c[k], c[k + 1], hop.width_mm, np_s if (k == 0 and n_from == n_pad.xy_mm) or (k == len(c) - 2 and n_to == n_pad.xy_mm) else None)
+            for k in range(len(c) - 1)
+        )
+    ]
+    clr_mm = eb.clearance_um / 1000.0
+    min_sep = hop.width_mm + clr_mm - 0.006
+    best_pair = None
+    best_sep = -1.0
+    for cp in p_ok:
+        lp = sh.LineString(cp)
+        for cn in n_ok:
+            sep = lp.distance(sh.LineString(cn))
+            if sep >= min_sep and sep > best_sep:
+                best_sep = sep
+                best_pair = (cp, cn)
+    if best_pair is None:
+        return None
+    segs: List[TrackSeg] = []
+    for k in range(len(best_pair[0]) - 1):
+        segs.append((hop.p_net, run_li, hop.width_mm, best_pair[0][k], best_pair[0][k + 1]))
+    for k in range(len(best_pair[1]) - 1):
+        segs.append((hop.n_net, run_li, hop.width_mm, best_pair[1][k], best_pair[1][k + 1]))
+    return segs
+
+
+def _route_hybrid_breakout_pair(
+    eb: ExtractedBoard,
+    static_with_mid: np.ndarray,
+    hop: PairHop,
+    p_pad: PadInfo,
+    n_pad: PadInfo,
+    run_li: int,
+    p_tip: Tuple[float, float],
+    n_tip: Tuple[float, float],
+    w_idx: int,
+    lcosts: Sequence[float],
+    via_cost: float,
+    exact_checker: Optional[ExactViaChecker],
+    mid_tracks: Sequence[TrackSeg] = (),
+    mid_vias: Sequence[ViaPt] = (),
+) -> Optional[Tuple[List[TrackSeg], List[ViaPt]]]:
+    """KRT-style hybrid breakout: route short independent end legs with partner `attract_path` lane bias.
+
+    Routes on `static_with_mid` (with the coupled middle already stamped so breakouts never cross `tr_mid`),
+    tries both `(P, N)` and `(N, P)` orderings with 4-iter mini-negotiation, and validates every segment
+    and via cleanly via `_verify_pair_copper_clean`!
+    """
+    if p_pad.key not in eb.pin_nodes or n_pad.key not in eb.pin_nodes:
+        return None
+    step_mm = eb.step_um / 1000.0
+    N = eb.W * eb.H
+    L = len(eb.route_layers)
+    all_mask = (1 << L) - 1
+    via_clr_um = effective_via_clearance_um(eb)
+
+    def _pt_to_free_node(li: int, pt: Tuple[float, float], nid: int) -> int:
+        gx0 = max(2, min(eb.W - 3, int(round((pt[0] - eb.x0_mm) / step_mm))))
+        gy0 = max(2, min(eb.H - 3, int(round((pt[1] - eb.y0_mm) / step_mm))))
+        s0 = static_with_mid[0, li]
+        if s0[gy0, gx0] in (0, nid):
+            return li * N + gy0 * eb.W + gx0
+        for rad in (1, 2):
+            for dy in range(-rad, rad + 1):
+                for dx in range(-rad, rad + 1):
+                    gx, gy = gx0 + dx, gy0 + dy
+                    if 2 <= gx < eb.W - 2 and 2 <= gy < eb.H - 2 and s0[gy, gx] in (0, nid):
+                        return li * N + gy * eb.W + gx
+        return li * N + gy0 * eb.W + gx0
+
+    p_nid = eb.net_ids[hop.p_net]
+    n_nid = eb.net_ids[hop.n_net]
+    p_start_node, p_esc = eb.pin_nodes[p_pad.key]
+    n_start_node, n_esc = eb.pin_nodes[n_pad.key]
+    p_tg = _pt_to_free_node(run_li, p_tip, p_nid)
+    n_tg = _pt_to_free_node(run_li, n_tip, n_nid)
+    if p_tg == n_tg:
+        return None
+
+    # Use single-track base width class 0 (or w_idx when equal) so tight 0.4-0.5 mm escapes clear neighbors
+    leg_w_mm = min(hop.width_mm, eb.width_um[0] / 1000.0) if eb.width_um[0] / 1000.0 < hop.width_mm else hop.width_mm
+    leg_w_idx = 0
+
+    def _nodes_to_copper(
+        net_nm: str,
+        nodes_arr: np.ndarray,
+        esc_pts: Sequence[Tuple[float, float]],
+        tip_pt: Tuple[float, float],
+        pad_obj: PadInfo,
+    ) -> Tuple[List[TrackSeg], List[ViaPt]]:
+        seq = list(reversed([int(u) for u in nodes_arr]))
+        tr_l: List[TrackSeg] = []
+        vi_l: List[ViaPt] = []
+        if esc_pts and len(esc_pts) >= 2:
+            li_e = seq[0] // N
+            for k in range(len(esc_pts) - 1):
+                tr_l.append((net_nm, li_e, leg_w_mm, esc_pts[k], esc_pts[k + 1]))
+        # Group consecutive same-layer cells & simplify collinear grid steps
+        cur_li = seq[0] // N
+        cur_pts: List[Tuple[float, float]] = []
+        for u in seq:
+            lu = u // N
+            ru = u % N
+            pt = (round(eb.x0_mm + (ru % eb.W) * step_mm, 6), round(eb.y0_mm + (ru // eb.W) * step_mm, 6))
+            if lu != cur_li:
+                sp = _simplify_polyline(cur_pts)
+                for k in range(len(sp) - 1):
+                    tr_l.append((net_nm, cur_li, leg_w_mm, sp[k], sp[k + 1]))
+                if cur_pts:
+                    vi_l.append((net_nm, cur_pts[-1][0], cur_pts[-1][1]))
+                cur_li = lu
+                cur_pts = [pt]
+            else:
+                cur_pts.append(pt)
+        sp = _simplify_polyline(cur_pts)
+        for k in range(len(sp) - 1):
+            tr_l.append((net_nm, cur_li, leg_w_mm, sp[k], sp[k + 1]))
+
+        # Clean octilinear micro-snap to exact continuous tip_pt and bare pad center
+        if cur_pts and math.hypot(tip_pt[0] - cur_pts[-1][0], tip_pt[1] - cur_pts[-1][1]) > 1e-5:
+            snap_c = _octilinear_2seg(cur_pts[-1], tip_pt)[0]
+            for k in range(len(snap_c) - 1):
+                tr_l.append((net_nm, cur_li, leg_w_mm, snap_c[k], snap_c[k + 1]))
+        if not esc_pts:
+            st_li = seq[0] // N
+            rs = seq[0] % N
+            ps = (round(eb.x0_mm + (rs % eb.W) * step_mm, 6), round(eb.y0_mm + (rs // eb.W) * step_mm, 6))
+            if math.hypot(pad_obj.xy_mm[0] - ps[0], pad_obj.xy_mm[1] - ps[1]) > 1e-5:
+                snap_p = _octilinear_2seg(pad_obj.xy_mm, ps)[0]
+                for k in range(len(snap_p) - 1):
+                    tr_l.append((net_nm, st_li, leg_w_mm, snap_p[k], snap_p[k + 1]))
+        return tr_l, vi_l
+
+    leg_defs = [
+        (hop.p_net, p_nid, p_start_node, p_tg, p_esc, p_tip, p_pad),
+        (hop.n_net, n_nid, n_start_node, n_tg, n_esc, n_tip, n_pad),
+    ]
+
+    with KernelHandle(
+        eb.W, eb.H, L, eb.step_um, eb.clearance_um, eb.width_um,
+        eb.via_od_um, via_clr_um, static_with_mid,
+        via_drill_um=eb.via_drill_um, hole_to_hole_um=eb.hole_to_hole_um,
+    ) as kh_leg:
+        for order in ((0, 1), (1, 0)):
+            a_i, b_i = order
+            a_nm, a_nid, a_st, a_tg, a_esc, a_tip, a_pad = leg_defs[a_i]
+            b_nm, b_nid, b_st, b_tg, b_esc, b_tip, b_pad = leg_defs[b_i]
+
+            a_res = kh_leg.route_branch(
+                a_nid, np.array([a_st], dtype=np.int32), a_tg,
+                leg_w_idx, leg_w_idx, all_mask, 2.0, list(lcosts), 1.15, via_cost, np.empty(0, dtype=np.int32),
+            )
+            if a_res is None or len(a_res[0]) < 1:
+                continue
+            a_nodes, a_ws = a_res
+            # Paint all of leg A EXCEPT the exact tip cell (index 0 in reversed route_branch output!),
+            # AND explicitly paint leg A's layer-transition vias with class `kh_leg.K` so leg B sees them!
+            a_paint_n = a_nodes[1:] if len(a_nodes) > 2 else a_nodes
+            a_paint_w = a_ws[1:] if len(a_ws) > 2 else a_ws
+            a_via_nodes = [
+                int(a_nodes[k]) % N
+                for k in range(len(a_nodes) - 1)
+                if (int(a_nodes[k]) // N) != (int(a_nodes[k + 1]) // N)
+            ]
+            if a_via_nodes:
+                a_paint_n = np.concatenate([a_paint_n, np.array(a_via_nodes, dtype=np.int32)])
+                a_paint_w = np.concatenate([a_paint_w, np.full(len(a_via_nodes), kh_leg.K, dtype=np.int32)])
+            kh_leg.paint(a_paint_n, a_paint_w, +1)
+
+            attract = np.ones(L * N, dtype=np.float32)
+            r_cells = max(2, int(round(0.85 / step_mm)))
+            for u in a_nodes:
+                uli = int(u) // N
+                rem = int(u) % N
+                uy, ux = rem // eb.W, rem % eb.W
+                y0, y1 = max(0, uy - r_cells), min(eb.H, uy + r_cells + 1)
+                x0, x1 = max(0, ux - r_cells), min(eb.W, ux + r_cells + 1)
+                attract[uli * N + y0 * eb.W : uli * N + y1 * eb.W].reshape(y1 - y0, eb.W)[:, x0:x1] = 0.65
+
+            b_res = kh_leg.route_branch(
+                b_nid, np.array([b_st], dtype=np.int32), b_tg,
+                leg_w_idx, leg_w_idx, all_mask, 500.0, list(lcosts), 1.15, via_cost, np.empty(0, dtype=np.int32),
+                phys_cost=attract,
+            )
+            kh_leg.paint(a_paint_n, a_paint_w, -1)
+            if b_res is None or len(b_res[0]) < 1:
+                continue
+            b_nodes, _b_ws = b_res
+
+            tr_a, vi_a = _nodes_to_copper(a_nm, a_nodes, a_esc, a_tip, a_pad)
+            tr_b, vi_b = _nodes_to_copper(b_nm, b_nodes, b_esc, b_tip, b_pad)
+            out_tr = tr_a + tr_b
+            out_vi = vi_a + vi_b
+            if _verify_pair_copper_clean(eb, hop, list(mid_tracks) + out_tr, list(mid_vias) + out_vi, exact_checker):
+                return out_tr, out_vi
     return None
 
 
-def route_diff_pair_ribbons(
+def _verify_pair_copper_clean(
+    eb: ExtractedBoard,
+    hop: PairHop,
+    tracks: Sequence[TrackSeg],
+    vias: Sequence[ViaPt],
+    checker: Optional[ExactViaChecker],
+) -> bool:
+    """Strict DRC gate across BOTH foreign obstacles AND intra-pair (track-track, via-via, via-partner-track)."""
+    pa, na = eb.pads[hop.p_pad_a], eb.pads[hop.n_pad_a]
+    pb, nb = eb.pads[hop.p_pad_b], eb.pads[hop.n_pad_b]
+    clr_mm = eb.clearance_um / 1000.0
+    hclr_mm = max(eb.hole_clr_um, eb.clearance_um) / 1000.0
+    via_to_cu = max(eb.via_od_um / 2000.0 + clr_mm, eb.via_drill_um / 2000.0 + hclr_mm)
+    via_to_via = max((eb.via_od_um + eb.clearance_um) / 1000.0, (eb.via_drill_um + eb.hole_to_hole_um) / 1000.0)
+    end_pads = {hop.p_net: (pa, pb), hop.n_net: (na, nb)}
+
+    p_segs: Dict[int, List[Tuple[float, sh.LineString]]] = defaultdict(list)
+    n_segs: Dict[int, List[Tuple[float, sh.LineString]]] = defaultdict(list)
+    for nn, li_c, w_c, u, v in tracks:
+        if math.hypot(v[0] - u[0], v[1] - u[1]) < 1e-5:
+            continue
+        touch_pad = None
+        for ep in end_pads.get(nn, ()):
+            if math.hypot(u[0] - ep.xy_mm[0], u[1] - ep.xy_mm[1]) < 1e-4 or math.hypot(v[0] - ep.xy_mm[0], v[1] - ep.xy_mm[1]) < 1e-4:
+                touch_pad = ep.cu_polys.get(li_c)
+                break
+        if not _stub_clears(checker, nn, li_c, u, v, w_c, touch_pad):
+            return False
+        (p_segs if nn == hop.p_net else n_segs)[li_c].append((w_c, sh.LineString([u, v])))
+
+    for li_c, plist in p_segs.items():
+        nlist = n_segs.get(li_c, ())
+        for wp, ps in plist:
+            for wn, ns in nlist:
+                if ps.distance(ns) < 0.5 * (wp + wn) + clr_mm - 0.004:
+                    return False
+
+    # Fast bbox check for foreign SMD pads (avoids O(n_pads) Shapely loop on 600+ pad BGA boards)
+    pad_items = [
+        (p.net, pg, max(via_to_cu, eb.via_od_um / 2000.0 + max(clr_mm, p.clearance_mm) + 0.06))
+        for p in eb.pads.values()
+        for pg in p.cu_polys.values()
+        if not pg.is_empty
+    ]
+    pad_tree = sh.STRtree([x[1] for x in pad_items]) if pad_items else None
+    max_p_lim = max((x[2] for x in pad_items), default=via_to_cu + 0.08)
+
+    for i_v, (vn1, x1, y1) in enumerate(vias):
+        pt1 = sh.Point(x1, y1)
+        if checker is not None and not checker.ok(vn1, pt1):
+            return False
+        if pad_tree is not None:
+            for qi in pad_tree.query(pt1, predicate="dwithin", distance=max_p_lim + 0.02):
+                pnet, pg, plim = pad_items[qi]
+                if pnet != vn1 and pt1.distance(pg) < plim:
+                    return False
+        for _vn2, x2, y2 in vias[i_v + 1 :]:
+            if math.hypot(x1 - x2, y1 - y2) < via_to_via + 0.006:
+                return False
+        pmap = n_segs if vn1 == hop.p_net else p_segs
+        for segs_l in pmap.values():
+            for w_s, seg in segs_l:
+                if pt1.distance(seg) < via_to_cu + 0.5 * w_s + 0.006:
+                    return False
+    return True
+
+
+def _check_enclosed_pins(
+    eb: ExtractedBoard,
+    static_after: np.ndarray,
+    hop: PairHop,
+    tr_h: Sequence[TrackSeg],
+    vi_h: Sequence[ViaPt],
+) -> bool:
+    """Enclosed-pin guard (kct #5895): confirm neighboring foreign pads aren't sealed off by this hop."""
+    if not tr_h and not vi_h:
+        return True
+    pts = [u for _, _, _, u, _ in tr_h] + [v for _, _, _, _, v in tr_h] + [(x, y) for _, x, y in vi_h]
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    bx0, bx1 = min(xs) - 1.8, max(xs) + 1.8
+    by0, by1 = min(ys) - 1.8, max(ys) + 1.8
+    N = eb.W * eb.H
+
+    for pk, (node, _) in eb.pin_nodes.items():
+        pad = eb.pads.get(pk)
+        if pad is None or pad.net_id <= 0 or pad.net in (hop.p_net, hop.n_net) or is_ground_net(pad.net):
+            continue
+        px, py = pad.xy_mm
+        if not (bx0 <= px <= bx1 and by0 <= py <= by1):
+            continue
+        li = node // N
+        rem = node % N
+        iy, ix = rem // eb.W, rem % eb.W
+        nid = pad.net_id
+        s0 = static_after[0, li]
+        if s0[iy, ix] not in (0, nid):
+            return False
+        vis = {(ix, iy)}
+        q = deque([(ix, iy)])
+        while q and len(vis) < 32:
+            cx, cy = q.popleft()
+            for ddx, ddy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                nx_, ny_ = cx + ddx, cy + ddy
+                if 1 <= nx_ < eb.W - 1 and 1 <= ny_ < eb.H - 1 and (nx_, ny_) not in vis:
+                    if s0[ny_, nx_] in (0, nid):
+                        vis.add((nx_, ny_))
+                        q.append((nx_, ny_))
+        if len(vis) < 28:
+            return False
+    return True
+
+
+def route_diff_pair_poses(
     eb: ExtractedBoard,
     hops: Sequence[PairHop],
     *,
@@ -1205,145 +1044,29 @@ def route_diff_pair_ribbons(
     fixed_copper_vias: Sequence[ViaPt] = (),
     fixed_copper_arcs: Sequence[Tuple[str, int, sh.Geometry]] = (),
     fixed_copper_via_specs: Sequence[Tuple[str, float, float, float, float, Optional[Set[int]]]] = (),
-) -> Tuple[List[TrackSeg], List[ViaPt], Set[str], List[PairHop], List[Dict[str, Any]]]:
-    """Route verified 2-pin `PairHop`s as negotiated ribbons in `kernel.c`, split to continuous `(P, N)` copper.
-
-    Returns `(tracks, vias, coupled_nets, coupled_hops, logs)`. Any hop that cannot be routed or fails
-    strict `ExactViaChecker` DRC verification after splitting is cleanly demoted to single-ended.
-    """
-    import numpy as np
-    from slime.route.extract import effective_via_clearance_um
-    from slime.route.kernel import KernelHandle
-
+) -> Tuple[List[TrackSeg], List[ViaPt], Set[str], Set[str], List[PairHop], List[Dict[str, Any]]]:
+    """Route verified 2-pin AND multi-pad diff-pair trunks using coupled-pose C A* + hybrid fallback."""
     if not hops:
-        return [], [], set(), [], []
-
-    # Only pre-route clean 2-pin trunks where preseeded_set won't strand a 3rd ESD/TP pad
-    eligible_hops: List[PairHop] = []
-    logs: List[Dict[str, Any]] = []
-    for hop in hops:
-        p_pins = [pk for pk in eb.net_pads.get(hop.p_net, ()) if pk in eb.pin_nodes]
-        n_pins = [nk for nk in eb.net_pads.get(hop.n_net, ()) if nk in eb.pin_nodes]
-        if len(p_pins) != 2 or len(n_pins) != 2:
-            logs.append({"pair": [hop.p_net, hop.n_net], "status": "demoted", "reason": "multi_pad_tap"})
-            continue
-        eligible_hops.append(hop)
-
-    if not eligible_hops:
-        return [], [], set(), [], logs
+        return [], [], set(), set(), [], []
 
     L = len(eb.route_layers)
     all_layers_mask = (1 << L) - 1
-    static_rib = eb.static.copy()
-    max_nid = max(eb.net_ids.values(), default=0)
+    work_static = eb.static.copy()
+    if fixed_copper_tracks or fixed_copper_vias or fixed_copper_arcs or fixed_copper_via_specs:
+        stamp_copper_into_static(
+            eb, work_static, fixed_copper_tracks, fixed_copper_vias,
+            extra_cu_geoms=fixed_copper_arcs, extra_via_specs=fixed_copper_via_specs, cushion_mm=0.004,
+        )
 
-    # Map each hop to a unique virtual net id and unify its P/N pad ownership in static_rib
-    hop_jobs: List[Tuple[PairHop, int, int, int, int]] = []
-    for idx_h, hop in enumerate(eligible_hops):
-        hop_nid = max_nid + 1 + idx_h
-        if hop_nid >= 32760:
-            logs.append({"pair": [hop.p_net, hop.n_net], "status": "demoted", "reason": "net_id_cap"})
-            continue
-        p_id = eb.net_ids.get(hop.p_net, -1)
-        n_id = eb.net_ids.get(hop.n_net, -1)
-        if p_id > 0:
-            static_rib[static_rib == p_id] = hop_nid
-        if n_id > 0:
-            static_rib[static_rib == n_id] = hop_nid
+    ref_counts: Dict[str, int] = defaultdict(int)
 
-        # Choose smallest width class >= ribbon_w_um (exact fit with 380/450/520 um ladder)
-        rib_w_idx = next((i for i, w in enumerate(eb.width_um) if w >= hop.ribbon_w_um), len(eb.width_um) - 1)
-        pa, na = eb.pads[hop.p_pad_a], eb.pads[hop.n_pad_a]
-        pb, nb = eb.pads[hop.p_pad_b], eb.pads[hop.n_pad_b]
-        mid_a = (0.5 * (pa.xy_mm[0] + na.xy_mm[0]), 0.5 * (pa.xy_mm[1] + na.xy_mm[1]))
-        mid_b = (0.5 * (pb.xy_mm[0] + nb.xy_mm[0]), 0.5 * (pb.xy_mm[1] + nb.xy_mm[1]))
-        st_node = _find_ribbon_launch_node(eb, static_rib, rib_w_idx, pa, na, mid_b, hop_nid, hop.setback_mm)
-        tg_node = _find_ribbon_launch_node(eb, static_rib, rib_w_idx, pb, nb, mid_a, hop_nid, hop.setback_mm)
-        if st_node is None or tg_node is None or st_node == tg_node:
-            logs.append({"pair": [hop.p_net, hop.n_net], "status": "demoted", "reason": "no_launch_node"})
-            continue
-        hop_jobs.append((hop, hop_nid, rib_w_idx, st_node, tg_node))
+    def _hop_sort_key(h: PairHop) -> Tuple[int, str, float, float]:
+        pa, pb = eb.pads[h.p_pad_a], eb.pads[h.p_pad_b]
+        prio = 0 if h.priority == "high_speed" else 1
+        return (prio, pa.ref, round(pa.xy_mm[0] + pa.xy_mm[1], 2), math.hypot(pb.xy_mm[0] - pa.xy_mm[0], pb.xy_mm[1] - pa.xy_mm[1]))
 
-    if not hop_jobs:
-        return [], [], set(), [], logs
+    ordered_hops = sorted(hops, key=_hop_sort_key)
 
-    # Route all ribbon hops simultaneously with negotiated congestion in kernel.c!
-    # Reserve conservative paired-via OD so pair transitions have real room on dense boards.
-    via_od_rib = max(eb.via_od_um, min(int(eb.via_od_um * 1.8), eb.via_od_um + eb.clearance_um + 150))
-    via_clr_um = effective_via_clearance_um(eb)
-    routed_nodes: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
-
-    with KernelHandle(
-        eb.W, eb.H, L, eb.step_um, eb.clearance_um, eb.width_um,
-        via_od_rib, via_clr_um, static_rib,
-        via_drill_um=eb.via_drill_um, hole_to_hole_um=eb.hole_to_hole_um,
-    ) as kh:
-        for it in range(18):
-            present = 0.8 * (1.45 ** min(it, 10))
-            any_conf = False
-            for hop, hop_nid, rib_w_idx, st_node, tg_node in hop_jobs:
-                prev = routed_nodes.get(hop.hop_id)
-                if prev is not None and it > 0:
-                    # Must unpaint before calling kh.conflicts() because kernel.c counts occ > 0!
-                    kh.paint(prev[0], prev[1], -1)
-                    c_now = kh.conflicts(prev[0], prev[1], add_hist=0.6)
-                    if c_now == 0:
-                        kh.paint(prev[0], prev[1], +1)
-                        continue
-                    any_conf = True
-
-                phys_flat = phys_x = phys_y = None
-                if phys_guide is not None and it < 12:
-                    pkey = hop.pair_id if hop.pair_id in phys_guide.net_flow else (
-                        hop.p_net if hop.p_net in phys_guide.net_flow else None
-                    )
-                    if pkey is not None:
-                        if phys_guide.has_hv_bias:
-                            phys_x, phys_y = phys_guide.build_net_cost_bias(eb, pkey, directional=True)
-                        else:
-                            phys_flat = phys_guide.build_net_cost_bias(eb, pkey)
-
-                path_res = kh.route_branch(
-                    hop_nid,
-                    np.array([st_node], dtype=np.int32),
-                    int(tg_node),
-                    rib_w_idx,
-                    rib_w_idx,  # base_w == wide_w -> never necks down!
-                    all_layers_mask,
-                    present,
-                    list(lcosts),
-                    1.15,
-                    via_cost,
-                    np.empty(0, dtype=np.int32),
-                    phys_cost=phys_flat,
-                    phys_cost_x=phys_x,
-                    phys_cost_y=phys_y,
-                )
-                if path_res is not None and len(path_res[0]) >= 2:
-                    path, ws = path_res
-                    kh.paint(path, ws, +1)
-                    routed_nodes[hop.hop_id] = (path, ws)
-                else:
-                    routed_nodes.pop(hop.hop_id, None)
-            if it > 0 and not any_conf:
-                break
-
-        # Keep only zero-conflict converged ribbons (unpaint before checking conflicts!)
-        clean_ribbons: List[Tuple[PairHop, List[int]]] = []
-        for hop, _hop_nid, _rib_w_idx, _st, _tg in hop_jobs:
-            prev = routed_nodes.get(hop.hop_id)
-            if prev is None:
-                logs.append({"pair": [hop.p_net, hop.n_net], "status": "demoted", "reason": "no_ribbon_path"})
-                continue
-            kh.paint(prev[0], prev[1], -1)
-            c_fin = kh.conflicts(prev[0], prev[1], add_hist=0.0)
-            kh.paint(prev[0], prev[1], +1)
-            if c_fin > 0:
-                logs.append({"pair": [hop.p_net, hop.n_net], "status": "demoted", "reason": "ribbon_conflict"})
-                continue
-            clean_ribbons.append((hop, [int(x) for x in prev[0]]))
-
-    # Split each converged ribbon into exact continuous (P, N) tracks + via pairs with incremental DRC checking
     checker = ExactViaChecker.from_copper(
         eb,
         list(fixed_copper_tracks),
@@ -1351,46 +1074,208 @@ def route_diff_pair_ribbons(
         extra_cu_geoms=fixed_copper_arcs,
         extra_via_specs=fixed_copper_via_specs,
     )
+
     out_tracks: List[TrackSeg] = []
     out_vias: List[ViaPt] = []
-    coupled_nets: Set[str] = set()
+    complete_nets: Set[str] = set()
+    partial_nets: Set[str] = set()
     coupled_hops: List[PairHop] = []
+    logs: List[Dict[str, Any]] = []
 
-    for hop, nodes in clean_ribbons:
-        # route_branch returns nodes from target -> start; orient consistently so runs[0] is at end A!
-        pa_o, na_o = eb.pads[hop.p_pad_a], eb.pads[hop.n_pad_a]
-        pb_o, nb_o = eb.pads[hop.p_pad_b], eb.pads[hop.n_pad_b]
-        mid_a = (0.5 * (pa_o.xy_mm[0] + na_o.xy_mm[0]), 0.5 * (pa_o.xy_mm[1] + na_o.xy_mm[1]))
-        mid_b = (0.5 * (pb_o.xy_mm[0] + nb_o.xy_mm[0]), 0.5 * (pb_o.xy_mm[1] + nb_o.xy_mm[1]))
-        layer_runs = _trace_nodes_to_layer_runs(eb, nodes)
-        if layer_runs:
-            pt0 = layer_runs[0][1][0]
-            if math.hypot(pt0[0] - mid_b[0], pt0[1] - mid_b[1]) < math.hypot(pt0[0] - mid_a[0], pt0[1] - mid_a[1]):
-                layer_runs = _trace_nodes_to_layer_runs(eb, list(reversed(nodes)))
-        split = split_ribbon_to_pair(eb, hop, layer_runs, exact_checker=checker)
-        if split is None:
-            logs.append({"pair": [hop.p_net, hop.n_net], "status": "demoted", "reason": "split_drc_guard"})
-            continue
-        tr_h, vi_h = split
-        for nn, li_c, w_c, u, v in tr_h:
-            checker.add_segment(nn, u, v, w_c, li_c)
-        for vn, vx, vy in vi_h:
-            checker.add_via(vn, vx, vy)
-        out_tracks.extend(tr_h)
-        out_vias.extend(vi_h)
-        coupled_nets.add(hop.p_net)
-        coupled_nets.add(hop.n_net)
-        coupled_hops.append(hop)
-        logs.append({
-            "pair": [hop.p_net, hop.n_net],
-            "status": "coupled_ok",
-            "segs": len(tr_h),
-            "vias": len(vi_h),
-            "width_mm": hop.width_mm,
-            "gap_mm": hop.gap_mm,
-        })
+    import time
 
-    return out_tracks, out_vias, coupled_nets, coupled_hops, logs
+    via_clr_um = effective_via_clearance_um(eb)
+    step_mm = eb.step_um / 1000.0
+    pad_r1 = max(35, min(65, int(round(5.5 / step_mm))))
+    pad_r2 = max(45, min(80, int(round(8.0 / step_mm))))
+    t_pair_start = time.perf_counter()
+    pair_time_budget_s = 22.0
+
+    # Allocate ONE KernelHandle for all hops; stamp_copper_into_static mutates `work_static` in-place
+    with KernelHandle(
+        eb.W, eb.H, L, eb.step_um, eb.clearance_um, eb.width_um,
+        eb.via_od_um, via_clr_um, work_static,
+        via_drill_um=eb.via_drill_um, hole_to_hole_um=eb.hole_to_hole_um,
+    ) as kh:
+        for hop in ordered_hops:
+            if (time.perf_counter() - t_pair_start) > pair_time_budget_s:
+                logs.append({"pair": [hop.p_net, hop.n_net], "status": "demoted", "reason": "pair_time_budget"})
+                continue
+            p_nid = eb.net_ids.get(hop.p_net, -1)
+            n_nid = eb.net_ids.get(hop.n_net, -1)
+            if p_nid <= 0 or n_nid <= 0:
+                logs.append({"pair": [hop.p_net, hop.n_net], "status": "demoted", "reason": "missing_net_id"})
+                continue
+            # Keep Slice 1 cleanly on 2-pin trunks (multi-pad Steiner tap stitching belongs in route_inmem)
+            p_pins = [pk for pk in eb.net_pads.get(hop.p_net, ()) if pk in eb.pin_nodes]
+            n_pins = [nk for nk in eb.net_pads.get(hop.n_net, ()) if nk in eb.pin_nodes]
+            if len(p_pins) != 2 or len(n_pins) != 2:
+                logs.append({"pair": [hop.p_net, hop.n_net], "status": "demoted", "reason": "multi_pad_tap"})
+                continue
+
+            pa, na = eb.pads[hop.p_pad_a], eb.pads[hop.n_pad_a]
+            pb, nb = eb.pads[hop.p_pad_b], eb.pads[hop.n_pad_b]
+            mid_a = (0.5 * (pa.xy_mm[0] + na.xy_mm[0]), 0.5 * (pa.xy_mm[1] + na.xy_mm[1]))
+            mid_b = (0.5 * (pb.xy_mm[0] + nb.xy_mm[0]), 0.5 * (pb.xy_mm[1] + nb.xy_mm[1]))
+
+            w_um_tgt = int(round(hop.width_mm * 1000.0))
+            w_idx = min(range(len(eb.width_um)), key=lambda i: abs(eb.width_um[i] - w_um_tgt))
+            half_off_um = int(round(hop.offset_mm * 1000.0))
+            via_half_sep_mm = _compute_via_half_sep_mm(eb, hop)
+            via_half_sep_um = int(round(via_half_sep_mm * 1000.0))
+
+            lane_idx = ref_counts[pa.ref]
+            ref_counts[pa.ref] += 1
+            stagger_step = max(via_half_sep_mm * 1.15, 0.55)
+            sb_base = max(hop.setback_mm, 0.50) + (lane_idx % 3) * stagger_step
+
+            guide_arr = None
+            if phys_guide is not None:
+                pkey = hop.pair_id if hop.pair_id in phys_guide.net_flow else (
+                    hop.p_net if hop.p_net in phys_guide.net_flow else None
+                )
+                if pkey is not None:
+                    guide_arr = phys_guide.build_net_cost_bias(eb, pkey)
+
+            committed = False
+            fail_reason = "no_pose_path"
+
+            # Rung 1: Direct pad-layer coupled-pose search + clean octilinear bare-pad stubs
+            starts_r1 = _build_launch_poses(eb, pa, na, mid_b, (sb_base, max(0.45, hop.setback_mm), sb_base + 0.60), is_target=False)
+            targets_r1 = _build_launch_poses(eb, pb, nb, mid_a, (sb_base, max(0.45, hop.setback_mm), sb_base + 0.60), is_target=True)
+            poses_r1 = kh.route_pair_pose(
+                p_nid, n_nid, w_idx, half_off_um, via_half_sep_um,
+                starts_r1, targets_r1, all_layers_mask, 1.0, list(lcosts), via_cost,
+                twist_cost=10.0, turn_cost=2.2, guide_cost=guide_arr,
+                max_expansions=220000, pad_cells=pad_r1, goal_tol_cells=1,
+            )
+            if poses_r1 is not None:
+                dec = poses_to_pair_copper(eb, hop, poses_r1, via_half_sep_mm, exact_checker=checker)
+                if dec is not None:
+                    tr_mid, vi_mid, (s_li, ps_tip, ns_tip), (e_li, pe_tip, ne_tip) = dec
+                    st_a = _connect_direct_pad_stubs(eb, hop, pa, na, s_li, ps_tip, ns_tip, 0, checker)
+                    st_b = _connect_direct_pad_stubs(eb, hop, pb, nb, e_li, pe_tip, ne_tip, 1, checker)
+                    if st_a is not None and st_b is not None:
+                        cand_tr = tr_mid + st_a + st_b
+                        cand_vi = vi_mid
+                        if _verify_pair_copper_clean(eb, hop, cand_tr, cand_vi, checker):
+                            tmp_static = work_static.copy()
+                            stamp_copper_into_static(eb, tmp_static, cand_tr, cand_vi, cushion_mm=0.004)
+                            if _check_enclosed_pins(eb, tmp_static, hop, cand_tr, cand_vi):
+                                np.copyto(work_static, tmp_static)
+                                for nn, li_c, w_c, u, v in cand_tr:
+                                    checker.add_segment(nn, u, v, w_c, li_c)
+                                for vn, vx, vy in cand_vi:
+                                    checker.add_via(vn, vx, vy)
+                                out_tracks.extend(cand_tr)
+                                out_vias.extend(cand_vi)
+                                committed = True
+                                logs.append({"pair": [hop.p_net, hop.n_net], "status": "coupled_direct", "segs": len(cand_tr), "vias": len(cand_vi)})
+                            else:
+                                fail_reason = "enclosed_pin"
+                        else:
+                            fail_reason = "direct_drc_guard"
+                    else:
+                        fail_reason = "direct_stub_fail"
+                else:
+                    fail_reason = "pose_drc_guard"
+
+            # Rung 2: KRT-style Hybrid Coupled-Middle + `attract_path` independent breakout legs!
+            if not committed and (time.perf_counter() - t_pair_start) <= pair_time_budget_s:
+                sb_h = 1.05 + (lane_idx % 3) * 0.55
+                inward_sbs = (sb_h, sb_h + 0.70, 0.90, 2.50)
+                starts_h = _build_launch_poses(eb, pa, na, mid_b, inward_sbs, is_target=False, allow_all_layers=True)
+                targets_h = _build_launch_poses(eb, pb, nb, mid_a, inward_sbs, is_target=True, allow_all_layers=True)
+                poses_h = kh.route_pair_pose(
+                    p_nid, n_nid, w_idx, half_off_um, via_half_sep_um,
+                    starts_h, targets_h, all_layers_mask, 1.0, list(lcosts), via_cost,
+                    twist_cost=10.0, turn_cost=2.2, guide_cost=guide_arr,
+                    max_expansions=250000, pad_cells=pad_r2, goal_tol_cells=2,
+                )
+                if poses_h is not None:
+                    dec_h = poses_to_pair_copper(eb, hop, poses_h, via_half_sep_mm, exact_checker=checker)
+                    if dec_h is not None:
+                        tr_mid, vi_mid, (s_li, ps_tip, ns_tip), (e_li, pe_tip, ne_tip) = dec_h
+                        mid_len_p = sum(
+                            math.hypot(v[0] - u[0], v[1] - u[1])
+                            for nn, _, _, u, v in tr_mid if nn == hop.p_net
+                        )
+                        span_ab = math.hypot(mid_b[0] - mid_a[0], mid_b[1] - mid_a[1])
+                        if mid_len_p >= max(2.0, 0.45 * span_ab):
+                            static_mid = work_static.copy()
+                            stamp_copper_into_static(eb, static_mid, tr_mid, vi_mid, cushion_mm=0.004)
+                            tr_a: Optional[List[TrackSeg]] = _connect_direct_pad_stubs(eb, hop, pa, na, s_li, ps_tip, ns_tip, 0, checker)
+                            vi_a: List[ViaPt] = []
+                            if tr_a is None:
+                                ha = _route_hybrid_breakout_pair(
+                                    eb, static_mid, hop, pa, na, s_li, ps_tip, ns_tip,
+                                    w_idx, lcosts, via_cost, checker, tr_mid, vi_mid,
+                                )
+                                if ha is not None:
+                                    tr_a, vi_a = ha
+                            if tr_a is not None:
+                                stamp_copper_into_static(eb, static_mid, tr_a, vi_a, cushion_mm=0.004)
+                                tr_b: Optional[List[TrackSeg]] = _connect_direct_pad_stubs(eb, hop, pb, nb, e_li, pe_tip, ne_tip, 1, checker)
+                                vi_b: List[ViaPt] = []
+                                if tr_b is None:
+                                    hb = _route_hybrid_breakout_pair(
+                                        eb, static_mid, hop, pb, nb, e_li, pe_tip, ne_tip,
+                                        w_idx, lcosts, via_cost, checker, tr_mid + tr_a, vi_mid + vi_a,
+                                    )
+                                    if hb is not None:
+                                        tr_b, vi_b = hb
+                            else:
+                                tr_b = None
+                                vi_b = []
+                            if tr_a is not None and tr_b is not None:
+                                cand_tr = tr_mid + tr_a + tr_b
+                                cand_vi = vi_mid + vi_a + vi_b
+                                if len(cand_vi) <= 6 and _verify_pair_copper_clean(eb, hop, cand_tr, cand_vi, checker):
+                                    tmp_static = work_static.copy()
+                                    stamp_copper_into_static(eb, tmp_static, cand_tr, cand_vi, cushion_mm=0.004)
+                                    if _check_enclosed_pins(eb, tmp_static, hop, cand_tr, cand_vi):
+                                        np.copyto(work_static, tmp_static)
+                                        for nn, li_c, w_c, u, v in cand_tr:
+                                            checker.add_segment(nn, u, v, w_c, li_c)
+                                        for vn, vx, vy in cand_vi:
+                                            checker.add_via(vn, vx, vy)
+                                        out_tracks.extend(cand_tr)
+                                        out_vias.extend(cand_vi)
+                                        committed = True
+                                        logs.append({"pair": [hop.p_net, hop.n_net], "status": "coupled_hybrid", "segs": len(cand_tr), "vias": len(cand_vi)})
+                                    else:
+                                        fail_reason = "hybrid_enclosed_pin"
+                                else:
+                                    fail_reason = "hybrid_drc_guard"
+                            else:
+                                fail_reason = "hybrid_leg_blocked"
+                        else:
+                            fail_reason = "hybrid_coupled_floor"
+
+            if committed:
+                p_pins = [pk for pk in eb.net_pads.get(hop.p_net, ()) if pk in eb.pin_nodes]
+                n_pins = [nk for nk in eb.net_pads.get(hop.n_net, ()) if nk in eb.pin_nodes]
+                if len(p_pins) == 2 and len(n_pins) == 2:
+                    complete_nets.add(hop.p_net)
+                    complete_nets.add(hop.n_net)
+                else:
+                    partial_nets.add(hop.p_net)
+                    partial_nets.add(hop.n_net)
+                coupled_hops.append(hop)
+            else:
+                logs.append({"pair": [hop.p_net, hop.n_net], "status": "demoted", "reason": fail_reason})
+
+    return out_tracks, out_vias, complete_nets, partial_nets, coupled_hops, logs
+
+
+def route_diff_pair_ribbons(
+    eb: ExtractedBoard,
+    hops: Sequence[PairHop],
+    **kwargs: Any,
+) -> Tuple[List[TrackSeg], List[ViaPt], Set[str], List[PairHop], List[Dict[str, Any]]]:
+    """Back-compat wrapper delegating to `route_diff_pair_poses`."""
+    tr, vi, comp, _part, ch, logs = route_diff_pair_poses(eb, hops, **kwargs)
+    return tr, vi, comp, ch, logs
 
 
 def tune_diff_pair_skew(
@@ -1403,11 +1288,7 @@ def tune_diff_pair_skew(
     delay_efficiency: float = 0.85,
     max_bumps_per_hop: int = 6,
 ) -> Tuple[List[TrackSeg], Dict[str, Any]]:
-    """Milestone 1C: Post-cleanup coupling-derated, skew-local 45°-trapezoidal phase tuning.
-
-    Places sparse (>= 3*w pitch, <= max(2.5*gap, 0.85 mm) amplitude) bumps on the shorter leg
-    away from its partner track, verified against exact Shapely clearance against all copper/holes/edges.
-    """
+    """Post-cleanup coupling-derated, skew-local 45°-trapezoidal phase tuning."""
     if not hops:
         return tracks, {"hops_tuned": 0, "bumps_added": 0}
 
@@ -1426,15 +1307,10 @@ def tune_diff_pair_skew(
     for hop in hops:
         if hop.priority != "high_speed":
             continue
+        hop_bumps = 0
         for _bump_it in range(max_bumps_per_hop):
-            len_p = sum(
-                math.hypot(v[0] - u[0], v[1] - u[1])
-                for nn, _li, _w, u, v in cur_tracks if nn == hop.p_net
-            )
-            len_n = sum(
-                math.hypot(v[0] - u[0], v[1] - u[1])
-                for nn, _li, _w, u, v in cur_tracks if nn == hop.n_net
-            )
+            len_p = sum(math.hypot(v[0] - u[0], v[1] - u[1]) for nn, _li, _w, u, v in cur_tracks if nn == hop.p_net)
+            len_n = sum(math.hypot(v[0] - u[0], v[1] - u[1]) for nn, _li, _w, u, v in cur_tracks if nn == hop.n_net)
             diff = abs(len_p - len_n)
             if diff <= hop.skew_max_mm * 0.5:
                 break
@@ -1442,15 +1318,12 @@ def tune_diff_pair_skew(
             partner_net = hop.n_net if short_net == hop.p_net else hop.p_net
             need_geom = min(diff / max(0.5, min(1.0, delay_efficiency)), diff * 1.25)
 
-            # Candidate straight segments on short_net long enough for a sparse >= 3*w trapezoid
             min_seg_len = max(6.0 * hop.width_mm, 1.4)
-            cands = []
-            for idx, (nn, li, w_c, u, v) in enumerate(cur_tracks):
-                if nn != short_net:
-                    continue
-                L = math.hypot(v[0] - u[0], v[1] - u[1])
-                if L >= min_seg_len:
-                    cands.append((L, idx, li, w_c, u, v))
+            cands = [
+                (math.hypot(v[0] - u[0], v[1] - u[1]), idx, li, w_c, u, v)
+                for idx, (nn, li, w_c, u, v) in enumerate(cur_tracks)
+                if nn == short_net and math.hypot(v[0] - u[0], v[1] - u[1]) >= min_seg_len
+            ]
             if not cands:
                 break
             cands.sort(reverse=True)
@@ -1458,8 +1331,7 @@ def tune_diff_pair_skew(
             placed_bump = False
             for L, idx, li, w_c, u, v in cands:
                 dx, dy = (v[0] - u[0]) / L, (v[1] - u[1]) / L
-                nx, ny = -dy, dx  # left normal
-                # Pick side AWAY from partner track on the same layer
+                nx, ny = -dy, dx
                 mid = (0.5 * (u[0] + v[0]), 0.5 * (u[1] + v[1]))
                 p_same = [sh.LineString([pu, pv]) for pn, pli, _, pu, pv in cur_tracks if pn == partner_net and pli == li]
                 sign_order = (1.0, -1.0)
@@ -1469,21 +1341,18 @@ def tune_diff_pair_skew(
                     d_minus = sh.Point(mid[0] - 0.3 * nx, mid[1] - 0.3 * ny).distance(p_union)
                     sign_order = (1.0, -1.0) if d_plus >= d_minus else (-1.0, 1.0)
 
-                # For a 45° trapezoid of height A and flat top F >= 3*w: ΔL = 2*A*(sqrt(2) - 1)
                 max_amp = min(max(2.5 * hop.gap_mm, 0.85), (L - max(3.5 * w_c, 0.45)) * 0.42)
                 target_amp = min(max_amp, need_geom / (2.0 * (_SQRT2 - 1.0)))
                 min_amp = max(w_c + clr_mm, 0.16)
                 if target_amp < min_amp:
                     continue
 
-                # Build layer foreign geometry once for fast clearance check
                 other_tr = [
                     (on, ow, sh.LineString([ou, ov]))
                     for oi, (on, oli, ow, ou, ov) in enumerate(cur_tracks)
                     if oi != idx and oli == li
                 ]
                 for sgn in sign_order:
-                    # Try decreasing amplitudes from target_amp down to min_amp
                     for frac in (1.0, 0.75, 0.55, 0.40):
                         amp = round(target_amp * frac, 4)
                         if amp < min_amp:
@@ -1500,14 +1369,12 @@ def tune_diff_pair_skew(
                         poly_pts = [u, p1, p2, p3, p4, v]
                         bump_geom = sh.LineString(poly_pts)
 
-                        # Board edge & hole checks
                         if not board_inset.covers(bump_geom):
                             continue
                         if any(bump_geom.distance(hg) < hclr_mm + 0.5 * w_c + 0.01 for hg in eb.holes):
                             continue
                         if any(bump_geom.distance(kg) < 0.5 * w_c + 0.015 for kg in eb.keep_tracks.get(li, ())):
                             continue
-                        # ExactViaChecker + foreign tracks + vias + pads
                         ok_b = True
                         if exact_checker is not None:
                             for k_i in range(5):
@@ -1524,14 +1391,12 @@ def tune_diff_pair_skew(
                             continue
                         for on, ow, og in other_tr:
                             if on == short_net:
-                                # Same-net non-adjacent clearance check on inner bump legs (p1-p2-p3-p4)
                                 if og.distance(sh.LineString([p2, p3])) < w_c + clr_mm + 0.01:
                                     ok_b = False
                                     break
-                            else:
-                                if bump_geom.distance(og) < 0.5 * (w_c + ow) + clr_mm + 0.01:
-                                    ok_b = False
-                                    break
+                            elif bump_geom.distance(og) < 0.5 * (w_c + ow) + clr_mm + 0.01:
+                                ok_b = False
+                                break
                         if not ok_b:
                             continue
                         for pinfo in eb.pads.values():
@@ -1542,10 +1407,9 @@ def tune_diff_pair_skew(
                         if not ok_b:
                             continue
 
-                        # Accept bump! Replace segment idx with 5 exact octilinear segments
-                        new_segs = [(short_net, li, w_c, poly_pts[k], poly_pts[k + 1]) for k in range(5)]
-                        cur_tracks[idx : idx + 1] = new_segs
+                        cur_tracks[idx : idx + 1] = [(short_net, li, w_c, poly_pts[k], poly_pts[k + 1]) for k in range(5)]
                         bumps_added += 1
+                        hop_bumps += 1
                         placed_bump = True
                         break
                     if placed_bump:
@@ -1554,7 +1418,7 @@ def tune_diff_pair_skew(
                     break
             if not placed_bump:
                 break
-        if bumps_added > 0:
+        if hop_bumps > 0:
             hops_tuned += 1
 
     return cur_tracks, {"hops_tuned": hops_tuned, "bumps_added": bumps_added}

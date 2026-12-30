@@ -17,6 +17,8 @@ from slime.config import resolve_route_lib
 
 HERE = Path(__file__).resolve().parent
 SRC_PATH = HERE / "kernel.c"
+PAIR_SRC_PATH = HERE / "pair_kernel.c"
+HDR_PATH = HERE / "kernel_internal.h"
 _INT16_MAX = 32767
 
 
@@ -77,9 +79,11 @@ def ensure_kernel_built(force: bool = False) -> Path:
     and automatically falls back to `$XDG_CACHE_HOME/slime/` when the package directory is read-only.
     """
     lib_path = resolve_route_lib()
+    src_deps = [p for p in (SRC_PATH, PAIR_SRC_PATH, HDR_PATH) if p.is_file()]
     needs_build = force or (not lib_path.is_file())
-    if not needs_build and SRC_PATH.is_file():
-        needs_build = lib_path.stat().st_mtime < SRC_PATH.stat().st_mtime
+    if not needs_build and src_deps:
+        lib_mtime = lib_path.stat().st_mtime
+        needs_build = any(lib_mtime < p.stat().st_mtime for p in src_deps)
     if not needs_build:
         return lib_path
 
@@ -96,7 +100,10 @@ def ensure_kernel_built(force: bool = False) -> Path:
     os.close(fd)
     tmp_path = Path(tmp_name)
     try:
-        cmd = [*cc, "-O3", "-Wall", "-Wextra", "-shared", "-fPIC", "-o", str(tmp_path), str(SRC_PATH), "-lm"]
+        c_files = [str(SRC_PATH)]
+        if PAIR_SRC_PATH.is_file():
+            c_files.append(str(PAIR_SRC_PATH))
+        cmd = [*cc, "-O3", "-Wall", "-Wextra", "-shared", "-fPIC", "-o", str(tmp_path), *c_files, "-lm"]
         proc = subprocess.run(cmd, capture_output=True, text=True)
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout or "").strip()
@@ -252,6 +259,14 @@ class KernelHandle:
         lib.rt_route_branch_ex.restype = ci
         lib.rt_route_plane_drop.argtypes = [vp, ci, ci, ci, cf, vp, cf, cf, vp, ci, vp, vp, vp, ci, vp]
         lib.rt_route_plane_drop.restype = ci
+        if hasattr(lib, "rt_route_pair_pose"):
+            lib.rt_route_pair_pose.argtypes = [
+                vp, ci, ci, ci, ci, ci,
+                vp, ci, vp, ci,
+                ci, cf, vp, cf, cf, cf, vp,
+                ci, ci, ci, vp, ci,
+            ]
+            lib.rt_route_pair_pose.restype = ci
 
         w_arr = np.ascontiguousarray(widths, dtype=np.int32)
         if not via_types and fixed_via_spans is None:
@@ -482,3 +497,83 @@ class KernelHandle:
         if r == 0:
             return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.int32), -1
         return self._out_n[:r].copy(), self._out_w[:r].copy(), int(out_via.value)
+
+    def route_pair_pose(
+        self,
+        p_net_id: int,
+        n_net_id: int,
+        w_idx: int,
+        half_off_um: int,
+        via_half_sep_um: int,
+        starts: Sequence[Tuple[int, int, int, int, int]],
+        targets: Sequence[Tuple[int, int, int, int, int]],
+        layer_mask: int,
+        present: float,
+        layer_costs: Sequence[float],
+        via_cost: float,
+        *,
+        twist_cost: float = 12.0,
+        turn_cost: float = 2.5,
+        guide_cost: Optional[np.ndarray] = None,
+        max_expansions: int = 250000,
+        pad_cells: int = 40,
+        goal_tol_cells: int = 1,
+        max_out: int = 16384,
+    ) -> Optional[np.ndarray]:
+        """Run coupled-pose differential-pair A* over `(layer, x, y, dir, hand)` in C.
+
+        Returns an `(M, 6)` int32 array `[li, x, y, dir, hand, move_kind]` ordered start -> goal,
+        or `None` if no legal path was found within `max_expansions`.
+        """
+        ptr = self._require_open()
+        if not hasattr(self._lib, "rt_route_pair_pose"):
+            raise RuntimeError("libslime_route.so was built without rt_route_pair_pose")
+        pnid = _require_int(p_net_id, "p_net_id")
+        nnid = _require_int(n_net_id, "n_net_id")
+        wi = _require_int(w_idx, "w_idx")
+        if wi < 0 or wi >= self.K:
+            raise ValueError(f"w_idx={wi} must be in [0, {self.K - 1}]")
+        if not starts or not targets:
+            return None
+        st_a = np.ascontiguousarray(starts, dtype=np.int32).reshape(-1, 5)
+        tg_a = np.ascontiguousarray(targets, dtype=np.int32).reshape(-1, 5)
+        lc_a = np.ascontiguousarray(layer_costs, dtype=np.float32).ravel()
+        if lc_a.size != self.L:
+            raise ValueError(f"layer_costs length ({lc_a.size}) != L ({self.L})")
+        gc_ptr = 0
+        gc_a = None
+        if guide_cost is not None:
+            gc_a = np.ascontiguousarray(guide_cost, dtype=np.float32).ravel()
+            if gc_a.size != self.M:
+                raise ValueError(f"guide_cost size ({gc_a.size}) != M ({self.M})")
+            gc_ptr = gc_a.ctypes.data
+        out_buf = np.empty((max_out, 6), dtype=np.int32)
+        r = int(self._lib.rt_route_pair_pose(
+            ptr,
+            pnid,
+            nnid,
+            wi,
+            int(half_off_um),
+            int(via_half_sep_um),
+            st_a.ctypes.data,
+            int(st_a.shape[0]),
+            tg_a.ctypes.data,
+            int(tg_a.shape[0]),
+            int(layer_mask),
+            ct.c_float(present),
+            lc_a.ctypes.data,
+            ct.c_float(via_cost),
+            ct.c_float(twist_cost),
+            ct.c_float(turn_cost),
+            gc_ptr,
+            int(max_expansions),
+            int(pad_cells),
+            int(goal_tol_cells),
+            out_buf.ctypes.data,
+            int(max_out),
+        ))
+        if r < 0:
+            raise RuntimeError(f"rt_route_pair_pose failed with error code {r}")
+        if r == 0:
+            return None
+        return out_buf[:r].copy()

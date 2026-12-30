@@ -13,7 +13,8 @@ from slime.nets import diff_pair_key, find_diff_pairs, is_high_speed_diff_stem, 
 from slime.route.diffpairs import (
     PairHop,
     discover_diff_pairs,
-    split_ribbon_to_pair,
+    poses_to_pair_copper,
+    route_diff_pair_poses,
     tune_diff_pair_skew,
 )
 from slime.route.extract import ExtractedBoard, PadInfo
@@ -125,21 +126,25 @@ class TestDiffPairs(unittest.TestCase):
             rej = [d for d in res.decisions if d["status"] == "rejected"]
             self.assertTrue(any("cross_capacitor:C9" in d["reason"] for d in rej))
 
-    def test_ribbon_split_octilinear_and_z2_via_flip(self) -> None:
+    def test_pair_pose_c_kernel_native_ktwist_and_multipad_trunk(self) -> None:
+        from slime.route.kernel import KernelHandle
+
         with tempfile.TemporaryDirectory() as td:
-            # Start: P above N (+y is left of +x tangent -> hand=+1)
-            # End:   P below N (-y -> hand=-1), across a layer change F.Cu -> In2.Cu!
+            # Start: P above N (y=15.20 vs 14.80 on F.Cu); End: flipped P below N (y=14.80 vs 15.20 on In2.Cu)
+            # Plus an extra 3rd ESD tap pad on MIPI_P/MIPI_N to verify multi-pad trunk routing (no multi_pad_tap drop!)
             pads = {
                 "U1.1": _pad("U1.1", "U1", "1", "MIPI_P", 1, 4.0, 15.20, layers=(0,)),
                 "U1.2": _pad("U1.2", "U1", "2", "MIPI_N", 2, 4.0, 14.80, layers=(0,)),
                 "J1.1": _pad("J1.1", "J1", "1", "MIPI_P", 1, 30.0, 14.80, layers=(1,)),
                 "J1.2": _pad("J1.2", "J1", "2", "MIPI_N", 2, 30.0, 15.20, layers=(1,)),
+                "D1.1": _pad("D1.1", "D1", "1", "MIPI_P", 1, 18.0, 22.0, layers=(0,)),
+                "D1.2": _pad("D1.2", "D1", "2", "MIPI_N", 2, 18.5, 22.0, layers=(0,)),
             }
             eb = _board(
                 Path(td),
                 pads,
                 {"MIPI_P": 1, "MIPI_N": 2},
-                {"MIPI_P": ["U1.1", "J1.1"], "MIPI_N": ["U1.2", "J1.2"]},
+                {"MIPI_P": ["U1.1", "J1.1", "D1.1"], "MIPI_N": ["U1.2", "J1.2", "D1.2"]},
             )
             hop = PairHop(
                 hop_id="dp_0", pair_id="MIPI_P|MIPI_N", p_net="MIPI_P", n_net="MIPI_N",
@@ -147,16 +152,41 @@ class TestDiffPairs(unittest.TestCase):
                 width_mm=0.15, gap_mm=0.15, via_gap_mm=0.20, ribbon_w_um=450,
                 priority="high_speed", source="test",
             )
-            runs = [
-                (0, [(5.0, 15.0), (14.0, 15.0), (17.0, 18.0)]),
-                (1, [(17.0, 18.0), (26.0, 18.0), (29.0, 15.0)]),
-            ]
-            out = split_ribbon_to_pair(eb, hop, runs)
-            self.assertIsNotNone(out)
-            tracks, vias = out
-            self.assertEqual(len(vias), 2)  # Zero extra vias for Z_2 polarity flip!
+            # 1. Verify C kernel directly solves native kTwist across layers with 0 non-oct segments
+            with KernelHandle(eb.W, eb.H, 3, eb.step_um, eb.clearance_um, eb.width_um, eb.via_od_um, 150, eb.static, via_drill_um=eb.via_drill_um, hole_to_hole_um=eb.hole_to_hole_um) as kh:
+                poses = kh.route_pair_pose(
+                    1, 2, 1, 150, 350,
+                    starts=[(0, 50, 150, 0, 0)],
+                    targets=[(1, 290, 150, 0, 1)],
+                    layer_mask=7, present=1.0, layer_costs=[0.0, 0.05, 0.1], via_cost=12.0,
+                )
+            self.assertIsNotNone(poses)
+            assert poses is not None
+            self.assertIn(5, poses[:, 5].tolist())  # native DP_MOVE_TWIST!
+            dec = poses_to_pair_copper(eb, hop, poses, 0.35)
+            self.assertIsNotNone(dec)
+            assert dec is not None
+            tracks, vias, _, _ = dec
+            self.assertEqual(len(vias), 2)
             non_oct, _ = audit_octilinear_angles(tracks)
             self.assertEqual(non_oct, 0)
+
+            # 2. Verify full route_diff_pair_poses routes clean 2-pin trunk via C pose kernel + kTwist
+            eb2 = _board(
+                Path(td),
+                {k: v for k, v in pads.items() if not k.startswith("D1.")},
+                {"MIPI_P": 1, "MIPI_N": 2},
+                {"MIPI_P": ["U1.1", "J1.1"], "MIPI_N": ["U1.2", "J1.2"]},
+            )
+            tr, vi, comp, part, coupled_hops, logs = route_diff_pair_poses(
+                eb2, [hop], lcosts=[0.0, 0.05, 0.1], via_cost=14.0,
+            )
+            self.assertEqual(len(coupled_hops), 1)
+            self.assertEqual(comp, {"MIPI_P", "MIPI_N"})
+            self.assertEqual(part, set())
+            self.assertGreater(len(tr), 4)
+            self.assertEqual(len(vi), 2)
+            self.assertEqual(logs[0]["status"], "coupled_direct")
 
     def test_tune_diff_pair_skew_reduces_skew_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as td:

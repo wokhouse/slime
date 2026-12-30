@@ -2930,8 +2930,8 @@ def route_board(
                     flush=True,
                 )
 
-        # Milestone 1A/1B: Discover verified differential pairs & feed into Ribbon-Physarum + Ribbon router
-        from slime.route.diffpairs import discover_diff_pairs, route_diff_pair_ribbons
+        # Milestone 1A/1B (P4 Slice 1): Discover verified diff pairs -> Ribbon-Physarum -> Coupled-Pose C Core
+        from slime.route.diffpairs import discover_diff_pairs, route_diff_pair_poses
         from slime.sexpr_io import load_kicad_pro_netclasses
 
         _pro_cls_specs, _, _ = load_kicad_pro_netclasses(pcb_path.with_suffix(".kicad_pro"))
@@ -2991,8 +2991,9 @@ def route_board(
             )
 
         coupled_dp_hops = []
+        partial_dp_nets: Set[str] = set()
         if dp_hops_all and eff_cfg.auto_config:
-            dp_tr, dp_v, dp_nets, coupled_dp_hops, dp_logs = route_diff_pair_ribbons(
+            dp_tr, dp_v, dp_complete_nets, partial_dp_nets, coupled_dp_hops, dp_logs = route_diff_pair_poses(
                 eb,
                 dp_hops_all,
                 lcosts=default_layer_costs(L, eff_cfg),
@@ -3006,10 +3007,13 @@ def route_board(
             if dp_tr or dp_v:
                 preseeded_tracks.extend(dp_tr)
                 preseeded_vias.extend(dp_v)
-                preseeded_net_names.update(dp_nets)
+                preseeded_net_names.update(dp_complete_nets)
                 stamp_copper_into_static(eb, eb.static, dp_tr, dp_v, cushion_mm=0.004)
+            n_dir = sum(1 for lg in dp_logs if lg.get("status") == "coupled_direct")
+            n_hyb = sum(1 for lg in dp_logs if lg.get("status") == "coupled_hybrid")
             print(
-                f"[route] diff-pairs: discovered={len(dp_hops_all)} coupled={len(coupled_dp_hops)} "
+                f"[route] diff-pairs (pose-C): discovered={len(dp_hops_all)} coupled={len(coupled_dp_hops)} "
+                f"(direct={n_dir} hybrid={n_hyb} multi_pad={len(partial_dp_nets)//2}) "
                 f"demoted={len(dp_hops_all) - len(coupled_dp_hops)} segs={len(dp_tr)} vias={len(dp_v)}",
                 file=sys.stderr,
                 flush=True,
@@ -3020,6 +3024,7 @@ def route_board(
             set(eb.pour_nets)
             | set(eb.plane_nets.keys())
             | set(preseeded_net_names)
+            | set(partial_dp_nets)
             | set(preserved.nets)
             | (known_nets - eligible_nets)
         )
