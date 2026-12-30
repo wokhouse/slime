@@ -12,7 +12,7 @@ from unittest.mock import patch
 import shapely as sh
 
 from slime import engine as rf
-from slime.model import BranchSpec, DetourResult
+from slime.detour import BranchSpec, DetourResult
 from slime.model import (
     BoardSpec,
     MovingRuleSpec,

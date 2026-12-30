@@ -60,7 +60,7 @@ class NeonUpgradesUnitTests(unittest.TestCase):
 
         # Verify radial_rim expands unconstrained rotatable parts' allowed_angles so verify_hard_geometry passes
         from slime.engine import SlimeConfig
-        from slime.test_onion import make_two_onion_board
+        from slime.test_fixtures import make_two_onion_board
 
         spec = make_two_onion_board()
         changed, cfg, _ = apply_overrides(

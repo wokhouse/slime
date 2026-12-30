@@ -65,6 +65,7 @@ class SlimeConfig:
     remote_url: str | None = None
     verify: bool = False
     compute_metrics: bool = True
+    physarum_feedback_epochs: int = 1
 
 
 def _polygons(g):

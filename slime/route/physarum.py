@@ -10,7 +10,7 @@ import logging
 import math
 import struct
 import time
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 import numpy as np
 import scipy.sparse as sp
@@ -371,7 +371,11 @@ def _solve_physarum_scipy(
         w = D / elen
         deg = np.bincount(eu, weights=w, minlength=n_nodes) + np.bincount(ev, weights=w, minlength=n_nodes) + pin_diag
         L_mat = sp.csc_matrix((np.concatenate([-w, -w, deg]), (rows_sp, cols_sp)), shape=(n_nodes, n_nodes))
-        P = spla.splu(L_mat).solve(S)
+        P = spla.splu(
+            L_mat,
+            permc_spec="MMD_AT_PLUS_A",
+            options={"SymmetricMode": True, "DiagPivotThresh": 0.0},
+        ).solve(S)
         Q_comm = w[:, None] * (P[eu, :] - P[ev, :])
         Q_mag = np.sqrt(np.sum(Q_comm * Q_comm, axis=1))
         ratio = Q_mag / ecap
@@ -543,3 +547,161 @@ def solve_physarum_2layer(
         runtime_ms=elapsed_ms, n_nodes=n_nodes, backend="scipy",
         fallback_reason=fallback_reason,
     )
+
+
+def solve_physarum_for_board_spec(
+    spec,
+    poses: Mapping[str, object],
+    *,
+    pitch_mm: float = 0.85,
+    n_iters: int = 14,
+    gamma: float = 1.24,
+    dt: float = 0.45,
+    via_len_mm: float = 2.8,
+    remote_url: Optional[str] = None,
+) -> Tuple[PhysarumGuide, Dict[str, float]]:
+    """Run 2-layer multi-commodity Physarum directly on a placed BoardSpec (no pcbnew needed).
+
+    Returns `(PhysarumGuide, foreign_congestion_by_part)` for placement-routing feedback.
+    """
+    from slime.model import NM, part_court_at, part_pad_xy_at
+
+    t0 = time.perf_counter()
+    xmin_nm, ymin_nm, xmax_nm, ymax_nm = spec.edge_poly.bounds
+    bx0 = xmin_nm / NM - 1.5
+    by0 = ymin_nm / NM - 1.5
+    bx1 = xmax_nm / NM + 1.5
+    by1 = ymax_nm / NM + 1.5
+    nx = max(12, math.ceil((bx1 - bx0) / pitch_mm))
+    ny = max(12, math.ceil((by1 - by0) / pitch_mm))
+    n_layers = 2
+
+    xs = bx0 + (np.arange(nx, dtype=np.float64) + 0.5) * pitch_mm
+    ys = by0 + (np.arange(ny, dtype=np.float64) + 0.5) * pitch_mm
+    gx_nm, gy_nm = np.meshgrid(xs * NM, ys * NM)
+
+    edge_inner = spec.edge_poly.buffer(-0.20 * NM)
+    if edge_inner.is_empty:
+        edge_inner = spec.edge_poly
+    valid_2d = sh.intersects_xy(edge_inner, gx_nm, gy_nm)
+    for obs in spec.obstacles:
+        if obs.kind in ("rule", "drill"):
+            g = obs.poly.buffer(0.18 * NM) if obs.kind == "drill" else obs.poly
+            valid_2d &= ~sh.intersects_xy(g, gx_nm, gy_nm)
+    valid = np.broadcast_to(valid_2d[None, :, :], (n_layers, ny, nx)).copy()
+
+    resist = np.ones((n_layers, ny, nx), dtype=np.float32)
+    resist[1] = 1.28
+    for ref, part in spec.parts.items():
+        if ref.startswith("OPP_") or ref not in poses or len(part.pads) < 6 or ref.startswith("J"):
+            continue
+        court = part_court_at(part, poses[ref])
+        if not court.is_empty:
+            resist[0, sh.intersects_xy(court, gx_nm, gy_nm)] = 3.2
+
+    pad_xy_mm: Dict[Tuple[str, str], Tuple[float, float]] = {}
+    for ref, part in spec.parts.items():
+        if ref not in poses:
+            continue
+        for pd in part.pads:
+            px_nm, py_nm = part_pad_xy_at(part, pd, poses[ref])
+            pad_xy_mm[(ref, pd.num)] = (px_nm / NM, py_nm / NM)
+
+    net_names: List[str] = []
+    src_list: List[np.ndarray] = []
+    for net in spec.nets:
+        if net.name == "GND" or len(net.pins) < 2:
+            continue
+        pts = [(r, pnum, pad_xy_mm[(r, pnum)]) for r, pnum in net.pins if (r, pnum) in pad_xy_mm]
+        if len(pts) < 2:
+            continue
+        amp = 0.50 if net.tier == 1 else (0.14 if net.tier == 2 else 0.06)
+        src_idx = min(range(len(pts)), key=lambda i: (0 if pts[i][0].startswith("J") else (1 if pts[i][0].startswith("U") else 2), pts[i][0]))
+        s_grid = np.zeros((n_layers, ny, nx), dtype=np.float32)
+        s_pts = [pts[i] for i in range(len(pts)) if i != src_idx]
+        weights = [8.0 if p[0].startswith(("U", "J", "D")) else 1.0 for p in s_pts]
+        wsum = sum(weights) or 1.0
+
+        def _cell(xy: Tuple[float, float]) -> Tuple[int, int]:
+            ix = max(0, min(nx - 1, int((xy[0] - bx0) / pitch_mm)))
+            iy = max(0, min(ny - 1, int((xy[1] - by0) / pitch_mm)))
+            if not valid_2d[iy, ix]:
+                best_d = 1e18
+                bi, bj = ix, iy
+                for dj in range(-2, 3):
+                    for di in range(-2, 3):
+                        jj, ii = iy + dj, ix + di
+                        if 0 <= jj < ny and 0 <= ii < nx and valid_2d[jj, ii]:
+                            d = dj * dj + di * di
+                            if d < best_d:
+                                best_d, bi, bj = d, ii, jj
+                return bi, bj
+            return ix, iy
+
+        sx, sy = _cell(pts[src_idx][2])
+        s_grid[0, sy, sx] += amp
+        for (r, _pn, xy), w_i in zip(s_pts, weights):
+            tx, ty = _cell(xy)
+            s_grid[0, ty, tx] -= amp * (w_i / wsum)
+        if np.count_nonzero(s_grid) < 2:
+            continue
+        net_names.append(net.name)
+        src_list.append(s_grid)
+
+    K = len(src_list)
+    if K == 0:
+        guide = PhysarumGuide(
+            x0_mm=bx0, y0_mm=by0, pitch_mm=pitch_mm, nx=nx, ny=ny, n_layers=n_layers,
+            total_vein=np.zeros((n_layers, ny, nx), dtype=np.float32),
+            net_flow={}, runtime_ms=(time.perf_counter() - t0) * 1000.0, n_nodes=int(valid.sum()), backend="empty",
+        )
+        return guide, {}
+
+    sources = np.stack(src_list, axis=0)
+    n_nodes = int(valid.sum())
+    url = resolve_remote_url(remote_url)
+    total_2l, flows_2l, backend = None, None, "scipy"
+    if url and url.lower() not in ("off", "0"):
+        try:
+            req = encode_physarum_request(nx, ny, n_layers, pitch_mm, n_iters, gamma, dt, via_len_mm, valid, resist, sources)
+            with RemoteSolverClient(url, connect_timeout=0.35, timeout=30.0) as client:
+                raw = client.physarum_binary(req)
+            total_2l, flows_2l, _ = decode_physarum_response(raw, nx, ny, n_layers, K)
+            backend = "cuda"
+        except Exception:
+            total_2l = None
+    if total_2l is None or flows_2l is None:
+        total_2l, flows_2l, n_nodes = _solve_physarum_scipy(
+            nx, ny, n_layers, pitch_mm, n_iters, gamma, dt, via_len_mm, valid, resist, sources
+        )
+
+    guide = PhysarumGuide(
+        x0_mm=bx0, y0_mm=by0, pitch_mm=pitch_mm, nx=nx, ny=ny, n_layers=n_layers,
+        total_vein=total_2l,
+        net_flow={nn: flows_2l[i] for i, nn in enumerate(net_names)},
+        runtime_ms=(time.perf_counter() - t0) * 1000.0, n_nodes=n_nodes, backend=backend,
+    )
+
+    part_nets: Dict[str, Set[str]] = {}
+    for net in spec.nets:
+        for r, _pn in net.pins:
+            part_nets.setdefault(r, set()).add(net.name)
+
+    congestion_by_part: Dict[str, float] = {}
+    vein_2d = total_2l.sum(axis=0)
+    for ref, part in spec.parts.items():
+        if part.fixed or ref.startswith("OPP_") or ref not in poses:
+            continue
+        halo = part_court_at(part, poses[ref]).buffer(0.5 * NM)
+        mask = sh.intersects_xy(halo, gx_nm, gy_nm)
+        if not np.any(mask):
+            congestion_by_part[ref] = 0.0
+            continue
+        own_2d = np.zeros_like(vein_2d)
+        for nn in part_nets.get(ref, ()):
+            if nn in guide.net_flow:
+                own_2d += guide.net_flow[nn].sum(axis=0)
+        foreign = np.maximum(0.0, vein_2d - own_2d)
+        congestion_by_part[ref] = float(np.mean(foreign[mask]))
+
+    return guide, congestion_by_part
