@@ -80,8 +80,18 @@ _FAST_SIGNAL_RE = re.compile(
 
 _DIFF_SIGN_RE = re.compile(r"^(.+?)([+-])$")
 _DIFF_PN_RE = re.compile(r"^(.+?)[_-]([PN])$", re.IGNORECASE)
+_DIFF_TC_RE = re.compile(r"^(.+?)[_-]([TC])$", re.IGNORECASE)
 _DIFF_DPDM_RE = re.compile(r"^((?:.*[_-])?)(D)([PMN])$", re.IGNORECASE)
 _DIFF_CAN_RE = re.compile(r"^((?:.*[_-])?CAN\d*)[_-]?([HL])$", re.IGNORECASE)
+_NON_DIFF_STEM_RE = re.compile(
+    r"(?:^|[_-])(?:VSENSE|ISENSE|CSENSE|SENSE|XTAL|OSC|XIN|XOUT|VREF|REF|VBAT|BATT|BAT|VIN|VLED|VBUS|FB|SHUNT|LED|SPK|MIC|BEEP|PIEZO)(?:$|[_-])"
+    r"|^(?:V|PWR|BAT|BATT|REF|XTAL|OSC|FB|LED)$",
+    re.IGNORECASE,
+)
+_HS_DIFF_STEM_RE = re.compile(
+    r"(?:USB|MIPI|CSI|DSI|DPHY|HDMI|TMDS|PCIE|PET|PER|LVDS|ETH|MDI|DDR|DQS|CK|CLK|GMSL|SERDES|SATA|SGMII|GPDI|FPD|REFCLK|TX|RX|DP\d|DATA)",
+    re.IGNORECASE,
+)
 
 _REF_PREFIX_RE = re.compile(r"^([A-Za-z]+)")
 _MOUNTING_PREFIXES = frozenset({"H", "MH", "TP", "FID", "MP", "NT"})
@@ -94,8 +104,14 @@ _NET_AUTO_RE = re.compile(r"^Net-\([^-()]+-(.+)\)$")
 _OVERBAR_RE = re.compile(r"^~\{(.+)\}$")
 
 
+def ref_prefix(ref: str) -> str:
+    """Return uppercase alphabetic reference designator prefix (`'C102'` -> `'C'`, `'FB3'` -> `'FB'`)."""
+    m = _REF_PREFIX_RE.match((ref or "").strip())
+    return m.group(1).upper() if m else ""
+
+
 def signal_basename(name: str) -> str:
-    """Strip KiCad hierarchical sheet prefixes (`/sheet/sub/SIG` -> `SIG`), `Net-(REF-PIN)`, and `~{...}`."""
+    """Strip KiCad hierarchical sheet prefixes (`/sheet/sub/SIG` -> `SIG`), `Net-(REF-PIN)`, `{slash}` lists, and `~{...}`."""
     raw = (name or "").strip()
     if not raw:
         return ""
@@ -106,6 +122,10 @@ def signal_basename(name: str) -> str:
     m = _NET_AUTO_RE.match(raw)
     if m:
         raw = m.group(1).strip()
+    if "{slash}" in raw:
+        tail_s = raw.rsplit("{slash}", 1)[-1].strip()
+        if tail_s:
+            raw = tail_s
     mo = _OVERBAR_RE.match(raw)
     if mo:
         raw = mo.group(1).strip()
@@ -129,46 +149,68 @@ def is_power_net(name: str) -> bool:
     return bool(base and _POWER_RE.search(base))
 
 
-def diff_pair_base(name: str) -> tuple[str, str] | None:
-    """Return `(base_name, polarity)` (`'+'` or `'-'`) if `name` has KiCad differential-pair naming."""
+def diff_pair_key(name: str, *, allow_non_hs_stems: bool = False) -> tuple[str, str, str] | None:
+    """Return `(base_name, polarity, suffix_style)` if `name` matches a KiCad diff-pair suffix.
+
+    Preserves `suffix_style` (`sign`, `pn`, `tc`, `dpdm`, `can`) so `CLK+` never cross-pairs with `CLK_N`,
+    and rejects known non-differential stems (`VSENSE`, `XTAL`, `REFP/N`, `VBAT`, etc.) unless opted out.
+    """
     base = signal_basename(name)
     if not base or is_ground_net(base) or is_power_net(base):
         return None
     m = _DIFF_SIGN_RE.match(base)
     if m:
         stem = m.group(1).rstrip("_-")
-        if stem and stem.upper() not in ("V", "PWR", "BAT", "BATT"):
-            return (stem.upper(), m.group(2))
+        if stem and (allow_non_hs_stems or not _NON_DIFF_STEM_RE.search(stem)):
+            return (stem.upper(), m.group(2), "sign")
     m = _DIFF_PN_RE.match(base)
     if m:
         stem = m.group(1).rstrip("_-")
-        if stem:
-            return (stem.upper(), "+" if m.group(2).upper() == "P" else "-")
+        if stem and (allow_non_hs_stems or not _NON_DIFF_STEM_RE.search(stem)):
+            return (stem.upper(), "+" if m.group(2).upper() == "P" else "-", "pn")
+    m = _DIFF_TC_RE.match(base)
+    if m:
+        stem = m.group(1).rstrip("_-")
+        if stem and (allow_non_hs_stems or not _NON_DIFF_STEM_RE.search(stem)):
+            return (stem.upper(), "+" if m.group(2).upper() == "T" else "-", "tc")
     m = _DIFF_DPDM_RE.match(base)
     if m:
         stem = f"{m.group(1)}{m.group(2)}".rstrip("_-")
-        return (stem.upper(), "+" if m.group(3).upper() == "P" else "-")
+        if stem and (allow_non_hs_stems or not _NON_DIFF_STEM_RE.search(stem)):
+            return (stem.upper(), "+" if m.group(3).upper() == "P" else "-", "dpdm")
     m = _DIFF_CAN_RE.match(base)
     if m:
-        return (m.group(1).upper(), "+" if m.group(2).upper() == "H" else "-")
+        return (m.group(1).upper(), "+" if m.group(2).upper() == "H" else "-", "can")
     return None
 
 
+def diff_pair_base(name: str) -> tuple[str, str] | None:
+    """Return `(base_name, polarity)` (`'+'` or `'-'`) if `name` has KiCad differential-pair naming."""
+    parsed = diff_pair_key(name)
+    return None if parsed is None else (parsed[0], parsed[1])
+
+
+def is_high_speed_diff_stem(base_or_net: str) -> bool:
+    """Return True if a differential pair stem belongs to a high-speed protocol family (USB/MIPI/HDMI/PCIe/LVDS/DDR/Eth)."""
+    base = signal_basename(base_or_net)
+    return bool(base and _HS_DIFF_STEM_RE.search(base))
+
+
 def is_diff_pair_net(name: str) -> bool:
-    """Return True if `name` matches a KiCad differential-pair polarity suffix (`+/-`, `_P/_N`, `DP/DM`, `CAN_H/L`)."""
-    return diff_pair_base(name) is not None
+    """Return True if `name` matches a KiCad differential-pair polarity suffix (`+/-`, `_P/_N`, `_T/_C`, `DP/DM`, `CAN_H/L`)."""
+    return diff_pair_key(name) is not None
 
 
-def find_diff_pairs(net_names: Sequence[str]) -> list[tuple[str, str]]:
-    """Pair complementary `(+ , -)` differential nets within the same hierarchical sheet prefix."""
-    buckets: dict[tuple[str, str], dict[str, str]] = {}
+def find_diff_pairs(net_names: Sequence[str], *, allow_non_hs_stems: bool = False) -> list[tuple[str, str]]:
+    """Pair complementary `(+ , -)` differential nets within the same sheet prefix and suffix style."""
+    buckets: dict[tuple[str, str, str], dict[str, str]] = {}
     for raw in net_names:
-        parsed = diff_pair_base(raw)
+        parsed = diff_pair_key(raw, allow_non_hs_stems=allow_non_hs_stems)
         if parsed is None:
             continue
-        base, pol = parsed
+        base, pol, style = parsed
         sheet = raw.rsplit("/", 1)[0] if "/" in raw else ""
-        key = (sheet, base)
+        key = (sheet, style, base)
         buckets.setdefault(key, {}).setdefault(pol, raw)
     pairs: list[tuple[str, str]] = []
     for _key, pols in sorted(buckets.items()):

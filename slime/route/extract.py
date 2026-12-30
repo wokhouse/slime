@@ -763,7 +763,7 @@ def extract_board(
     edge_clr_um = max(edge_clr_um, dru.edge_clearance_um)
 
     if width_um is None:
-        base_ladder = [160, 180, 210, 280, 450] if copper_count <= 2 else [120, 210, 300, 450, 700]
+        base_ladder = [160, 180, 210, 280, 450] if copper_count <= 2 else [120, 210, 300, 380, 450, 520, 700]
         raw_widths = list(base_ladder) + [int(w) for w in extra_widths_um if int(w) > 0]
         width_um = sorted({max(min_track_um, w) for w in raw_widths})
     else:
@@ -884,6 +884,7 @@ def extract_board(
     # Extract all pads, holes, rule areas, footprint bodies, and silk/paste exclusions
     pads: Dict[str, PadInfo] = {}
     net_pads: Dict[str, List[str]] = defaultdict(list)
+    holes_tagged: List[Tuple[int, sh.Geometry]] = []
     holes: List[sh.Geometry] = []
     slot_holes: List[sh.Geometry] = []
     via_exclude_paste: List[sh.Geometry] = []
@@ -954,6 +955,7 @@ def extract_board(
                     if is_pth:
                         slot_holes.append(drill_poly)
                 holes.append(drill_poly)
+                holes_tagged.append((nid if (is_pth and nid > 0) else -1, drill_poly))
 
             # Exclude vias from solder paste openings (prevents via-in-pad paste wicking),
             # EXCEPT large exposed thermal pads (area >= 2.0 mm^2 on GND/plane nets).
@@ -1208,8 +1210,8 @@ def extract_board(
             (p.net_id, p.cu_polys[li], max(clr_mm, p.clearance_mm))
             for p in pads.values() if li in p.cu_polys
         ]
-        for hg in holes:
-            items_li.append((-1, hg, hole_clr_mm))
+        for h_nid, hg in holes_tagged:
+            items_li.append((h_nid, hg, hole_clr_mm))
         if route_layers[li].startswith("In") and slot_holes and slot_clr_mm > hole_clr_mm:
             for sg in slot_holes:
                 items_li.append((-1, sg, slot_clr_mm))
@@ -1220,6 +1222,7 @@ def extract_board(
 
     stub_hw = (width_um[0] / 1000.0) / 2.0
     stub_board_inset = board_poly.buffer(-(edge_clr_mm + stub_hw + 0.004))
+    board_boundary = board_poly.boundary
     sh.prepare(stub_board_inset)
 
     def stub_is_clean(
@@ -1237,7 +1240,16 @@ def extract_board(
         if ext_seg.is_empty:
             return True
         if not stub_board_inset.covers(ext_seg):
-            return False
+            # Allow edge-mounted pads/shields whose own rim sits inside edge_clr_mm to escape
+            # monotonically inward into stub_board_inset without dipping closer to the edge.
+            pt1 = sh.Point(p1)
+            if not (stub_board_inset.covers(pt1) and board_poly.covers(ext_seg)):
+                return False
+            d0 = float(sh.Point(p0).distance(board_boundary))
+            d1 = float(pt1.distance(board_boundary))
+            d_min = float(ext_seg.distance(board_boundary))
+            if d1 < d0 + 0.02 or d_min < max(0.05, d0 - 0.02):
+                return False
         items_li, tree_li, max_oclr = pad_trees[li]
         if tree_li is not None:
             q_dist = max(max_oclr, p_clr_mm) + stub_hw + DEFAULT_MARGINS.stub_probe_cushion_mm + 0.01
@@ -1326,7 +1338,7 @@ def extract_board(
                 fcx, fcy = fp_centers.get(pinfo.ref, (px, py))
                 base_ang = math.atan2(py - fcy, px - fcx) if math.hypot(px - fcx, py - fcy) > 0.05 else 0.0
                 angles = [base_ang + k_a * (math.pi / 8.0) for k_a in (0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6, 7, -7, 8)]
-                for dist_mm in (0.28, 0.40, 0.55, 0.70, 0.85, 1.05, 1.30, 1.60, 2.00):
+                for dist_mm in (0.28, 0.40, 0.55, 0.70, 0.85, 1.05, 1.30, 1.60, 2.00, 2.60, 3.20, 4.00):
                     for ang in angles:
                         tx_mm = px + dist_mm * math.cos(ang)
                         ty_mm = py + dist_mm * math.sin(ang)
@@ -1354,6 +1366,54 @@ def extract_board(
                         found_pt = (li * N + iy * W + ix, [(px, py), (nx_mm, ny_mm)])
                         found_xy = (ix, iy)
                         break
+                    if found_pt is not None:
+                        break
+
+            # 2b. 2-leg 45-degree dog-bone fan-out for dense BGA/QFN/edge-connector rows
+            # where every straight ray from (px, py) clips an adjacent pad or mounting hole.
+            if found_pt is None:
+                fcx, fcy = fp_centers.get(pinfo.ref, (px, py))
+                base_ang = math.atan2(py - fcy, px - fcx) if math.hypot(px - fcx, py - fcy) > 0.05 else 0.0
+                leg1_angles = [base_ang + k_a * (math.pi / 4.0) for k_a in (0, 1, -1, 2, -2, 3, -3, 4)]
+                for d1_mm in (0.35, 0.55, 0.85, 1.25):
+                    for a1 in leg1_angles:
+                        mx_mm = px + d1_mm * math.cos(a1)
+                        my_mm = py + d1_mm * math.sin(a1)
+                        if not stub_is_clean(li, nid, (px, py), (mx_mm, my_mm), pinfo.clearance_mm, pinfo.cu_polys.get(li)):
+                            continue
+                        for d2_mm in (0.45, 0.80, 1.30, 2.00):
+                            for da in (math.pi / 4.0, -math.pi / 4.0, math.pi / 2.0, -math.pi / 2.0):
+                                a2 = a1 + da
+                                tx_mm = mx_mm + d2_mm * math.cos(a2)
+                                ty_mm = my_mm + d2_mm * math.sin(a2)
+                                ix = int(math.floor((tx_mm - x0_mm) / step_mm + 0.5))
+                                iy = int(math.floor((ty_mm - y0_mm) / step_mm + 0.5))
+                                if not (1 <= ix < W - 1 and 1 <= iy < H - 1):
+                                    continue
+                                if _clashes_assigned_pin(li, ix, iy, nid):
+                                    continue
+                                if not is_open_component(li, ix, iy, nid):
+                                    continue
+                                nx_mm = x0_mm + ix * step_mm
+                                ny_mm = y0_mm + iy * step_mm
+                                if not stub_is_clean(li, nid, (mx_mm, my_mm), (nx_mm, ny_mm), pinfo.clearance_mm, None):
+                                    continue
+                                stub_line = sh.LineString([(px, py), (mx_mm, my_mm), (nx_mm, ny_mm)])
+                                stub_clr = max(clr_mm, pinfo.clearance_mm)
+                                stub_radii_w = [stub_clr + hw + grid_pad_mm for hw in half_widths_mm]
+                                _stamp_geom_multiradius_owner(
+                                    static, li, stub_line, nid, stub_radii_w, None,
+                                    x0_mm, y0_mm, step_mm, W, H,
+                                )
+                                if static[0, li, iy, ix] == 0:
+                                    static[0, li, iy, ix] = nid
+                                found_pt = (li * N + iy * W + ix, [(px, py), (mx_mm, my_mm), (nx_mm, ny_mm)])
+                                found_xy = (ix, iy)
+                                break
+                            if found_pt is not None:
+                                break
+                        if found_pt is not None:
+                            break
                     if found_pt is not None:
                         break
 

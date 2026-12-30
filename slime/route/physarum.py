@@ -456,15 +456,42 @@ def infer_board_net_currents(
     eb: ExtractedBoard,
     *,
     eligible_nets: Optional[Set[str]] = None,
+    diff_pair_hops: Sequence[Any] = (),
 ) -> Dict[str, List[Tuple[str, float]]]:
-    """Infer signed Kirchhoff current injections (Amps, balanced per net) for all multi-pad non-plane nets."""
+    """Infer signed Kirchhoff current injections (Amps, balanced per net) for all multi-pad non-plane nets.
+
+    When `diff_pair_hops` is provided (Strategy A — Ribbon-Commodity Physarum), each active pair
+    `(p_net, n_net)` is collapsed into a single width-weighted ribbon commodity `hop.pair_id` so the
+    Hill saturation denominator carves a wider arterial corridor while eliminating P/N mutual repulsion.
+    """
     out: Dict[str, List[Tuple[str, float]]] = {}
     skip = set(eb.plane_nets.keys())
+    collapsed_nets: Set[str] = set()
+
+    min_w_mm = eb.width_um[0] / 1000.0
+    clr_mm = eb.clearance_um / 1000.0
+    for hop in diff_pair_hops:
+        if eligible_nets is not None and (hop.p_net not in eligible_nets or hop.n_net not in eligible_nets):
+            continue
+        if hop.p_net in skip or hop.n_net in skip:
+            continue
+        if not all(pk in eb.pads for pk in (hop.p_pad_a, hop.n_pad_a, hop.p_pad_b, hop.n_pad_b)):
+            continue
+        scale = (2.0 * hop.width_mm + hop.gap_mm + clr_mm) / max(0.15, min_w_mm + clr_mm)
+        i_pair = min(0.42, max(0.18, 0.14 * scale))
+        out[hop.pair_id] = [
+            (hop.p_pad_a, +0.5 * i_pair),
+            (hop.n_pad_a, +0.5 * i_pair),
+            (hop.p_pad_b, -0.5 * i_pair),
+            (hop.n_pad_b, -0.5 * i_pair),
+        ]
+        collapsed_nets.add(hop.p_net)
+        collapsed_nets.add(hop.n_net)
 
     for net_name, pks_all in sorted(eb.net_pads.items()):
         if eligible_nets is not None and net_name not in eligible_nets:
             continue
-        if net_name in skip or is_ground_net(net_name) or net_name.startswith("unconnected-"):
+        if net_name in skip or net_name in collapsed_nets or is_ground_net(net_name) or net_name.startswith("unconnected-"):
             continue
         pks = [pk for pk in pks_all if pk in eb.pin_nodes]
         if len(pks) < 2:
@@ -780,9 +807,12 @@ def _solve_physarum_scipy(
         f_q = (Q_mag ** gamma) / (1.0 + PHYSARUM.saturation_k * (ratio ** gamma))
         D = np.clip((1.0 - dt) * D + dt * f_q, PHYSARUM.conductance_min, PHYSARUM.conductance_max)
 
+    # Aggregate total flux in Q-space (matching per-net flows_norm) so total_vein - net_flow[k] compares apples to apples
+    q_tot_edge = np.sqrt(np.sum(Q_comm * Q_comm, axis=1)) if len(eu) > 0 else np.zeros(0, dtype=np.float64)
     nv = np.zeros(n_nodes, dtype=np.float64)
-    np.add.at(nv, eu, D)
-    np.add.at(nv, ev, D)
+    if len(eu) > 0:
+        np.add.at(nv, eu, 0.5 * q_tot_edge)
+        np.add.at(nv, ev, 0.5 * q_tot_edge)
     tot_g = np.zeros(n_layers * layer_size, dtype=np.float64)
     tot_g[active_cells] = nv
     tot_2l = tot_g.reshape((n_layers, ny, nx))
@@ -827,6 +857,19 @@ def _mark_geom_bbox(
     mask[iy0:iy1, ix0:ix1] |= sh.intersects_xy(geom, gx_s, gy_s)
 
 
+def _alias_ribbon_flows(
+    net_flow: Dict[str, np.ndarray],
+    diff_pair_hops: Sequence[Any],
+) -> Dict[str, np.ndarray]:
+    """Alias each diff-pair's `(p_net, n_net)` onto its shared ribbon flow array."""
+    for hop in diff_pair_hops:
+        arr = net_flow.get(hop.pair_id)
+        if arr is not None:
+            net_flow.setdefault(hop.p_net, arr)
+            net_flow.setdefault(hop.n_net, arr)
+    return net_flow
+
+
 def solve_physarum_2layer(
     eb: ExtractedBoard,
     *,
@@ -841,6 +884,7 @@ def solve_physarum_2layer(
     via_len_mm: float = DEFAULT_VIA_MM,
     remote_url: Optional[str] = None,
     eligible_nets: Optional[Set[str]] = None,
+    diff_pair_hops: Sequence[Any] = (),
 ) -> PhysarumGuide:
     """Solve 2-layer multi-commodity Physarum global corridors for a KiCad board.
 
@@ -853,7 +897,7 @@ def solve_physarum_2layer(
     currents = (
         net_currents
         if net_currents is not None
-        else infer_board_net_currents(eb, eligible_nets=eligible_nets)
+        else infer_board_net_currents(eb, eligible_nets=eligible_nets, diff_pair_hops=diff_pair_hops)
     )
     net_names = sorted(k for k, v in currents.items() if len(v) >= 2)
     K = len(net_names)
@@ -931,7 +975,7 @@ def solve_physarum_2layer(
             return PhysarumGuide(
                 x0_mm=bx0, y0_mm=by0, pitch_mm=pitch_mm, nx=nx, ny=ny, n_layers=n_layers,
                 total_vein=total_2l,
-                net_flow={nn: flows_2l[i] for i, nn in enumerate(net_names)},
+                net_flow=_alias_ribbon_flows({nn: flows_2l[i] for i, nn in enumerate(net_names)}, diff_pair_hops),
                 runtime_ms=elapsed_ms, n_nodes=n_nodes, backend="cuda",
                 fallback_reason=None,
             )
@@ -946,7 +990,7 @@ def solve_physarum_2layer(
     return PhysarumGuide(
         x0_mm=bx0, y0_mm=by0, pitch_mm=pitch_mm, nx=nx, ny=ny, n_layers=n_layers,
         total_vein=total_2l,
-        net_flow={nn: flows_2l[i] for i, nn in enumerate(net_names)},
+        net_flow=_alias_ribbon_flows({nn: flows_2l[i] for i, nn in enumerate(net_names)}, diff_pair_hops),
         runtime_ms=elapsed_ms, n_nodes=n_nodes, backend="scipy",
         fallback_reason=fallback_reason,
     )
@@ -1862,11 +1906,15 @@ def _solve_physarum_nlayer_scipy(
 
     # Extract total_vein (from updated conductances) and per-net flows (from final Kirchhoff Q_comm)
     nv = np.zeros(n_cell_nodes, dtype=np.float64)
+    # Aggregate total flux in Q-space (matching per-net flows_norm) so total_vein - net_flow[k] compares apples to apples
+    nv = np.zeros(n_cell_nodes, dtype=np.float64)
     if n_lat > 0:
-        np.add.at(nv, lat_u, D_lat)
-        np.add.at(nv, lat_v, D_lat)
+        q_lat_tot = np.sqrt(np.sum(Q_lat_comm * Q_lat_comm, axis=1))
+        np.add.at(nv, lat_u, 0.5 * q_lat_tot)
+        np.add.at(nv, lat_v, 0.5 * q_lat_tot)
     if len(spoke_u) > 0:
-        np.add.at(nv, spoke_u, D_via[spoke_hub])
+        q_sp_tot = np.sqrt(np.sum(Q_spoke_comm * Q_spoke_comm, axis=1))
+        np.add.at(nv, spoke_u, 0.5 * q_sp_tot)
 
     tot_g = np.zeros(nl * layer_size, dtype=np.float64)
     tot_g[active_cells] = nv
@@ -1952,6 +2000,7 @@ def solve_physarum_nlayer(
     fp16_bbox: bool = True,
     remote_url: Optional[str] = None,
     eligible_nets: Optional[Set[str]] = None,
+    diff_pair_hops: Sequence[Any] = (),
 ) -> PhysarumGuide:
     """Solve true L-layer multi-commodity Physarum (PH02/PHR2) for an `ExtractedBoard`.
 
@@ -1976,7 +2025,7 @@ def solve_physarum_nlayer(
     currents = (
         net_currents
         if net_currents is not None
-        else infer_board_net_currents(eb, eligible_nets=eligible_nets)
+        else infer_board_net_currents(eb, eligible_nets=eligible_nets, diff_pair_hops=diff_pair_hops)
     )
     net_names = sorted(k for k, v in currents.items() if len(v) >= 2)
     K = len(net_names)
@@ -2097,7 +2146,7 @@ def solve_physarum_nlayer(
                 ny=ny,
                 n_layers=n_layers,
                 total_vein=tot_nl,
-                net_flow={nn: flw_nl[i] for i, nn in enumerate(net_names)},
+                net_flow=_alias_ribbon_flows({nn: flw_nl[i] for i, nn in enumerate(net_names)}, diff_pair_hops),
                 runtime_ms=elapsed_ms,
                 n_nodes=n_nodes,
                 backend="cuda",
@@ -2134,7 +2183,7 @@ def solve_physarum_nlayer(
         ny=ny,
         n_layers=n_layers,
         total_vein=tot_nl,
-        net_flow={nn: flw_nl[i] for i, nn in enumerate(net_names)},
+        net_flow=_alias_ribbon_flows({nn: flw_nl[i] for i, nn in enumerate(net_names)}, diff_pair_hops),
         runtime_ms=elapsed_ms,
         n_nodes=n_nodes,
         backend="scipy",

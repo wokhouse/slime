@@ -451,6 +451,87 @@ def place_local_gnd_return_vias(
     return added
 
 
+def place_hs_return_vias(
+    eb: ExtractedBoard,
+    kh: KernelHandle,
+    gnd_net_id: int,
+    hs_nets: Set[str],
+    existing_vias: List[ViaPt],
+    existing_tracks: Optional[List[TrackSeg]] = None,
+    *,
+    max_dist_mm: float = 1.45,
+    layer_locked_nets: Optional[Mapping[str, str]] = None,
+) -> List[ViaPt]:
+    """Place nearby GND return-path stitching vias beside high-speed / diff-pair layer-change vias.
+
+    Targets <= 1.45 mm center-to-center (matching IEEE ISEMC / autorouter-bench 1.5 mm threshold),
+    preferring symmetric companion offsets and skipping gracefully if all candidate sites are busy.
+    """
+    if gnd_net_id <= 0 or not hs_nets:
+        return []
+    gnd_name = eb.id_to_net.get(gnd_net_id, "")
+    if not gnd_name or (gnd_name not in eb.pour_nets and gnd_name not in eb.plane_nets):
+        return []
+    if layer_locked_nets and lookup_target_width(gnd_name, dict(layer_locked_nets)) is not None:
+        return []
+    pour_poly = eb.pour_polys.get(gnd_name)
+    if pour_poly is not None and pour_poly.is_empty:
+        pour_poly = None
+
+    hs_vias = [(vx, vy) for vn, vx, vy in existing_vias if vn in hs_nets]
+    if not hs_vias:
+        return []
+
+    avail = kh.available(gnd_net_id, kh.K).reshape(eb.H, eb.W)
+    step_mm = eb.step_um / 1000.0
+    gnd_vias_xy = [(vx, vy) for vn, vx, vy in existing_vias if vn == gnd_name]
+    all_vias_xy = [(vx, vy) for _, vx, vy in existing_vias]
+    min_via_sep = max(
+        (eb.via_od_um + eb.clearance_um) / 1000.0,
+        (eb.via_drill_um + eb.hole_to_hole_um) / 1000.0,
+    ) + 0.04
+    min_r_mm = max(min_via_sep + 0.04, 0.55)
+    probe_radii = [r for r in (min_r_mm, min_r_mm + 0.18, min_r_mm + 0.36, 1.15, 1.38) if r <= max_dist_mm]
+    if not probe_radii:
+        probe_radii = [max_dist_mm]
+    angles = [k_a * (math.pi / 4.0) for k_a in range(8)]
+
+    added: List[ViaPt] = []
+    for hx, hy in hs_vias:
+        if any(math.hypot(hx - gx, hy - gy) <= max_dist_mm for gx, gy in gnd_vias_xy):
+            continue
+        placed = False
+        for rad in probe_radii:
+            for ang in angles:
+                vx = round(hx + rad * math.cos(ang), 6)
+                vy = round(hy + rad * math.sin(ang), 6)
+                ix = int(round((vx - eb.x0_mm) / step_mm))
+                iy = int(round((vy - eb.y0_mm) / step_mm))
+                if not (2 <= ix < eb.W - 2 and 2 <= iy < eb.H - 2):
+                    continue
+                if not avail[iy, ix]:
+                    continue
+                cx = round(eb.x0_mm + ix * step_mm, 6)
+                cy = round(eb.y0_mm + iy * step_mm, 6)
+                if math.hypot(cx - hx, cy - hy) > max_dist_mm:
+                    continue
+                if pour_poly is not None and not sh.contains_xy(pour_poly, cx, cy):
+                    continue
+                if any(math.hypot(cx - ox, cy - oy) < min_via_sep for ox, oy in all_vias_xy):
+                    continue
+                u_node = iy * eb.W + ix
+                kh.paint(np.array([u_node], dtype=np.int32), np.array([kh.K], dtype=np.int32), +1)
+                avail[iy, ix] = False
+                added.append((gnd_name, cx, cy))
+                gnd_vias_xy.append((cx, cy))
+                all_vias_xy.append((cx, cy))
+                placed = True
+                break
+            if placed:
+                break
+    return added
+
+
 _DEFAULT_MAX_STITCH_2L = 160
 _DEFAULT_MAX_STITCH_MULTI = 180
 
@@ -756,7 +837,19 @@ def heal_starved_thermals(
             if key not in targets:
                 continue
             if pd.GetAttribute() != k.PAD_ATTRIB_SMD:
-                continue
+                # Only heal PTH starved_thermal when violation is specifically on an inner pour layer
+                # (keeps outer-layer hand-soldering thermal relief intact).
+                if not any(
+                    v.get("type") == "starved_thermal"
+                    and "layer In" in str(v.get("description", ""))
+                    and any(
+                        (m := PAD_DESC_RE.search(it.get("description", "")))
+                        and (m.group(3), m.group(1), m.group(2)) == key
+                        for it in v.get("items", [])
+                    )
+                    for v in dr_now.get("violations", [])
+                ):
+                    continue
             if pd.GetLocalZoneConnection() == k.ZONE_CONNECTION_FULL:
                 continue
             pd.SetLocalZoneConnection(k.ZONE_CONNECTION_FULL)

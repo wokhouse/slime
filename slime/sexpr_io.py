@@ -179,6 +179,10 @@ class DruRulesSummary:
     edge_clearance_um: int = 0
     conditional_rules: Tuple[str, ...] = ()
     netclass_width_rules_um: Tuple[Tuple[str, str, int, int], ...] = ()
+    diff_pair_gap_um: int = 0
+    diff_pair_width_um: int = 0
+    diff_pair_via_gap_um: int = 0
+    diff_pair_skew_um: int = 0
 
     @property
     def netclass_min_widths_um(self) -> Tuple[Tuple[str, str, int], ...]:
@@ -209,7 +213,15 @@ def load_kicad_pro_netclasses(pro_path: str | Path) -> Tuple[Dict[str, Dict[str,
         if not cname:
             continue
         spec: Dict[str, float] = {}
-        for field in ("clearance", "track_width", "via_diameter", "via_drill"):
+        for field in (
+            "clearance",
+            "track_width",
+            "via_diameter",
+            "via_drill",
+            "diff_pair_width",
+            "diff_pair_gap",
+            "diff_pair_via_gap",
+        ):
             val = ce.get(field)
             if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
                 spec[field] = float(val)
@@ -269,6 +281,10 @@ def parse_kicad_dru(dru_path: str | Path) -> DruRulesSummary:
     via_drl = 0
     h2h = 0
     edge_clr = 0
+    dp_gap = 0
+    dp_width = 0
+    dp_via_gap = 0
+    dp_skew = 0
     cond_names: List[str] = []
     nc_width_rules: List[Tuple[str, str, int, int]] = []
 
@@ -332,6 +348,14 @@ def parse_kicad_dru(dru_path: str | Path) -> DruRulesSummary:
                 h2h = max(h2h, min_um)
             elif ctype == "edge_clearance" and not cond_str:
                 edge_clr = max(edge_clr, min_um)
+            elif ctype == "diff_pair_gap":
+                dp_gap = max(dp_gap, min_um)
+            elif ctype == "diff_pair_width":
+                dp_width = max(dp_width, min_um)
+            elif ctype == "diff_pair_via_gap":
+                dp_via_gap = max(dp_via_gap, min_um)
+            elif ctype == "skew" and max_um is not None:
+                dp_skew = min(dp_skew, max_um) if dp_skew > 0 else max_um
 
     return DruRulesSummary(
         hole_clearance_um=hole_clr,
@@ -344,6 +368,10 @@ def parse_kicad_dru(dru_path: str | Path) -> DruRulesSummary:
         edge_clearance_um=edge_clr,
         conditional_rules=tuple(cond_names),
         netclass_width_rules_um=tuple(nc_width_rules),
+        diff_pair_gap_um=dp_gap,
+        diff_pair_width_um=dp_width,
+        diff_pair_via_gap_um=dp_via_gap,
+        diff_pair_skew_um=dp_skew,
     )
 
 
