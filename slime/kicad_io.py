@@ -162,8 +162,12 @@ def _net(name, pins, parts):
     return NetSpec(name, tier, weight, pins)
 
 
-def _locked(fp):
-    return bool(fp.IsLocked() or fp.GetParentGroup() or any(p.IsLocked() for p in fp.Pads()))
+def _locked(fp, *, fix_groups: bool = True):
+    return bool(
+        fp.IsLocked()
+        or (fix_groups and fp.GetParentGroup())
+        or any(p.IsLocked() for p in fp.Pads())
+    )
 
 
 def _clip_to_edge(poly: sh.Geometry, edge: sh.Geometry) -> sh.Geometry:
@@ -219,6 +223,7 @@ def load_kicad_board(
     gap_mm: float = DEFAULT_GAP_NM / NM,
     copper_gap_mm: float = DEFAULT_COPPER_GAP_NM / NM,
     fix_locked: bool = True,
+    fix_groups: bool = True,
     fix_connectors: bool = True,
     fix_mounting: bool = True,
     allow_routed: bool = False,
@@ -278,7 +283,7 @@ def load_kicad_board(
             role = classify_part_role(ref)
             fixed = (
                 opposite
-                or (fix_locked and _locked(fp))
+                or (fix_locked and _locked(fp, fix_groups=fix_groups))
                 or (fix_connectors and role == "connector")
                 or (fix_mounting and role == "mounting")
             )

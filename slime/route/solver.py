@@ -2379,10 +2379,11 @@ def route_inmem(
                 elif len(active) <= 12 and it >= 8 and (it % 5 == 0):
                     active = list(job_order)
 
-                # Stagnation budget: break early instead of burning dozens of deadlocked iterations
+                # Stagnation budget: do not stop early while conflicts <= 30 with budget left
                 if (
                     it >= max(eff_cfg.hard_iter + 14, 28)
                     and stagnant_iters >= 18
+                    and best_conflicts > 30
                     and (plateau_escapes >= 2 or (len(issues) > 6 and tot_c > 24))
                 ):
                     print(

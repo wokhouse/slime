@@ -380,6 +380,7 @@ def _eval_mask(
     cap_f: float,
     cap_b: float,
     anchor_weight: float,
+    balance_weight: float = 0.0,
 ) -> Tuple[float, float, float, float, float, int]:
     """Evaluate (overflow, objective, cut_weight, anchor_mismatch, used_b, cut_count)."""
     n_cells = len(cell_areas)
@@ -403,7 +404,9 @@ def _eval_mask(
             if has_f:
                 cut_w += wt
                 cut_c += 1
-    obj = cut_w + anchor_weight * mismatch
+    tot_area = used_f + used_b
+    imbalance = (abs(used_f - used_b) / tot_area) if tot_area > 1e-9 else 0.0
+    obj = cut_w + anchor_weight * mismatch + balance_weight * imbalance
     return overflow, obj, cut_w, mismatch, used_b, cut_c
 
 
@@ -413,6 +416,7 @@ def _solve_exact(
     cap_f: float,
     cap_b: float,
     anchor_weight: float,
+    balance_weight: float = 0.0,
 ) -> Tuple[int, bool]:
     n = len(cells)
     areas = [c.area_mm2 for c in cells]
@@ -444,7 +448,8 @@ def _solve_exact(
         for mask, fix_f, fix_b, wt in scored_nets:
             if (fix_b or (bits & mask)) and (fix_f or ((~bits) & mask)):
                 cut_w += wt
-        obj = cut_w + anchor_weight * mismatch
+        imbalance = (abs(used_f - used_b) / total_area) if total_area > 1e-9 else 0.0
+        obj = cut_w + anchor_weight * mismatch + balance_weight * imbalance
         flips = (bits ^ native_bits).bit_count()
         if overflow <= 1e-9:
             key = (obj, abs(used_f - used_b), flips)
@@ -468,6 +473,7 @@ def _solve_greedy_local_swap(
     cap_f: float,
     cap_b: float,
     anchor_weight: float,
+    balance_weight: float = 0.0,
 ) -> Tuple[int, bool]:
     n = len(cells)
     areas = [c.area_mm2 for c in cells]
@@ -519,7 +525,7 @@ def _solve_greedy_local_swap(
         placed_mask |= bit_ci
 
     def _key(b: int) -> Tuple[float, float]:
-        ov, obj, *_ = _eval_mask(b, areas, mis_f, mis_b, scored_nets, cap_f, cap_b, anchor_weight)
+        ov, obj, *_ = _eval_mask(b, areas, mis_f, mis_b, scored_nets, cap_f, cap_b, anchor_weight, balance_weight)
         return (0.0 if ov <= 1e-9 else ov, obj)
 
     cur_key = _key(bits)
@@ -558,6 +564,7 @@ def partition_board_spec(
     *,
     packing_ratio: float = _DEFAULT_PACKING_RATIO,
     anchor_weight: float = 1.0,
+    balance_weight: float = 120.0,
     exact_threshold: int = _EXACT_THRESHOLD_DEFAULT,
     fix_ui: bool = True,
     min_nucleus_pads: int = 4,
@@ -602,17 +609,17 @@ def partition_board_spec(
     if not cells:
         bits, feasible, method = 0, True, "empty"
     elif len(cells) <= exact_threshold:
-        bits, feasible = _solve_exact(cells, scored_nets, cap_area["F"], cap_area["B"], anchor_weight)
+        bits, feasible = _solve_exact(cells, scored_nets, cap_area["F"], cap_area["B"], anchor_weight, balance_weight)
         method = "exact"
     else:
-        bits, feasible = _solve_greedy_local_swap(cells, scored_nets, cap_area["F"], cap_area["B"], anchor_weight)
+        bits, feasible = _solve_greedy_local_swap(cells, scored_nets, cap_area["F"], cap_area["B"], anchor_weight, balance_weight)
         method = "greedy_local_swap"
 
     areas = [c.area_mm2 for c in cells]
     mis_f = [c.anchor_affinity_b for c in cells]
     mis_b = [c.anchor_affinity_f for c in cells]
     _ov, obj, cut_w, mismatch, used_b, cut_c = _eval_mask(
-        bits, areas, mis_f, mis_b, scored_nets, cap_area["F"], cap_area["B"], anchor_weight
+        bits, areas, mis_f, mis_b, scored_nets, cap_area["F"], cap_area["B"], anchor_weight, balance_weight
     )
     total_cell_area = sum(areas)
     used_f = total_cell_area - used_b
@@ -656,6 +663,7 @@ def partition_kicad_board(
     *,
     packing_ratio: float = _DEFAULT_PACKING_RATIO,
     anchor_weight: float = 1.0,
+    balance_weight: float = 120.0,
     exact_threshold: int = _EXACT_THRESHOLD_DEFAULT,
     edge_inset_mm: float = DEFAULT_EDGE_INSET_NM / NM,
     gap_mm: float = DEFAULT_GAP_NM / NM,
@@ -779,6 +787,7 @@ def partition_kicad_board(
         unified,
         packing_ratio=packing_ratio,
         anchor_weight=anchor_weight,
+        balance_weight=balance_weight,
         exact_threshold=exact_threshold,
         fix_ui=fix_ui,
         min_nucleus_pads=min_nucleus_pads,

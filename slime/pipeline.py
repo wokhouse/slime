@@ -61,7 +61,8 @@ def plan_board(source: str | Path | BoardSpec, *, out_dir: str | Path | None = N
                config: SlimeConfig | None = None, remote_url: str | None = None,
                verify: bool = True, render: bool = False, render_quarter: bool = True,
                render_samples: int = 112, render_shadows: bool = False,
-               render_fab: dict[str, str] | None = None) -> PlanArtifacts:
+               render_fab: dict[str, str] | None = None,
+               fix_groups: bool = True) -> PlanArtifacts:
     """Apply policy, solve once, then verify and diagnose the final hook output.
 
     Hooks are trusted Python. Defaults precede override hooks and call-site hooks.
@@ -81,7 +82,7 @@ def plan_board(source: str | Path | BoardSpec, *, out_dir: str | Path | None = N
     if spec is None:
         if board is None:
             raise ValueError('a .kicad_pcb path or BoardSpec is required')
-        spec = kicad_io.load_kicad_board(board, face=face)
+        spec = kicad_io.load_kicad_board(board, face=face, fix_groups=fix_groups)
     if directory is not None:
         _assert_no_symlink_components(directory)
         directory.mkdir(parents=True, exist_ok=True)
