@@ -672,6 +672,12 @@ def _verify_live_matches_disk(board: Any, disk_text: str) -> None:
     # Also check live zones / rule-area keepouts against saved disk `(zone ...)` blocks
     get_zones = getattr(board, "get_zones", None)
     if callable(get_zones):
+        disk_net_by_code: Dict[str, str] = {}
+        for _nh, nblk in _iter_root_blocks(disk_text, frozenset({"net"})):
+            nnode = _parse_block(nblk)
+            if nnode and len(nnode) >= 3:
+                disk_net_by_code[str(nnode[1])] = str(nnode[2])
+
         live_zones: Counter[Tuple[Any, ...]] = Counter()
         for z in get_zones():
             raw_is_ko = getattr(z, "is_rule_area", None)
@@ -684,6 +690,20 @@ def _verify_live_matches_disk(board: Any, disk_text: str) -> None:
                     getattr(z, "keepout", None) is not None
                     or getattr(z, "rule_area_settings", None) is not None
                 )
+            ko_perms: Tuple[bool, bool, bool, bool, bool] = (False, False, False, False, False)
+            if is_ko:
+                proto = getattr(z, "proto", None)
+                ras = getattr(proto, "rule_area_settings", None) if proto is not None else None
+                if ras is None:
+                    ras = getattr(z, "rule_area_settings", None)
+                if ras is not None:
+                    ko_perms = (
+                        bool(getattr(ras, "keepout_tracks", False)),
+                        bool(getattr(ras, "keepout_vias", False)),
+                        bool(getattr(ras, "keepout_pads", False)),
+                        bool(getattr(ras, "keepout_copper", False)),
+                        bool(getattr(ras, "keepout_footprints", False)),
+                    )
             z_net = _item_net_name(z) if not is_ko else ""
             raw_layers = getattr(z, "layers", None) or ()
             z_layers = tuple(sorted(int(x) for x in raw_layers if _is_valid_ipc_layer_id(x)))
@@ -700,7 +720,7 @@ def _verify_live_matches_disk(board: Any, disk_text: str) -> None:
                     raw_pts = getattr(poly_line, "points", None)
                     if raw_pts is not None:
                         pts_nm = [_vec_xy_nm(p) for p in raw_pts]
-            live_zones[(is_ko, z_net, z_layers, tuple(pts_nm))] += 1
+            live_zones[(is_ko, ko_perms, z_net, z_layers, tuple(pts_nm))] += 1
 
         disk_zones: Counter[Tuple[Any, ...]] = Counter()
         for _zh, zblk in _iter_root_blocks(disk_text, frozenset({"zone"})):
@@ -708,7 +728,9 @@ def _verify_live_matches_disk(board: Any, disk_text: str) -> None:
             if not znode:
                 continue
             is_ko = False
+            ko_tracks = ko_vias = ko_pads = ko_copper = ko_fps = False
             z_net = ""
+            z_net_name = ""
             z_layer_names: List[str] = []
             z_pts_nm: List[Tuple[int, int]] = []
             for ch in znode[1:]:
@@ -717,8 +739,25 @@ def _verify_live_matches_disk(board: Any, disk_text: str) -> None:
                 tag = str(ch[0])
                 if tag == "keepout":
                     is_ko = True
+                    for kch in ch[1:]:
+                        if isinstance(kch, list) and len(kch) >= 2:
+                            kkey = str(kch[0]).lower()
+                            kval = str(kch[1]).lower() == "not_allowed"
+                            if kkey == "tracks":
+                                ko_tracks = kval
+                            elif kkey == "vias":
+                                ko_vias = kval
+                            elif kkey == "pads":
+                                ko_pads = kval
+                            elif kkey in ("copperpour", "copper"):
+                                ko_copper = kval
+                            elif kkey == "footprints":
+                                ko_fps = kval
                 elif tag == "net_name" and len(ch) >= 2:
-                    z_net = str(ch[1])
+                    z_net_name = str(ch[1])
+                elif tag == "net" and len(ch) >= 2:
+                    raw_n = str(ch[1])
+                    z_net = disk_net_by_code.get(raw_n, raw_n)
                 elif tag == "layer" and len(ch) >= 2:
                     z_layer_names.append(str(ch[1]))
                 elif tag == "layers":
@@ -729,8 +768,10 @@ def _verify_live_matches_disk(board: Any, disk_text: str) -> None:
                             for pt in pch[1:]:
                                 if isinstance(pt, list) and len(pt) >= 3 and str(pt[0]) == "xy":
                                     z_pts_nm.append((round(float(pt[1]) * NM_PER_MM), round(float(pt[2]) * NM_PER_MM)))
+            eff_net = "" if is_ko else (z_net_name or z_net)
+            eff_perms = (ko_tracks, ko_vias, ko_pads, ko_copper, ko_fps) if is_ko else (False, False, False, False, False)
             z_layers = tuple(sorted(int(_resolve_ipc_layer(board, ln)) for ln in z_layer_names if ln))
-            disk_zones[(is_ko, "" if is_ko else z_net, z_layers, tuple(z_pts_nm))] += 1
+            disk_zones[(is_ko, eff_perms, eff_net, z_layers, tuple(z_pts_nm))] += 1
 
         if live_zones != disk_zones:
             raise RuntimeError(
