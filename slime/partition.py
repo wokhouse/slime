@@ -367,7 +367,9 @@ def _prepare_net_terms(
             continue
         all_non_gnd.append((mask, fix_f, fix_b))
         if len(refs) <= 20:
-            scored.append((mask, fix_f, fix_b, float(net.weight)))
+            # Strongly keep tier-1 hot-loop / power-input nets (e.g. VIN_CHG, SW/LX) on one face
+            wt = float(net.weight) * (10.0 if net.tier == 1 else 1.0)
+            scored.append((mask, fix_f, fix_b, wt))
     return scored, all_non_gnd
 
 
@@ -854,7 +856,14 @@ def apply_face_partition_to_kicad(
         finally:
             del reloaded
 
-        if copy_project_files and src.parent != dst.parent.resolve():
-            copy_kicad_sidecars(src, dst.parent, dst_stem=dst.stem, copy_pcb=False)
+        if copy_project_files:
+            if src.parent != dst.parent.resolve():
+                copy_kicad_sidecars(src, dst.parent, dst_stem=dst.stem, copy_pcb=False)
+            elif src.stem != dst.stem:
+                for sfx in (".kicad_pro", ".kicad_dru", ".kicad_sch", ".kicad_sym"):
+                    s_side = src.with_suffix(sfx)
+                    d_side = dst.with_suffix(sfx)
+                    if s_side.is_file() and not d_side.exists():
+                        shutil.copy2(s_side, d_side)
         work.replace(dst)
     return dst

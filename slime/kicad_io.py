@@ -226,6 +226,7 @@ def load_kicad_board(
     fix_groups: bool = True,
     fix_connectors: bool = True,
     fix_mounting: bool = True,
+    mount_courtyards_both_faces: bool = False,
     allow_routed: bool = False,
     include_opposite_anchors: bool = True,
 ) -> BoardSpec:
@@ -290,6 +291,19 @@ def load_kicad_board(
             if fixed:
                 # Drills pass through the board even when their owner isn't an anchor.
                 obstacles.extend(_drills(k, fp, face, round(copper_gap_mm * NM)))
+                # Mounting holes (H*) carry mechanical head/standoff courtyards on BOTH faces.
+                if mount_courtyards_both_faces and role == "mounting" and opposite:
+                    opp_court_layer = k.F_CrtYd if side == "F" else k.B_CrtYd
+                    mc = fp.GetCourtyard(opp_court_layer)
+                    if mc.OutlineCount():
+                        mc_poly = _clip_to_edge(
+                            shape_poly_set_to_shapely(mc, unit="nm", fix_invalid=True, allow_empty=True),
+                            edge,
+                        )
+                        if not mc_poly.is_empty:
+                            obstacles.append(
+                                ObstacleSpec(f"mount_court:{ref}", face, mc_poly, round(gap_mm * NM), "rule")
+                            )
             # Enumerate footprint-owned RULE_AREA zones on BOTH fixed and movable footprints.
             if hasattr(fp, "Zones"):
                 for zi, zone in enumerate(fp.Zones()):
@@ -429,7 +443,14 @@ def apply_poses_to_kicad(
         finally:
             del reloaded
 
-        if copy_project_files and src.parent != dst.parent.resolve():
-            copy_kicad_sidecars(src, dst.parent, dst_stem=dst.stem, copy_pcb=False)
+        if copy_project_files:
+            if src.parent != dst.parent.resolve():
+                copy_kicad_sidecars(src, dst.parent, dst_stem=dst.stem, copy_pcb=False)
+            elif src.stem != dst.stem:
+                for sfx in (".kicad_pro", ".kicad_dru", ".kicad_sch", ".kicad_sym"):
+                    s_side = src.with_suffix(sfx)
+                    d_side = dst.with_suffix(sfx)
+                    if s_side.is_file() and not d_side.exists():
+                        shutil.copy2(s_side, d_side)
         work.replace(dst)
     return dst
