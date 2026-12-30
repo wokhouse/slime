@@ -72,7 +72,14 @@ from slime.route.extract import (
     restore_donor_copper_zones,
 )
 from slime.route.kernel import KernelHandle, ensure_kernel_built
-from slime.route.physarum import PhysarumGuide, solve_physarum_2layer
+from slime.route.physarum import (
+    PhysarumGuide,
+    ViaTypeSpec,
+    build_default_via_specs,
+    build_stackup_layer_specs,
+    solve_physarum_2layer,
+    solve_physarum_nlayer,
+)
 from slime.route.straighten import (
     audit_octilinear_angles,
     enforce_octilinear_tracks,
@@ -1661,7 +1668,7 @@ def route_inmem(
             description=f"Pad {fb_pad} fell back to an unverified escape cell",
         ))
 
-    phys_cache: "OrderedDict[str, np.ndarray]" = OrderedDict()
+    phys_cache: "OrderedDict[str, Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]]" = OrderedDict()
     _PHYS_CACHE_MAX = 8
     from slime.nets import is_rf_or_clock_net
     from slime.physics.return_path import build_return_path_cost_bias
@@ -1686,33 +1693,63 @@ def route_inmem(
         else None
     )
 
-    def get_phys_cost(net_name: str) -> Optional[np.ndarray]:
+    def get_phys_cost(net_name: str) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
         if phys_guide is None or net_name not in phys_guide.net_flow:
-            return None
+            return None, None, None
         cached = phys_cache.get(net_name)
         if cached is not None:
             phys_cache.move_to_end(net_name)
             return cached
-        arr = phys_guide.build_net_cost_bias(eb, net_name)
-        if return_bias is not None and is_rf_or_clock_net(net_name):
-            arr = np.ascontiguousarray(np.clip(arr * return_bias, 0.5, 2.5), dtype=np.float32)
-        phys_cache[net_name] = arr
+        if phys_guide.has_hv_bias:
+            arr_x, arr_y = phys_guide.build_net_cost_bias(eb, net_name, directional=True)
+            if return_bias is not None and is_rf_or_clock_net(net_name):
+                arr_x = np.ascontiguousarray(np.clip(arr_x * return_bias, 0.45, 2.8), dtype=np.float32)
+                arr_y = np.ascontiguousarray(np.clip(arr_y * return_bias, 0.45, 2.8), dtype=np.float32)
+            entry = (None, arr_x, arr_y)
+        else:
+            arr = phys_guide.build_net_cost_bias(eb, net_name)
+            if return_bias is not None and is_rf_or_clock_net(net_name):
+                arr = np.ascontiguousarray(np.clip(arr * return_bias, 0.5, 2.5), dtype=np.float32)
+            entry = (arr, None, None)
+        phys_cache[net_name] = entry
         while len(phys_cache) > _PHYS_CACHE_MAX:
             phys_cache.popitem(last=False)
-        return arr
+        return entry
 
+    use_nlayer_phys = (
+        eb.copper_count > 2
+        or len(eb.route_layers) > 2
+        or eff_cfg.allow_blind_buried_vias
+        or eff_cfg.allow_microvias
+    )
     if eff_cfg.use_physarum and phys_guide is None:
         _emit_progress(on_progress, {"stage": "physarum"})
-        phys_guide = solve_physarum_2layer(
-            eb,
-            rule_keepouts=_collect_all_keepouts(eb),
-            fp_bodies=eb.fp_bodies,
-            pitch_mm=eff_cfg.physarum_pitch_mm,
-            n_iters=eff_cfg.physarum_iters,
-            gamma=eff_cfg.physarum_gamma,
-            remote_url=eff_cfg.physarum_remote,
-            eligible_nets=eligible_nets,
-        )
+        if use_nlayer_phys:
+            phys_guide = solve_physarum_nlayer(
+                eb,
+                rule_keepouts=_collect_all_keepouts(eb),
+                fp_bodies=eb.fp_bodies,
+                fp_bodies_back=eb.fp_bodies_back,
+                pitch_mm=eff_cfg.physarum_pitch_mm,
+                n_iters=eff_cfg.physarum_iters,
+                gamma=eff_cfg.physarum_gamma,
+                allow_blind_buried=eff_cfg.allow_blind_buried_vias,
+                allow_microvias=eff_cfg.allow_microvias,
+                remote_url=eff_cfg.physarum_remote,
+                eligible_nets=eligible_nets,
+            )
+        else:
+            phys_guide = solve_physarum_2layer(
+                eb,
+                rule_keepouts=_collect_all_keepouts(eb),
+                fp_bodies=eb.fp_bodies,
+                fp_bodies_back=eb.fp_bodies_back,
+                pitch_mm=eff_cfg.physarum_pitch_mm,
+                n_iters=eff_cfg.physarum_iters,
+                gamma=eff_cfg.physarum_gamma,
+                remote_url=eff_cfg.physarum_remote,
+                eligible_nets=eligible_nets,
+            )
 
     def net_allowed(nn: str) -> bool:
         return nn in eligible_nets
@@ -1948,15 +1985,29 @@ def route_inmem(
     gnd_stitch: List[ViaPt] = []
     tracks: List[TrackSeg] = list(preseeded_tracks)
     vias: List[ViaPt] = list(preseeded_vias)
+    via_spans: List[Tuple[str, float, float, int, int, int]] = []
     widen_s = 0.0
     widened_cnt = 0
     straighten_s = 0.0
     straighten_stats: Dict[str, Any] = {"segs_before": len(tracks), "shortcuts": 0, "jog_pushes": 0, "segs_after": len(tracks)}
 
+    route_via_types: Optional[List[ViaTypeSpec]] = None
+    if (eff_cfg.allow_blind_buried_vias or eff_cfg.allow_microvias) and L >= 3:
+        rl_specs = build_stackup_layer_specs(eb.route_layers)
+        route_via_types = build_default_via_specs(
+            rl_specs,
+            allow_blind_buried=eff_cfg.allow_blind_buried_vias,
+            allow_microvias=eff_cfg.allow_microvias,
+            via_od_um=eb.via_od_um,
+            via_drill_um=eb.via_drill_um,
+        )
+    multi_via_active = bool(route_via_types and len(route_via_types) > 1)
+
     with KernelHandle(
         eb.W, eb.H, L, eb.step_um, eb.clearance_um, eb.width_um,
         eb.via_od_um, eb.clearance_um, eb.static,
         via_drill_um=eb.via_drill_um, hole_to_hole_um=eb.hole_to_hole_um,
+        via_types=route_via_types,
     ) as kh:
         seen_mask_buf = np.zeros(kh.M, dtype=np.uint8)
         # Authoritative map of exact `(nodes, widths)` arrays currently painted into `kh` per job (H4)
@@ -1986,17 +2037,25 @@ def route_inmem(
                 if pjk in routed:
                     paint_job(pjk)
 
-        def _pack_single_branch(p: np.ndarray, w: np.ndarray):
+        def _pack_single_branch(p: np.ndarray, w: np.ndarray, vt_arr: Optional[np.ndarray] = None):
             if len(p) == 0:
                 return None
             pl = p.tolist()
             wl = w.tolist()
-            vs = [a % N for a, b_ in zip(pl, pl[1:]) if (a // N) != (b_ // N)]
+            vtl = vt_arr.tolist() if vt_arr is not None else None
+            vs: List[int] = []
+            vts: List[int] = []
+            for idx_p, (a, b_) in enumerate(zip(pl, pl[1:])):
+                if (a // N) != (b_ // N):
+                    vs.append(a % N)
+                    vt_i = vtl[idx_p] if (vtl is not None and vtl[idx_p] >= 0) else 0
+                    vts.append(vt_i)
             return (
                 np.asarray(pl + vs, dtype=np.int32),
-                np.asarray(wl + [kh.K] * len(vs), dtype=np.int32),
+                np.asarray(wl + [kh.K + vt_i for vt_i in vts], dtype=np.int32),
                 [(pl, wl)],
                 vs,
+                vts,
             )
 
         def solve_one(jkey: str, present: float, hf: float, via_cost_now: float, use_phys: bool = True):
@@ -2036,10 +2095,18 @@ def route_inmem(
                     np.asarray(all_ws + [kh.K] * len(own_v), dtype=np.int32),
                     paths,
                     own_v,
+                    [0] * len(own_v),
                 )
 
             if jkey in direct_map:
                 _, nn, na, nb, bw_d, ww_d, lmask, _, _, _ = direct_map[jkey]
+                if multi_via_active:
+                    p, w, vt_out = kh.route_branch(
+                        eb.net_ids[nn], np.array([na], np.int32), nb, bw_d, ww_d, lmask,
+                        present, lcosts, hf, via_cost_now, np.empty(0, np.int32),
+                        return_via_types=True,
+                    )
+                    return _pack_single_branch(p, w, vt_out)
                 p, w = kh.route_branch(
                     eb.net_ids[nn], np.array([na], np.int32), nb, bw_d, ww_d, lmask,
                     present, lcosts, hf, via_cost_now, np.empty(0, np.int32),
@@ -2057,8 +2124,12 @@ def route_inmem(
             if not sources:
                 return None
             own_vias: List[int] = []
+            own_vts: List[int] = []
             paths, all_pts, all_ws = [], [], []
-            pcost = get_phys_cost(jkey) if (eff_cfg.use_physarum and use_phys) else None
+            if eff_cfg.use_physarum and use_phys:
+                pcost, pcost_x, pcost_y = get_phys_cost(jkey)
+            else:
+                pcost, pcost_x, pcost_y = None, None, None
             for comp in comps[1:]:
                 cand_goals = [
                     eb.pin_nodes[pk][0]
@@ -2078,28 +2149,44 @@ def route_inmem(
                         cand_goals,
                         key=lambda g: min(math.dist(node_to_layer_xy(eb, g)[1:], xy) for xy in src_xys),
                     )
-                p, w = kh.route_branch(
-                    nid, np.asarray(sources, np.int32), goal, bw, ww, lmask_net,
-                    present, lcosts, hf, via_cost_now, np.asarray(own_vias, np.int32),
-                    turn_cost=eff_cfg.turn_cost, phys_cost=pcost,
-                )
+                if multi_via_active:
+                    p, w, vt_out = kh.route_branch(
+                        nid, np.asarray(sources, np.int32), goal, bw, ww, lmask_net,
+                        present, lcosts, hf, via_cost_now, np.asarray(own_vias, np.int32),
+                        turn_cost=eff_cfg.turn_cost, phys_cost=pcost,
+                        phys_cost_x=pcost_x, phys_cost_y=pcost_y,
+                        own_via_types=np.asarray(own_vts, np.int32),
+                        return_via_types=True,
+                    )
+                else:
+                    p, w = kh.route_branch(
+                        nid, np.asarray(sources, np.int32), goal, bw, ww, lmask_net,
+                        present, lcosts, hf, via_cost_now, np.asarray(own_vias, np.int32),
+                        turn_cost=eff_cfg.turn_cost, phys_cost=pcost,
+                        phys_cost_x=pcost_x, phys_cost_y=pcost_y,
+                    )
+                    vt_out = None
                 if len(p) == 0:
                     return None
                 pl, wl = p.tolist(), w.tolist()
+                vtl = vt_out.tolist() if vt_out is not None else None
                 sources.extend(pl)
                 sources.extend(cand_goals)
                 if len(pl) > 1:
                     paths.append((pl, wl))
                     all_pts.extend(pl)
                     all_ws.extend(wl)
-                    for a, b_ in zip(pl, pl[1:]):
+                    for idx_p, (a, b_) in enumerate(zip(pl, pl[1:])):
                         if (a // N) != (b_ // N):
                             own_vias.append(a % N)
+                            vt_i = vtl[idx_p] if (vtl is not None and vtl[idx_p] >= 0) else 0
+                            own_vts.append(vt_i)
             return (
                 np.asarray(all_pts + own_vias, dtype=np.int32),
-                np.asarray(all_ws + [kh.K] * len(own_vias), dtype=np.int32),
+                np.asarray(all_ws + [kh.K + vt_i for vt_i in own_vts], dtype=np.int32),
                 paths,
                 own_vias,
+                own_vts,
             )
 
         def _job_grid_bbox(jk: str) -> Tuple[int, int, int, int]:
@@ -2211,11 +2298,19 @@ def route_inmem(
                         if res is None and jk in direct_map:
                             _, nn, na, nb, bw_d, ww_d, lmask_d, fb_lmask_d, _, _ = direct_map[jk]
                             if fb_lmask_d != lmask_d:
-                                p, w = kh.route_branch(
-                                    eb.net_ids[nn], np.array([na], np.int32), nb, bw_d, ww_d,
-                                    fb_lmask_d, present, lcosts, 1.25, via_cost_now, np.empty(0, np.int32),
-                                )
-                                res = _pack_single_branch(p, w)
+                                if multi_via_active:
+                                    p, w, vt_out = kh.route_branch(
+                                        eb.net_ids[nn], np.array([na], np.int32), nb, bw_d, ww_d,
+                                        fb_lmask_d, present, lcosts, 1.25, via_cost_now, np.empty(0, np.int32),
+                                        return_via_types=True,
+                                    )
+                                    res = _pack_single_branch(p, w, vt_out)
+                                else:
+                                    p, w = kh.route_branch(
+                                        eb.net_ids[nn], np.array([na], np.int32), nb, bw_d, ww_d,
+                                        fb_lmask_d, present, lcosts, 1.25, via_cost_now, np.empty(0, np.int32),
+                                    )
+                                    res = _pack_single_branch(p, w)
                         if res is None:
                             if jk in plane_jobs:
                                 if jk in routed:
@@ -2287,10 +2382,11 @@ def route_inmem(
                 elif len(active) <= 12 and it >= 8 and (it % 5 == 0):
                     active = list(job_order)
 
-                # Stagnation budget: break early instead of burning dozens of deadlocked iterations
+                # Stagnation budget: do not stop early while conflicts <= 30 with budget left
                 if (
                     it >= max(eff_cfg.hard_iter + 14, 28)
                     and stagnant_iters >= 18
+                    and best_conflicts > 30
                     and (plateau_escapes >= 2 or (len(issues) > 6 and tot_c > 24))
                 ):
                     print(
@@ -2344,7 +2440,9 @@ def route_inmem(
                     ))
 
         emitted_stubs: Set[str] = set()
-        for jk, (_, _, paths, own_v) in chosen_routed.items():
+        for jk, entry_j in chosen_routed.items():
+            paths, own_v = entry_j[2], entry_j[3]
+            own_vt = entry_j[4] if len(entry_j) > 4 else [0] * len(own_v)
             used_nodes_j: Set[int] = {nd for pl, _wl in paths for nd in pl}
             if jk in plane_jobs:
                 nn, smd_pads = plane_jobs[jk]
@@ -2375,9 +2473,11 @@ def route_inmem(
                     lb, bx, by = node_to_layer_xy(eb, b_)
                     if la == lb:
                         tracks.append((nn, la, eb.width_um[min(wa, wb)] / 1000.0, (ax, ay), (bx, by)))
-            for vu in own_v:
+            for vu, vt_i in zip(own_v, own_vt):
                 _, vx, vy = node_to_layer_xy(eb, vu)
                 vias.append((nn, vx, vy))
+                l_lo_v, l_hi_v, vkind_v = kh.via_spans[vt_i] if 0 <= vt_i < len(kh.via_spans) else (0, max(0, L - 1), 0)
+                via_spans.append((nn, vx, vy, l_lo_v, l_hi_v, vkind_v))
 
     neg_s = time.perf_counter() - t_neg
     tracks = simplify_collinear_tracks(tracks, vias)
@@ -2535,6 +2635,7 @@ def route_inmem(
             "widened_segments": widened_cnt,
         },
         plane_drop_misses=plane_drop_misses,
+        via_spans=via_spans,
     )
 
 
@@ -2746,16 +2847,38 @@ def route_board(
         shared_phys_guide: Optional[PhysarumGuide] = None
         if eff_cfg.use_physarum:
             _emit_progress(on_progress, {"stage": "physarum"})
-            shared_phys_guide = solve_physarum_2layer(
-                eb,
-                rule_keepouts=_collect_all_keepouts(eb),
-                fp_bodies=eb.fp_bodies,
-                pitch_mm=eff_cfg.physarum_pitch_mm,
-                n_iters=eff_cfg.physarum_iters,
-                gamma=eff_cfg.physarum_gamma,
-                remote_url=eff_cfg.physarum_remote,
-                eligible_nets=eligible_nets,
+            use_nlayer_phys = (
+                eb.copper_count > 2
+                or len(eb.route_layers) > 2
+                or eff_cfg.allow_blind_buried_vias
+                or eff_cfg.allow_microvias
             )
+            if use_nlayer_phys:
+                shared_phys_guide = solve_physarum_nlayer(
+                    eb,
+                    rule_keepouts=_collect_all_keepouts(eb),
+                    fp_bodies=eb.fp_bodies,
+                    fp_bodies_back=eb.fp_bodies_back,
+                    pitch_mm=eff_cfg.physarum_pitch_mm,
+                    n_iters=eff_cfg.physarum_iters,
+                    gamma=eff_cfg.physarum_gamma,
+                    allow_blind_buried=eff_cfg.allow_blind_buried_vias,
+                    allow_microvias=eff_cfg.allow_microvias,
+                    remote_url=eff_cfg.physarum_remote,
+                    eligible_nets=eligible_nets,
+                )
+            else:
+                shared_phys_guide = solve_physarum_2layer(
+                    eb,
+                    rule_keepouts=_collect_all_keepouts(eb),
+                    fp_bodies=eb.fp_bodies,
+                    fp_bodies_back=eb.fp_bodies_back,
+                    pitch_mm=eff_cfg.physarum_pitch_mm,
+                    n_iters=eff_cfg.physarum_iters,
+                    gamma=eff_cfg.physarum_gamma,
+                    remote_url=eff_cfg.physarum_remote,
+                    eligible_nets=eligible_nets,
+                )
             print(
                 f"[slime] physarum ({shared_phys_guide.backend}): "
                 f"{shared_phys_guide.runtime_ms:.1f} ms"
@@ -2852,6 +2975,7 @@ def route_board(
                 run_drc=do_drc_i,
                 verify_readonly=False,
                 preserve_uuids=preserve_uuids_opt,
+                via_spans=res_i.via_spans if (a_cfg.allow_blind_buried_vias or a_cfg.allow_microvias) else None,
             )
             sh_stats: Dict[str, int] = {
                 "stage1a": 0,
@@ -3081,6 +3205,12 @@ def route_board(
                                 extra_via_specs=preserved.via_specs,
                             )
                         tr_i = simplify_collinear_tracks(tr_i, vi_i)
+                        v_keep_i = {(vn, round(vx, 3), round(vy, 3)) for vn, vx, vy in vi_i}
+                        vspans_i = (
+                            [vs for vs in res_i.via_spans if (vs[0], round(vs[1], 3), round(vs[2], 3)) in v_keep_i]
+                            if (a_cfg.allow_blind_buried_vias or a_cfg.allow_microvias)
+                            else None
+                        )
                         drc_i = emit_and_refill_kicad(
                             eb,
                             tr_i,
@@ -3090,6 +3220,7 @@ def route_board(
                             run_drc=True,
                             verify_readonly=False,
                             preserve_uuids=preserve_uuids_opt,
+                            via_spans=vspans_i,
                         )
                 finally:
                     kh.close()
@@ -3239,6 +3370,12 @@ def route_board(
                         extra_via_specs=preserved.via_specs,
                     )
                 tracks = simplify_collinear_tracks(tracks, vias)
+                v_keep_fin = {(vn, round(vx, 3), round(vy, 3)) for vn, vx, vy in vias}
+                vspans_fin = (
+                    [vs for vs in inmem_res.via_spans if (vs[0], round(vs[1], 3), round(vs[2], 3)) in v_keep_fin]
+                    if (win_cfg.allow_blind_buried_vias or win_cfg.allow_microvias)
+                    else None
+                )
                 drc_receipt = emit_and_refill_kicad(
                     eb,
                     tracks,
@@ -3248,6 +3385,7 @@ def route_board(
                     run_drc=True,
                     verify_readonly=True,
                     preserve_uuids=preserve_uuids_opt,
+                    via_spans=vspans_fin,
                 )
             emit_s_total += time.perf_counter() - t_fin
 

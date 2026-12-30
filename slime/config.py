@@ -59,7 +59,7 @@ DEFAULT_MARGINS = ClearanceMargins()
 
 @dataclass(frozen=True)
 class PhysarumConstants:
-    """Shared Physarum 2-layer physics constants (kept in lockstep with slime/cpp/slime_proto.h)."""
+    """Shared Physarum 2-layer / L-layer physics constants (kept in lockstep with slime/cpp/slime_proto.h)."""
 
     diag_len_factor: float = 1.41421356 * 1.06
     edge_cap: float = 0.75
@@ -75,6 +75,13 @@ class PhysarumConstants:
     max_grid_dim: int = 512
     max_commodities: int = 512
     max_iters: int = 200
+    max_layers: int = 16
+    max_via_types: int = 8
+    plane_cut_alpha: float = 0.35
+    via_lat_coupling: float = 0.25
+    lat_via_coupling: float = 0.50
+    microvia_stack_penalty: float = 1.0
+    fp16_bbox_eps: float = 1e-4
 
 
 PHYSARUM = PhysarumConstants()

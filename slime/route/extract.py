@@ -226,11 +226,15 @@ class ExtractedBoard:
     # Optional metadata cached from the single LoadBoard pass (defaults empty for backward compat)
     rule_keepouts: List[Tuple[Set[int], bool, bool, sh.Geometry]] = field(default_factory=list)
     fp_bodies: List[sh.Geometry] = field(default_factory=list)
+    fp_bodies_back: List[sh.Geometry] = field(default_factory=list)
     pin_node_fallbacks: List[str] = field(default_factory=list)
     pour_layers: Dict[str, Set[str]] = field(default_factory=dict)
     pour_polys: Dict[str, sh.Geometry] = field(default_factory=dict)
     pour_polys_by_layer: Dict[str, Dict[str, sh.Geometry]] = field(default_factory=dict)
     net_classes: Dict[str, Set[str]] = field(default_factory=dict)
+    all_copper_layers: List[str] = field(default_factory=list)
+    all_copper_layer_ids: List[int] = field(default_factory=list)
+    dedicated_plane_layers: Set[str] = field(default_factory=set)
 
 
 def _poly_set_to_shapely(ps) -> sh.Geometry:
@@ -790,6 +794,7 @@ def extract_board(
     via_exclude_paste: List[sh.Geometry] = []
     via_exclude_silk: List[sh.Geometry] = []
     fp_bodies: List[sh.Geometry] = []
+    fp_bodies_back: List[sh.Geometry] = []
     fp_centers: Dict[str, Tuple[float, float]] = {}
     seen_pad_keys: Dict[str, int] = defaultdict(int)
 
@@ -800,7 +805,11 @@ def extract_board(
         fp_pads = list(fp.Pads())
         if len(fp_pads) >= 6 and not ref.startswith("J"):
             bb = fp.GetBoundingBox(False, False)
-            fp_bodies.append(sh.box(bb.GetLeft() / NM, bb.GetTop() / NM, bb.GetRight() / NM, bb.GetBottom() / NM))
+            body_box = sh.box(bb.GetLeft() / NM, bb.GetTop() / NM, bb.GetRight() / NM, bb.GetBottom() / NM)
+            if fp.IsFlipped():
+                fp_bodies_back.append(body_box)
+            else:
+                fp_bodies.append(body_box)
 
         fp_clr = (fp.GetLocalClearance() or 0) if hasattr(fp, "GetLocalClearance") else 0
         for pd in fp_pads:
@@ -1313,9 +1322,13 @@ def extract_board(
         slot_clr_mm=slot_clr_mm,
         rule_keepouts=rule_keepouts,
         fp_bodies=fp_bodies,
+        fp_bodies_back=fp_bodies_back,
         pin_node_fallbacks=pin_node_fallbacks,
         pour_layers=dict(pour_layers),
         pour_polys=pour_polys,
         pour_polys_by_layer=pour_polys_by_layer,
         net_classes=net_classes,
+        all_copper_layers=[ln for _, ln in all_cu],
+        all_copper_layer_ids=[lid for lid, _ in all_cu],
+        dedicated_plane_layers=set(ded_set),
     )

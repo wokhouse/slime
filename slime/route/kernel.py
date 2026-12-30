@@ -128,6 +128,8 @@ class KernelHandle:
         static: np.ndarray,
         via_drill_um: int = 200,
         hole_to_hole_um: int = 250,
+        via_types: Optional[Sequence[Any]] = None,
+        fixed_via_spans: Optional[np.ndarray] = None,
     ):
         if W <= 0 or H <= 0 or L <= 0 or L > 31:
             raise ValueError(f"Invalid grid dimensions W={W}, H={H}, L={L} (require >0 and L<=31)")
@@ -157,6 +159,64 @@ class KernelHandle:
                 f"((K+1)*L*H*W = ({self.K}+1)*{self.L}*{self.H}*{self.W})"
             )
 
+        # Normalize span-aware via types (default: single through-via spanning [0, L-1])
+        v_lo: List[int] = []
+        v_hi: List[int] = []
+        v_od: List[int] = []
+        v_clr: List[int] = []
+        v_drl: List[int] = []
+        v_cm: List[float] = []
+        v_kind: List[int] = []
+        if via_types:
+            for vt in via_types:
+                if hasattr(vt, "l_lo") and hasattr(vt, "l_hi"):
+                    lo_i = int(vt.l_lo)
+                    hi_i = int(vt.l_hi)
+                    od_i = int(getattr(vt, "od_um", via_od_um))
+                    clr_i = int(getattr(vt, "clearance_um", via_clearance_um))
+                    drl_i = int(getattr(vt, "drill_um", via_drill_um))
+                    cm_f = float(getattr(vt, "cost_mul", 1.0))
+                    kd_i = int(getattr(vt, "kind", 0))
+                else:
+                    # Tuple form: (l_lo, l_hi[, od_um, clearance_um, drill_um, cost_mul, kind])
+                    lo_i = int(vt[0])
+                    hi_i = int(vt[1])
+                    od_i = int(vt[2]) if len(vt) > 2 else int(via_od_um)
+                    clr_i = int(vt[3]) if len(vt) > 3 else int(via_clearance_um)
+                    drl_i = int(vt[4]) if len(vt) > 4 else int(via_drill_um)
+                    cm_f = float(vt[5]) if len(vt) > 5 else 1.0
+                    kd_i = int(vt[6]) if len(vt) > 6 else 0
+                if lo_i < 0 or hi_i >= self.L or lo_i > hi_i or (self.L > 1 and lo_i == hi_i):
+                    raise ValueError(f"Invalid via span ({lo_i}, {hi_i}) for L={self.L}")
+                v_lo.append(lo_i)
+                v_hi.append(hi_i)
+                v_od.append(od_i)
+                v_clr.append(clr_i)
+                v_drl.append(drl_i)
+                v_cm.append(cm_f)
+                v_kind.append(kd_i)
+        else:
+            v_lo = [0]
+            v_hi = [self.L - 1 if self.L > 1 else 0]
+            v_od = [int(via_od_um)]
+            v_clr = [int(via_clearance_um)]
+            v_drl = [int(via_drill_um)]
+            v_cm = [1.0]
+            v_kind = [0]
+
+        self.n_via_types = len(v_lo)
+        self.via_spans: Tuple[Tuple[int, int, int], ...] = tuple(zip(v_lo, v_hi, v_kind))
+        self._fixed_via: Optional[np.ndarray] = None
+        fv_ptr = 0
+        if fixed_via_spans is not None:
+            self._fixed_via = np.ascontiguousarray(fixed_via_spans, dtype=np.int16)
+            expected_fv = self.n_via_types * self.N
+            if self._fixed_via.size != expected_fv:
+                raise ValueError(
+                    f"fixed_via_spans size mismatch: got {self._fixed_via.size}, expected {expected_fv}"
+                )
+            fv_ptr = self._fixed_via.ctypes.data
+
         lib = ct.CDLL(str(ensure_kernel_built()))
         self._lib = lib
         vp = ct.c_void_p
@@ -165,6 +225,12 @@ class KernelHandle:
         cf = ct.c_float
         lib.rt_create.argtypes = [ci, ci, ci, ci, ci, ci, vp, ci, ci, ci, ci, vp]
         lib.rt_create.restype = vp
+        lib.rt_create_ex.argtypes = [
+            ci, ci, ci, ci, ci, ci, vp,
+            ci, vp, vp, vp, vp, vp, vp, vp,
+            ci, vp, vp,
+        ]
+        lib.rt_create_ex.restype = vp
         lib.rt_free.argtypes = [vp]
         lib.rt_free.restype = None
         lib.rt_clear_history.argtypes = [vp]
@@ -179,20 +245,43 @@ class KernelHandle:
         lib.rt_available.restype = None
         lib.rt_route_branch.argtypes = [vp, ci, vp, ci, ci, ci, ci, cu32, cf, vp, cf, cf, cf, vp, ci, vp, vp, vp, ci]
         lib.rt_route_branch.restype = ci
+        lib.rt_route_branch_ex.argtypes = [
+            vp, ci, vp, ci, ci, ci, ci, cu32, cf, vp, cf, cf, cf,
+            vp, vp, ci, vp, vp, vp, vp, vp, vp, ci,
+        ]
+        lib.rt_route_branch_ex.restype = ci
         lib.rt_route_plane_drop.argtypes = [vp, ci, ci, ci, cf, vp, cf, cf, vp, ci, vp, vp, vp, ci, vp]
         lib.rt_route_plane_drop.restype = ci
 
         w_arr = np.ascontiguousarray(widths, dtype=np.int32)
-        self._ptr = lib.rt_create(
-            self.W, self.H, self.L, self.K,
-            int(step_um), int(clearance_um), w_arr.ctypes.data,
-            int(via_od_um), int(via_clearance_um), int(via_drill_um), int(hole_to_hole_um),
-            self._static.ctypes.data,
-        )
+        if not via_types and fixed_via_spans is None:
+            self._ptr = lib.rt_create(
+                self.W, self.H, self.L, self.K,
+                int(step_um), int(clearance_um), w_arr.ctypes.data,
+                int(via_od_um), int(via_clearance_um), int(via_drill_um), int(hole_to_hole_um),
+                self._static.ctypes.data,
+            )
+        else:
+            a_lo = np.ascontiguousarray(v_lo, dtype=np.int32)
+            a_hi = np.ascontiguousarray(v_hi, dtype=np.int32)
+            a_od = np.ascontiguousarray(v_od, dtype=np.int32)
+            a_clr = np.ascontiguousarray(v_clr, dtype=np.int32)
+            a_drl = np.ascontiguousarray(v_drl, dtype=np.int32)
+            a_cm = np.ascontiguousarray(v_cm, dtype=np.float32)
+            a_kd = np.ascontiguousarray(v_kind, dtype=np.int32)
+            self._ptr = lib.rt_create_ex(
+                self.W, self.H, self.L, self.K,
+                int(step_um), int(clearance_um), w_arr.ctypes.data,
+                int(self.n_via_types),
+                a_lo.ctypes.data, a_hi.ctypes.data, a_od.ctypes.data,
+                a_clr.ctypes.data, a_drl.ctypes.data, a_cm.ctypes.data, a_kd.ctypes.data,
+                int(hole_to_hole_um), self._static.ctypes.data, fv_ptr,
+            )
         if not self._ptr:
             raise RuntimeError("rt_create failed (invalid parameters or out of memory)")
         self._out_n = np.empty(self.M, dtype=np.int32)
         self._out_w = np.empty(self.M, dtype=np.int32)
+        self._out_vt = np.empty(self.M, dtype=np.int32)
 
     def _require_open(self) -> int:
         ptr = getattr(self, "_ptr", None)
@@ -225,7 +314,7 @@ class KernelHandle:
 
     def _validate_nodes_widths(self, nodes: np.ndarray, widths: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         n_a = _validate_int32_array(nodes, "nodes", 0, self.M - 1)
-        w_a = _validate_int32_array(widths, "widths", 0, self.K)
+        w_a = _validate_int32_array(widths, "widths", 0, self.K + self.n_via_types - 1)
         if n_a.size != w_a.size:
             raise ValueError(f"nodes length ({n_a.size}) != widths length ({w_a.size})")
         return n_a, w_a
@@ -253,9 +342,10 @@ class KernelHandle:
         if nid <= 0 or nid > _INT16_MAX:
             raise ValueError(f"net_id={nid} must be in [1, {_INT16_MAX}]")
         wc = _require_int(w_class, "w_class")
-        if wc < 0 or wc > self.K:
-            raise ValueError(f"w_class={wc} out of bounds [0, {self.K}]")
-        sz = self.N if wc == self.K else self.M
+        max_wc = self.K + self.n_via_types - 1
+        if wc < 0 or wc > max_wc:
+            raise ValueError(f"w_class={wc} out of bounds [0, {max_wc}]")
+        sz = self.N if wc >= self.K else self.M
         out = np.empty(sz, dtype=np.uint8)
         self._lib.rt_available(ptr, nid, wc, out.ctypes.data)
         return out
@@ -275,7 +365,12 @@ class KernelHandle:
         own_vias: np.ndarray,
         turn_cost: float = 2.2,
         phys_cost: Optional[np.ndarray] = None,
-    ) -> Tuple[np.ndarray, np.ndarray]:
+        *,
+        phys_cost_x: Optional[np.ndarray] = None,
+        phys_cost_y: Optional[np.ndarray] = None,
+        own_via_types: Optional[np.ndarray] = None,
+        return_via_types: bool = False,
+    ):
         ptr = self._require_open()
         nid = _require_int(net_id, "net_id")
         if nid <= 0 or nid > _INT16_MAX:
@@ -292,8 +387,16 @@ class KernelHandle:
             raise ValueError(f"layer_costs length ({lc_a.size}) != L ({self.L})")
         st_a = _validate_int32_array(starts, "starts", 0, self.M - 1)
         if st_a.size == 0:
-            return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.int32)
+            empty = np.empty(0, dtype=np.int32)
+            return (empty, empty, empty) if return_via_types else (empty, empty)
         ov_a = _validate_int32_array(own_vias, "own_vias", 0, self.M - 1)
+        ovt_ptr = 0
+        ovt_a = None
+        if own_via_types is not None:
+            ovt_a = _validate_int32_array(own_via_types, "own_via_types", 0, self.n_via_types - 1)
+            if ovt_a.size != ov_a.size:
+                raise ValueError(f"own_via_types length ({ovt_a.size}) != own_vias length ({ov_a.size})")
+            ovt_ptr = ovt_a.ctypes.data
         pc_ptr = 0
         pc_a = None
         if phys_cost is not None:
@@ -301,18 +404,37 @@ class KernelHandle:
             if pc_a.size != self.M:
                 raise ValueError(f"phys_cost size ({pc_a.size}) != M ({self.M})")
             pc_ptr = pc_a.ctypes.data
+        pcx_ptr = 0
+        pcy_ptr = 0
+        pcx_a = None
+        pcy_a = None
+        if phys_cost_x is not None or phys_cost_y is not None:
+            if phys_cost_x is None or phys_cost_y is None:
+                raise ValueError("phys_cost_x and phys_cost_y must both be supplied together")
+            pcx_a = np.ascontiguousarray(phys_cost_x, dtype=np.float32).ravel()
+            pcy_a = np.ascontiguousarray(phys_cost_y, dtype=np.float32).ravel()
+            if pcx_a.size != self.M or pcy_a.size != self.M:
+                raise ValueError(f"phys_cost_x/y size ({pcx_a.size}, {pcy_a.size}) != M ({self.M})")
+            pcx_ptr = pcx_a.ctypes.data
+            pcy_ptr = pcy_a.ctypes.data
+
         u_mask = _require_int(layer_mask, "layer_mask") & 0xFFFFFFFF
-        r = int(self._lib.rt_route_branch(
+        out_vt_ptr = self._out_vt.ctypes.data if return_via_types else 0
+        r = int(self._lib.rt_route_branch_ex(
             ptr, nid, st_a.ctypes.data, int(st_a.size), tgt,
             bw, ww, ct.c_uint32(u_mask), ct.c_float(present),
             lc_a.ctypes.data, ct.c_float(turn_cost), ct.c_float(hf), ct.c_float(via_cost),
-            ov_a.ctypes.data, int(ov_a.size), pc_ptr,
-            self._out_n.ctypes.data, self._out_w.ctypes.data, self.M,
+            ov_a.ctypes.data, ovt_ptr, int(ov_a.size),
+            pc_ptr, pcx_ptr, pcy_ptr,
+            self._out_n.ctypes.data, self._out_w.ctypes.data, out_vt_ptr, self.M,
         ))
         if r < 0:
             raise RuntimeError(f"rt_route_branch failed with error code {r}")
         if r == 0:
-            return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.int32)
+            empty = np.empty(0, dtype=np.int32)
+            return (empty, empty, empty) if return_via_types else (empty, empty)
+        if return_via_types:
+            return self._out_n[:r].copy(), self._out_w[:r].copy(), self._out_vt[:r].copy()
         return self._out_n[:r].copy(), self._out_w[:r].copy()
 
     def route_plane_drop(

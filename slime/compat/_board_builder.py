@@ -76,6 +76,7 @@ class _FallbackExtractedBoard:
     slot_clr_mm: float = 0.0
     rule_keepouts: List[Tuple[Set[int], bool, bool, sh.Geometry]] = field(default_factory=list)
     fp_bodies: List[sh.Geometry] = field(default_factory=list)
+    fp_bodies_back: List[sh.Geometry] = field(default_factory=list)
     pin_node_fallbacks: List[str] = field(default_factory=list)
     _locked_obstacles_by_layer: Dict[int, List[Tuple[str, sh.Geometry, float, bool]]] = field(default_factory=dict)
     _pour_geoms_by_net: Dict[str, List[Tuple[int, sh.Geometry]]] = field(default_factory=dict)
