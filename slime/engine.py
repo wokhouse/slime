@@ -9,30 +9,48 @@ from __future__ import annotations
 
 import ctypes
 import math
-import os
 import socket
 import struct
 import threading
 import time
+import warnings
 import weakref
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import lru_cache
-from pathlib import Path
 from urllib.parse import urlsplit
 
 import numpy as np
 import shapely as sh
 
-from .model import BoardSpec, BranchSpec, DetourResult, NetSpec, Pose, architectural_metrics, verify_hard_geometry
+from .config import (
+    DEFAULT_CONNECT_TIMEOUT_S,
+    DEFAULT_DETOUR_GRID_MM,
+    DEFAULT_GRID_NM,
+    DEFAULT_REMOTE,
+    MAX_WIRE_FRAME_BYTES,
+    resolve_remote_url,
+    resolve_slime_lib,
+)
+from .detour import BranchSpec, DetourResult
+from .model import BoardSpec, NetSpec, Pose, architectural_metrics, verify_hard_geometry
+
+# Bounds mirrored from slime/cpp/slime_proto.h so bad requests fail fast before transport.
+_MAX_COORD_NM = 1_000_000_000_000
+_MAX_GAP_NM = 1_000_000_000
+_MAX_SEEDS = 32
+_MAX_NUM_THREADS = 64
+_MAX_PATHFINDER_ITERS = 200
+_MAX_OT_ITERS = 500
+_MAX_ALNS_BUDGET_MS = 600_000.0
 
 
 @dataclass(frozen=True)
 class SlimeConfig:
     seeds: Sequence[int] = (42, 7, 13, 29)
     angle_mode: str | int = 'cardinal'
-    sat_step_nm: int = 250_000
-    detour_grid_mm: float = .20
+    sat_step_nm: int = DEFAULT_GRID_NM
+    detour_grid_mm: float = DEFAULT_DETOUR_GRID_MM
     enable_cg_alns: bool = True
     alns_budget_ms: float = 250.
     pathfinder_iters: int = 4
@@ -47,7 +65,6 @@ class SlimeConfig:
     remote_url: str | None = None
     verify: bool = False
     compute_metrics: bool = True
-    physarum_feedback_epochs: int = 1
 
 
 def _polygons(g):
@@ -81,10 +98,12 @@ class _Writer:
             self.put(f'{len(values)}{fmt}', *values)
 
     def ring(self, ring):
-        # Shapely closes every ring. RF accepts open rings, avoiding a zero-length edge.
+        # Shapely closes every ring. Slime accepts open rings, avoiding a zero-length edge.
         xy = sh.get_coordinates(ring)[:-1]
         if not 3 <= len(xy) <= 1_000_000 or not np.isfinite(xy).all():
             raise ValueError('invalid SL01 ring')
+        if float(np.abs(xy).max()) > _MAX_COORD_NM:
+            raise ValueError('SL01 ring coordinate exceeds +/-1 km bound')
         self.put('I', len(xy))
         self.buf.extend(np.rint(xy).astype('<i8').tobytes())
 
@@ -109,18 +128,71 @@ class _Writer:
             self.poly(p)
 
 
+def _is_nonneg_int(value) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _is_nonneg_finite(value) -> bool:
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
 def encode_board_request(spec: BoardSpec, config: SlimeConfig | None = None, *,
                          mode: int = 0, branches: Sequence[BranchSpec] = ()) -> bytes:
     """Serialize SL01 (0 portfolio, 1 single, 2 incremental) exactly as slime_wire.hpp."""
     cfg = config or SlimeConfig()
+    if isinstance(cfg.angle_mode, bool):
+        raise ValueError('angle_mode must not be a bool')
+    if isinstance(mode, bool) or mode not in (0, 1, 2):
+        raise ValueError('invalid solve mode')
     angle = {'cardinal': 0, 'octilinear': 1, 'radial_rim': 2}.get(cfg.angle_mode, cfg.angle_mode)
-    if spec.face not in ('F', 'B') or mode not in (0, 1, 2) or angle not in (0, 1, 2):
-        raise ValueError('invalid face, solve mode or angle mode')
-    if not cfg.seeds or any(not 0 <= s <= 0xffffffff for s in cfg.seeds):
-        raise ValueError('seeds must be nonempty uint32 values')
-    if (cfg.sat_step_nm <= 0 or not math.isfinite(cfg.detour_grid_mm) or cfg.detour_grid_mm < 1e-6
-            or cfg.num_threads < 0 or not 0 <= cfg.alns_budget_ms < math.inf):
-        raise ValueError('invalid grid, thread count or ALNS budget')
+    if spec.face not in ('F', 'B') or type(angle) is not int or angle not in (0, 1, 2):
+        raise ValueError('invalid face or angle mode')
+    if (
+        isinstance(cfg.seeds, (str, bytes))
+        or not cfg.seeds
+        or len(cfg.seeds) > _MAX_SEEDS
+        or any(type(s) is not int or not 0 <= s <= 0xFFFFFFFF for s in cfg.seeds)
+    ):
+        raise ValueError(f'seeds must be 1..{_MAX_SEEDS} uint32 integers')
+    if (
+        type(cfg.sat_step_nm) is not int
+        or cfg.sat_step_nm <= 0
+        or not _is_nonneg_finite(cfg.detour_grid_mm)
+        or cfg.detour_grid_mm < 1e-6
+        or not _is_nonneg_int(cfg.num_threads)
+        or cfg.num_threads > _MAX_NUM_THREADS
+        or not _is_nonneg_finite(cfg.alns_budget_ms)
+        or cfg.alns_budget_ms > _MAX_ALNS_BUDGET_MS
+        or not _is_nonneg_finite(cfg.porosity_strength)
+        or not _is_nonneg_int(cfg.pathfinder_iters)
+        or cfg.pathfinder_iters > _MAX_PATHFINDER_ITERS
+        or not _is_nonneg_int(cfg.ot_max_iters)
+        or cfg.ot_max_iters > _MAX_OT_ITERS
+    ):
+        raise ValueError('invalid grid, thread count, iteration count, porosity or ALNS budget')
+    for gap_name, gap_val in (
+        ('gap_nm', spec.gap_nm),
+        ('copper_gap_nm', spec.copper_gap_nm),
+        ('ink_pad_gap_nm', spec.ink_pad_gap_nm),
+        ('ink_fab_gap_nm', spec.ink_fab_gap_nm),
+    ):
+        if type(gap_val) is not int or not 0 <= gap_val <= _MAX_GAP_NM:
+            raise ValueError(f'invalid {gap_name}: {gap_val!r}')
+    if (spec.edge_poly is None or spec.edge_poly.is_empty) and (
+        spec.allowed_poly is None or spec.allowed_poly.is_empty
+    ):
+        raise ValueError('missing board outline')
+    if (
+        spec.symmetry_x_nm is not None
+        or spec.symmetry_y_nm is not None
+        or spec.fixed_pair_exceptions
+    ):
+        warnings.warn(
+            'SL01 wire format does not serialize symmetry_x_nm, symmetry_y_nm, '
+            'or fixed_pair_exceptions; these fields will be ignored by the C++ solver.',
+            UserWarning,
+            stacklevel=2,
+        )
     warm = cfg.warm_poses or {}
     if warm and warm.keys() != spec.parts.keys():
         raise ValueError('warm_poses must be empty or contain exactly the board references')
@@ -165,6 +237,8 @@ def encode_board_request(spec: BoardSpec, config: SlimeConfig | None = None, *,
     w.polys(g for _, g in spec.ink_polys)
     w.put('I', len(ids))
     for ref, part in spec.parts.items():
+        if not math.isfinite(part.ang0_deg) or any(not math.isfinite(a) for a in part.allowed_angles):
+            raise ValueError(f'non-finite angle on part {ref}')
         w.put('i', ids[ref])
         w.string(ref)
         fab = part.fab0 is not None and not part.fab0.is_empty
@@ -185,6 +259,8 @@ def encode_board_request(spec: BoardSpec, config: SlimeConfig | None = None, *,
     obstacles = [(ob, p) for ob in spec.obstacles for p in _polygons(ob.poly)]
     w.put('I', len(obstacles))
     for ob, p in obstacles:
+        if type(ob.gap_nm) is not int or not 0 <= ob.gap_nm <= _MAX_GAP_NM:
+            raise ValueError(f'invalid obstacle gap_nm on {ob.id}: {ob.gap_nm!r}')
         w.string(ob.id)
         w.string(ob.kind)
         w.put('q', ob.gap_nm)
@@ -192,12 +268,18 @@ def encode_board_request(spec: BoardSpec, config: SlimeConfig | None = None, *,
     rules = [(rule, p) for rule in spec.moving_rules for p in _polygons(rule.poly0)]
     w.put('I', len(rules))
     for rule, p in rules:
+        if not rule.owners:
+            raise ValueError(f'empty rule owners on {rule.id}')
+        if type(rule.gap_nm) is not int or not 0 <= rule.gap_nm <= _MAX_GAP_NM:
+            raise ValueError(f'invalid moving rule gap_nm on {rule.id}: {rule.gap_nm!r}')
         w.string(rule.id)
         w.put('Bq', rule.keep_angle_fixed, rule.gap_nm)
         w.vector('i', [part_id(r) for r in rule.owners])
         w.poly(p)
     w.put('I', len(nets))
     for i, net in enumerate(nets):
+        if not math.isfinite(net.weight) or not math.isfinite(net.width_mm):
+            raise ValueError(f'non-finite weight or width_mm on net {net.name}')
         w.put('i', i)
         w.string(net.name)
         w.put('iddI', net.tier, net.weight, net.width_mm, len(net.pins))
@@ -205,6 +287,8 @@ def encode_board_request(spec: BoardSpec, config: SlimeConfig | None = None, *,
             w.put('ii', *pin(key))
     w.put('I', len(branches))
     for br in branches:
+        if not math.isfinite(br.width_mm) or not math.isfinite(br.weight):
+            raise ValueError(f'non-finite width_mm or weight on branch {br.id}')
         w.string(br.id)
         w.put('i', net_ids.get(br.net, -1))
         w.string(br.net)
@@ -221,6 +305,8 @@ def encode_board_request(spec: BoardSpec, config: SlimeConfig | None = None, *,
     if warm:
         for ref in ids:
             q = warm[ref]
+            if not math.isfinite(q.ang_deg):
+                raise ValueError(f'non-finite warm pose angle on {ref}')
             w.put('qqd', q.x_nm, q.y_nm, q.ang_deg)
     w.vector('i', [part_id(r) for r in cfg.dirty_parts])
     return bytes(w.buf)
@@ -361,28 +447,28 @@ def decode_solve_response(data: bytes, spec: BoardSpec, *, verify: bool = False,
                            hard_error, seed, accepted, runtime, timings, metrics)
 
 
-DEFAULT_REMOTE = ''
-_LIBRARY = Path(__file__).with_name('cpp') / 'libslime.so'
-_MAX_FRAME = 64 * 1024 * 1024
+_LIBRARY = resolve_slime_lib()
+_MAX_FRAME = MAX_WIRE_FRAME_BYTES
 
 
 @lru_cache(maxsize=1)
 def _library():
+    lib_path = _LIBRARY
     try:
-        lib = ctypes.CDLL(str(_LIBRARY))
+        lib = ctypes.CDLL(str(lib_path))
     except OSError as e:
-        raise RuntimeError(f'cannot load {_LIBRARY}; run {_LIBRARY.with_name("build_and_deploy.sh")}: {e}') from e
+        raise RuntimeError(f'cannot load {lib_path}; run {lib_path.with_name("build_and_deploy.sh")}: {e}') from e
     lib.slime_solve_binary.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_void_p),
                                     ctypes.POINTER(ctypes.c_size_t)]
     lib.slime_solve_binary.restype = ctypes.c_int
     lib.slime_free_buffer.argtypes = [ctypes.c_void_p]
     lib.slime_free_buffer.restype = None
-    lib.slime_version_string.argtypes = []
-    lib.slime_version_string.restype = ctypes.c_char_p
     return lib
 
 
 def _solve_local(request: bytes) -> bytes:
+    if not isinstance(request, bytes):
+        request = bytes(request)
     lib = _library()
     out, n = ctypes.c_void_p(), ctypes.c_size_t()
     status = lib.slime_solve_binary(request, len(request), ctypes.byref(out), ctypes.byref(n))
@@ -396,13 +482,27 @@ def _solve_local(request: bytes) -> bytes:
             lib.slime_free_buffer(out)
 
 
-def _recv_exact(sock: socket.socket, size: int) -> bytes:
+class _CleanZeroByteEOF(ConnectionError):
+    """Raised when a reused keep-alive peer closed cleanly before sending any reply bytes."""
+
+
+def _recv_exact(sock: socket.socket, size: int, *, deadline: float | None = None,
+                flag_zero_eof: bool = False) -> bytes:
     buf = bytearray(size)
     rest = memoryview(buf)
+    received = 0
     while rest:
+        if deadline is not None:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError('Slime frame receive deadline exceeded')
+            sock.settimeout(rem)
         count = sock.recv_into(rest)
         if not count:
+            if flag_zero_eof and received == 0:
+                raise _CleanZeroByteEOF('EOF before Slime reply header')
             raise ConnectionError('EOF during Slime frame')
+        received += count
         rest = rest[count:]
     return bytes(buf)
 
@@ -413,18 +513,28 @@ class RemoteSolverClient:
     Pass client= to solve_slime* for automatic fallback. A reply to either op
     is a u32 little-endian size followed by that many payload bytes.
     """
-    def __init__(self, remote_url: str = DEFAULT_REMOTE, *, connect_timeout: float = .15,
+    def __init__(self, remote_url: str = DEFAULT_REMOTE, *,
+                 connect_timeout: float = DEFAULT_CONNECT_TIMEOUT_S,
                  timeout: float = 60.):
-        endpoint = urlsplit(remote_url if '://' in remote_url else 'tcp://' + remote_url)
+        cleaned = str(remote_url).strip()
+        endpoint = urlsplit(cleaned if '://' in cleaned else 'tcp://' + cleaned)
         if (endpoint.scheme != 'tcp' or not endpoint.hostname or not endpoint.port
                 or endpoint.username is not None or endpoint.path or endpoint.query or endpoint.fragment):
             raise ValueError('expected Slime host:port or tcp://host:port')
-        self.remote_url = remote_url
+        if (not _is_nonneg_finite(connect_timeout) or connect_timeout <= 0
+                or not _is_nonneg_finite(timeout) or timeout <= 0):
+            raise ValueError('connect_timeout and timeout must be positive finite numbers')
+        self.remote_url = cleaned
         self.address = (endpoint.hostname, endpoint.port)
-        self.connect_timeout = connect_timeout
-        self.timeout = timeout
+        self.connect_timeout = float(connect_timeout)
+        self.timeout = float(timeout)
         self._lock = threading.RLock()
         self._sock: socket.socket | None = None
+
+    @property
+    def is_connected(self) -> bool:
+        with self._lock:
+            return self._sock is not None
 
     def __enter__(self):
         return self
@@ -442,22 +552,38 @@ class RemoteSolverClient:
         if len(data) > _MAX_FRAME:
             raise ValueError('request exceeds SLT1 frame limit')
         with self._lock:
-            try:
-                if self._sock is None:
-                    self._sock = socket.create_connection(self.address, self.connect_timeout)
-                    self._release = weakref.finalize(self, self._sock.close)
-                    self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                sock = self._sock
-                sock.settimeout(self.timeout if op else self.connect_timeout)
-                sock.sendall(struct.pack('<4sII', b'SLT1', op, len(data)) + data)
-                size, = struct.unpack('<I', _recv_exact(sock, 4))
-                if not 0 < size <= (_MAX_FRAME if op else 4096):
-                    raise ConnectionError(f'invalid SLT1 reply length: {size}')
-                return _recv_exact(sock, size)
-            except BaseException:
-                # Never reuse a failed or interrupted frame.
-                self.close()
-                raise
+            for attempt in range(2):
+                reused = self._sock is not None
+                call_timeout = self.timeout if op else self.connect_timeout
+                deadline = time.monotonic() + call_timeout
+                try:
+                    if self._sock is None:
+                        self._sock = socket.create_connection(self.address, self.connect_timeout)
+                        self._release = weakref.finalize(self, self._sock.close)
+                        self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    sock = self._sock
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        raise TimeoutError('Slime call deadline exceeded')
+                    sock.settimeout(rem)
+                    sock.sendall(struct.pack('<4sII', b'SLT1', op, len(data)))
+                    if data:
+                        sock.sendall(data)
+                    hdr = _recv_exact(sock, 4, deadline=deadline, flag_zero_eof=reused)
+                    size, = struct.unpack('<I', hdr)
+                    if not 0 < size <= (_MAX_FRAME if op else 4096):
+                        raise ConnectionError(f'invalid SLT1 reply length: {size}')
+                    return _recv_exact(sock, size, deadline=deadline)
+                except (_CleanZeroByteEOF, BrokenPipeError, ConnectionResetError):
+                    # Idle keep-alive socket was recycled by the server before replying: retry once fresh.
+                    self.close()
+                    if reused and attempt == 0:
+                        continue
+                    raise
+                except BaseException:
+                    # Never reuse a failed or interrupted frame.
+                    self.close()
+                    raise
 
     def health(self) -> str:
         payload = self._call(0, b'')
@@ -487,6 +613,7 @@ class _Connections(threading.local):
                 self.client.close()
             self.client = RemoteSolverClient(url)
             self.retry_at = 0.
+            self.failure = None
         return self.client
 
 
@@ -496,30 +623,37 @@ _connections = _Connections()
 def _solve(spec, cfg, mode, branches, remote_url, client, verify):
     request = encode_board_request(spec, cfg, mode=mode, branches=branches)
     options = {'verify': cfg.verify if verify is None else verify, 'compute_metrics': cfg.compute_metrics}
-    url = cfg.remote_url if remote_url is None else remote_url
-    if url is None:
-        url = os.environ.get('SLIME_SOLVER_REMOTE', os.environ.get('PCB_SOLVER_REMOTE', DEFAULT_REMOTE))
+    raw_url = cfg.remote_url if remote_url is None else remote_url
+    url = resolve_remote_url(raw_url)
+    if url.lower() in ('off', '0'):
+        url = ''
     fallback = None
     cached = client is None
-    if cached and url.strip().lower() not in ('', 'local', 'off', '0'):
+    if cached and url:
         client = _connections.get(url)
         if time.monotonic() < _connections.retry_at:
             fallback = _connections.failure
             client = None
     if client is not None:
+        raw_reply = None
         try:
             # Probe once per auto-connection, before disclosing the board or
             # committing to the longer solve timeout. Keep hot calls to one RTT.
-            if cached and client._sock is None:
+            if cached and not client.is_connected:
                 client.health()
-            result = decode_solve_response(client.solve_binary(request), spec, **options)
-        except (OSError, ValueError) as e:
+            raw_reply = client.solve_binary(request)
+        except OSError as e:
             client.close()
             fallback = f'{client.remote_url}: {e}'
             if cached:
                 _connections.failure = fallback
                 _connections.retry_at = time.monotonic() + 2.
         else:
+            if cached:
+                _connections.failure = None
+                _connections.retry_at = 0.
+            # Do not conflate wire-format decode errors with remote transport outages.
+            result = decode_solve_response(raw_reply, spec, **options)
             result.backend = 'remote'
             return result
     try:

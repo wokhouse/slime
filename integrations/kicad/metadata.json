@@ -1,0 +1,26 @@
+{
+  "$schema": "https://go.kicad.org/pcm/schemas/v2",
+  "name": "Slime PCB",
+  "description": "Biomimetic Physarum PCB floorplanner and multi-layer autorouter (KiCad 9/10/11 pure IPC plugin).",
+  "description_full": "Connects KiCad's pure-IPC API (kicad-python / kipy) to the local slime floorplanner and negotiated multi-layer autorouter with single-commit atomic undo.",
+  "identifier": "com.github.wokhouse.slime",
+  "type": "plugin",
+  "author": {
+    "name": "Jade Fung",
+    "contact": {
+      "web": "https://github.com/wokhouse/slime"
+    }
+  },
+  "license": "MIT",
+  "resources": {
+    "homepage": "https://github.com/wokhouse/slime"
+  },
+  "versions": [
+    {
+      "version": "0.2.0",
+      "status": "development",
+      "kicad_version": "9.0",
+      "runtime": "ipc"
+    }
+  ]
+}

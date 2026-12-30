@@ -11,7 +11,9 @@ import tempfile
 import time
 from pathlib import Path
 
-ARCHIVE = Path.home() / "projects/gameyboy-cart/layout/stage-2c/check-48"
+ARCHIVE = Path(
+    os.environ.get("SLIME_REPLAY_ARCHIVE", str(Path.home() / "projects/replay-archive"))
+)
 PIN = "b26f35b92117b9e8edb09c2549cefb7bb74071af5a96b357f560ed17335b5da0"
 
 

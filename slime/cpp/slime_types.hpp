@@ -1,8 +1,10 @@
 #pragma once
 
 #include <array>
+#include <cctype>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -10,6 +12,25 @@ namespace slime {
 
 constexpr int64_t NM = 1'000'000LL;
 constexpr double PI = 3.14159265358979323846;
+
+// Shared ground-net classifier: strips leading KiCad `/.../` sheet prefix and
+// performs case-insensitive exact match against common ground/return net names.
+inline bool is_ground_net(std::string_view name) {
+    const auto slash = name.rfind('/');
+    if (slash != std::string_view::npos) name.remove_prefix(slash + 1);
+    while (!name.empty() && std::isspace(static_cast<unsigned char>(name.front())))
+        name.remove_prefix(1);
+    while (!name.empty() && std::isspace(static_cast<unsigned char>(name.back())))
+        name.remove_suffix(1);
+    if (name.size() < 3 || name.size() > 4) return false;
+    char buf[4];
+    for (size_t i = 0; i < name.size(); ++i)
+        buf[i] = static_cast<char>(std::toupper(static_cast<unsigned char>(name[i])));
+    const std::string_view up(buf, name.size());
+    return up == "GND" || up == "AGND" || up == "DGND" || up == "PGND" ||
+           up == "GNDA" || up == "GNDD" || up == "GNDP" ||
+           up == "VSS" || up == "AVSS" || up == "DVSS";
+}
 
 struct Pt {
     int64_t x = 0;

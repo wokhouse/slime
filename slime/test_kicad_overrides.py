@@ -516,7 +516,12 @@ class OverrideTests(ScratchTest):
         for key, value in opts.solver.items():
             if key != "seeds":
                 self.assertEqual(getattr(config, key), value)
-        self.assertEqual(verify_hard_geometry(changed, updated), [])
+        # Warm pose keeps C1 at native 0.0 deg while overrides restrict C1 to [90, 270]
+        self.assertEqual(verify_hard_geometry(changed, updated), ["forbidden_angle:C1:0.0"])
+        c1_pose = updated["C1"]
+        legal = dict(updated)
+        legal["C1"] = Pose(c1_pose.x_nm, c1_pose.y_nm, 90.0)
+        self.assertEqual(verify_hard_geometry(changed, legal), [])
         changed.nets[0].pins.clear()
         changed.parts["U2"].pads.clear()
         self.assertEqual(spec, make_two_onion_board())

@@ -83,30 +83,51 @@ We placed and routed a 54 mm 2-layer audio and ESP32 pendant end to end with `sl
 You need Python 3.11 or later, KiCad 10 (`kicad-cli` and `pcbnew`), `numpy`, `scipy`, `shapely`, and a C/C++20 compiler (`g++`, `clang`, or `zig cc`).
 
 ```bash
-# Create venv inheriting system KiCad pcbnew bindings
+# Create venv inheriting system KiCad pcbnew bindings and install slime (pyproject.toml)
 uv venv --system-site-packages --python /usr/bin/python3 .venv
-uv pip install --python .venv/bin/python -r requirements.txt
+uv pip install --python .venv/bin/python -e .
+# Or with standard pip (pass `--seed` so `.venv/bin/pip` is installed):
+# uv venv --seed --system-site-packages --python /usr/bin/python3 .venv
+# .venv/bin/pip install -e .
 
-# Build native C++20 shared library (and optional CUDA slime_server if nvcc is installed)
-make -C slime/cpp all
+# Build native C++20 shared library (plus optional CUDA slime_server) and run C++ tests
+make -C slime/cpp all test
 
-# Place an unrouted KiCad 10 board
-.venv/bin/python -B -m slime plan board.kicad_pcb -o /tmp/slime-plan --angle-mode octilinear
+# Place an unrouted KiCad 10 board (or activate `.venv/bin/activate` and run `slime`)
+.venv/bin/slime plan board.kicad_pcb -o /tmp/slime-plan --angle-mode octilinear
 
 # Route a KiCad 10 board with Physarum guidance + pure 0/45/90 straightening + KiCad DRC
-.venv/bin/python -B -m slime route board.kicad_pcb -o /tmp/slime-route
+.venv/bin/slime route board.kicad_pcb -o /tmp/slime-route
 
-# Run unit test suites
-.venv/bin/python -B -m slime selftest
+# Run Python unit test suites
+.venv/bin/slime selftest
 .venv/bin/python -B -m slime.route selftest
 ```
+
+## Drop-in compatibility & KiCad 9/10/11 plugin
+
+Install `slime-pcb` (`pip install -e .`) to expose `slime`, `slime-freerouting`, and `slime-serve` alongside existing KiCad and autorouter toolchains.
+
+- **`slime-freerouting` / `slime freerouting`** — Drop-in Freerouting CLI shim supporting Specctra `.dsn`/`.ses`, `tscircuit` `SimpleRouteJson`, and native `.kicad_pcb` inputs, plus `--feature_flags.load_adjacent_files=true` (auto-loading `.kicad_pro`/`.kicad_pcb`/`.kicad_dru`/`.rules`), `--slime.stitch-gnd`, `-drc`, and `--router.result_json`.
+  ```bash
+  slime-freerouting -de board.dsn -do board.ses --feature_flags.load_adjacent_files=true --slime.stitch-gnd -drc drc.json --router.result_json result.json
+  ```
+- **`slime serve` / `slime-serve`** — Runs a local HTTP server (`--host 127.0.0.1 --port 37864` by default) implementing the Freerouting REST API v1 (`/v1/*` with SSE streaming and OpenAPI 3.0.3), `tscircuit` `/autorouting/*` `SimpleRouteJson` endpoints, and MCP JSON-RPC at `POST /v1/mcp` (`slime_route`, `slime_place`, `slime_build`, `slime_drc`, `slime_audit`, `slime_status`). Auth fails closed unless `--api-key` / `SLIME_API_KEY` is provided or `--no-auth` is explicitly passed on loopback.
+  ```bash
+  slime serve --host 127.0.0.1 --port 37864 --no-auth
+  ```
+- **`slime daemon`** — Runs a bidirectional UTF-8 NDJSON stdio daemon for headless integration, progress streaming, and cooperative cancellation.
+- **`integrations/kicad/`** — Pure-IPC KiCad 9/10/11 plugin (`kicad-python` / `kipy`, install optional extra `.[ipc]`) exposing one-click **Autoroute**, **Floorplan**, and **Place & Route** actions with single-commit atomic undo. Build and validate the PCM v2 package with:
+  ```bash
+  python3 integrations/kicad/build_pcm_zip.py
+  ```
 
 ## Optional network offload (compute & 3D rendering)
 
 `slime` runs locally on CPU by default. If you have a faster multi-core or CUDA GPU workstation on your LAN or VPN, you can offload heavy steps over the network:
 
 1. Remote C++20 / CUDA `slime_server`:
-   - Build and start the TCP server on the remote machine (`make -C slime/cpp all && ./slime/cpp/slime_server 0.0.0.0 8741`), or sync, build, deploy, and smoke-test from your client with:
+   - Build and start the TCP server bound to loopback by default (`make -C slime/cpp all && ./slime/cpp/slime_server 127.0.0.1 8741`); if offloading across a private VPN or trusted LAN, pass your VPN/LAN interface address instead of `127.0.0.1` (the binary solver protocol does not authenticate clients). Or sync, build, deploy, and smoke-test from your client with:
      ```bash
      SLIME_REMOTE_HOST=<gpu-host> bash slime/cpp/build_and_deploy.sh
      ```

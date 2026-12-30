@@ -1,20 +1,178 @@
-"""Universal KiCad 10 native board extractor and Shapely-rasterized static obstacle builder."""
+"""Universal KiCad 10 native board extractor and exact Shapely pixel-center obstacle builder."""
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
+import fnmatch
+import json
+import logging
 import math
 from pathlib import Path
-import shutil
+import re
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 import shapely as sh
+from shapely.affinity import rotate
 
-from slime._kicad import get_pcbnew, shape_poly_set_to_shapely
-from slime.sexpr_io import clone_non_keepout_zones_sexpr, parse_kicad_dru
+from slime._kicad import (
+    append_kicad_zones_sexpr,
+    extract_kicad_zones_sexpr,
+    pcbnew,
+    shape_poly_set_to_shapely,
+)
+from slime.config import DEFAULT_MARGINS, NM
+from slime.io_utils import atomic_write_text
+from slime.route.config import DEFAULT_MAX_GRID_CELLS
 
-NM = 1_000_000
+log = logging.getLogger(__name__)
+
+_INT16_MAX = 32767
+_DRU_HOLE_CLR_RE = re.compile(r"hole_clearance\s*\(\s*min\s+([0-9]+(?:\.[0-9]+)?)\s*(mm|um)\b", re.IGNORECASE)
+_DRU_SLOT_OR_INNER_RE = re.compile(r"\b(?:slot|oval|inner)\b|in\d+\.cu", re.IGNORECASE)
+
+
+def _strip_dru_comments(text: str) -> str:
+    """Strip `#` line comments from `.kicad_dru` while preserving quoted strings."""
+    out: List[str] = []
+    in_quote = False
+    esc = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_quote:
+            out.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_quote = False
+            i += 1
+        else:
+            if ch == '"':
+                in_quote = True
+                out.append(ch)
+                i += 1
+            elif ch == "#":
+                nl = text.find("\n", i + 1)
+                if nl < 0:
+                    break
+                out.append("\n")
+                i = nl + 1
+            else:
+                out.append(ch)
+                i += 1
+    return "".join(out)
+
+
+def _iter_sexpr_blocks(text: str) -> List[str]:
+    """Return all top-level balanced `(...)` blocks in a `.kicad_dru` document."""
+    blocks: List[str] = []
+    in_quote = False
+    esc = False
+    depth = 0
+    start = -1
+    for i, ch in enumerate(text):
+        if in_quote:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_quote = False
+            continue
+        if ch == '"':
+            in_quote = True
+        elif ch == "(":
+            if depth == 0:
+                start = i
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0 and start >= 0:
+                blocks.append(text[start : i + 1])
+                start = -1
+            elif depth < 0:
+                depth = 0
+    return blocks
+
+
+def _extract_child_subforms(block: str, head_names: Set[str]) -> List[str]:
+    """Extract direct child `(head ...)` subforms from a single balanced S-expression block."""
+    found: List[str] = []
+    in_quote = False
+    esc = False
+    depth = 0
+    child_start = -1
+    for i, ch in enumerate(block):
+        if in_quote:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_quote = False
+            continue
+        if ch == '"':
+            in_quote = True
+        elif ch == "(":
+            depth += 1
+            if depth == 2:
+                child_start = i
+        elif ch == ")":
+            if depth == 2 and child_start >= 0:
+                sub = block[child_start : i + 1]
+                tok = sub[1:].lstrip().split(None, 1)[0].rstrip(")") if len(sub) > 2 else ""
+                if tok.lower() in head_names:
+                    found.append(sub)
+                child_start = -1
+            depth -= 1
+            if depth <= 0:
+                break
+    return found
+
+
+def _parse_dru_hole_clearances(dru_text: str, base_hole_um: int) -> Tuple[int, int]:
+    """Parse `.kicad_dru` `(rule ...)` hole_clearance constraints respecting actual rule scope.
+
+    Only treats a rule as `slot_clr_mm`-scoped when its `(condition ...)` or `(layer ...)` clause
+    mentions slot/oval drills or inner layers; unconditional / general `hole_clearance` rules
+    raise both `hole_clr_um` and `slot_clr_um`.
+    """
+    clean = _strip_dru_comments(dru_text)
+    dru_hole_um = base_hole_um
+    dru_slot_um = base_hole_um
+    for blk in _iter_sexpr_blocks(clean):
+        head = blk[1:].lstrip().split(None, 1)[0].rstrip(")") if len(blk) > 2 else ""
+        if head.lower() != "rule":
+            continue
+        matches = list(_DRU_HOLE_CLR_RE.finditer(blk))
+        if not matches:
+            continue
+        scope_forms = _extract_child_subforms(blk, {"condition", "layer"})
+        scope_txt = " ".join(scope_forms)
+        is_slot_or_inner = bool(scope_txt and _DRU_SLOT_OR_INNER_RE.search(scope_txt))
+        for m in matches:
+            raw_val = float(m.group(1))
+            unit = m.group(2).lower()
+            val_um = math.ceil(raw_val * 1000.0 - 1e-9) if unit == "mm" else math.ceil(raw_val - 1e-9)
+            if is_slot_or_inner:
+                dru_slot_um = max(dru_slot_um, val_um)
+            else:
+                dru_hole_um = max(dru_hole_um, val_um)
+                dru_slot_um = max(dru_slot_um, val_um)
+    return dru_hole_um, dru_slot_um
+
+
+def _parse_kicad_netclass_tokens(raw_name: str) -> Set[str]:
+    """Normalize KiCad 10 composite netclass string (e.g. `'Power,Default'` -> `{'Power'}`)."""
+    parts = [tok.strip() for tok in str(raw_name or "").split(",") if tok.strip()]
+    if not parts:
+        return {"Default"}
+    non_default = [p for p in parts if p != "Default"]
+    return set(non_default) if non_default else {"Default"}
 
 
 @dataclass
@@ -65,10 +223,22 @@ class ExtractedBoard:
     pin_nodes: Dict[str, Tuple[int, List[Tuple[float, float]]]]  # pad_key -> (grid_node, escape_stub_pts_mm)
     slot_holes: List[sh.Geometry] = field(default_factory=list)
     slot_clr_mm: float = 0.0
+    # Optional metadata cached from the single LoadBoard pass (defaults empty for backward compat)
+    rule_keepouts: List[Tuple[Set[int], bool, bool, sh.Geometry]] = field(default_factory=list)
+    fp_bodies: List[sh.Geometry] = field(default_factory=list)
+    pin_node_fallbacks: List[str] = field(default_factory=list)
+    pour_layers: Dict[str, Set[str]] = field(default_factory=dict)
+    pour_polys: Dict[str, sh.Geometry] = field(default_factory=dict)
+    pour_polys_by_layer: Dict[str, Dict[str, sh.Geometry]] = field(default_factory=dict)
+    net_classes: Dict[str, Set[str]] = field(default_factory=dict)
 
 
 def _poly_set_to_shapely(ps) -> sh.Geometry:
-    return shape_poly_set_to_shapely(ps, scale=1.0 / NM)
+    """Convert a KiCad SHAPE_POLY_SET to a Shapely geometry in mm, preserving interior holes."""
+    g = shape_poly_set_to_shapely(ps, unit="mm", fix_invalid=True, allow_empty=True)
+    if g.is_empty:
+        return sh.Polygon()
+    return g
 
 
 def restore_donor_copper_zones(target_pcb: Path, donor_pcb: Path) -> int:
@@ -76,15 +246,27 @@ def restore_donor_copper_zones(target_pcb: Path, donor_pcb: Path) -> int:
 
     Preserves ALL target footprints, poses, and rule areas (including translated L1 LX relief!).
     """
-    k = get_pcbnew()
+    k = pcbnew()
     bt = k.LoadBoard(str(target_pcb))
     existing_pours = [z for z in bt.Zones() if not z.GetIsRuleArea()]
     if existing_pours:
         return len(existing_pours)
 
-    merged = clone_non_keepout_zones_sexpr(donor_pcb.read_text(), target_pcb.read_text())
-    target_pcb.write_text(merged)
+    bd = k.LoadBoard(str(donor_pcb))
+    donor_pours = [z for z in bd.Zones() if not z.GetIsRuleArea()]
+    if not donor_pours:
+        return 0
 
+    t_text = target_pcb.read_text(encoding="utf-8")
+    d_text = donor_pcb.read_text(encoding="utf-8")
+    added = extract_kicad_zones_sexpr(d_text, include_keepouts=False, strip_filled=True)
+    if not added:
+        return 0
+
+    merged = append_kicad_zones_sexpr(t_text, added)
+    atomic_write_text(target_pcb, merged)
+
+    # Re-open with pcbnew to normalize net IDs of the restored zones by net name & save cleanly
     b2 = k.LoadBoard(str(target_pcb))
     by_name = {b2.FindNet(i).GetNetname(): b2.FindNet(i) for i in range(b2.GetNetCount()) if b2.FindNet(i)}
     cnt = 0
@@ -93,17 +275,19 @@ def restore_donor_copper_zones(target_pcb: Path, donor_pcb: Path) -> int:
             nn = z.GetNetname()
             if nn in by_name:
                 z.SetNet(by_name[nn])
+            elif nn:
+                log.warning("Restored donor zone references net %r which is missing from %s", nn, target_pcb.name)
             cnt += 1
     if not k.SaveBoard(str(target_pcb), b2, True):
-        raise RuntimeError(f"KiCad could not save {target_pcb}")
+        raise RuntimeError(f"KiCad SaveBoard failed for {target_pcb}")
     return cnt
 
 
 def _rasterize_geom(geom: sh.Geometry, x0_mm: float, y0_mm: float, step_mm: float, W: int, H: int) -> np.ndarray:
-    """Exact pixel-center rasterization via Shapely intersects_xy over the geometry's local bbox!
+    """Exact pixel-center rasterization via Shapely intersects_xy over the geometry's local bbox.
 
-    Zero 0.5-pixel PIL rounding error: allows tight 0.007 mm safety cushion instead of 40 um bloat,
-    keeping fine-pitch diagonal escapes (like MEMS mic corners) wide open while guaranteeing 0 DRC misses.
+    Zero 0.5-pixel rounding error: allows a tight safety cushion instead of 40 um bloat,
+    keeping fine-pitch diagonal escapes wide open while guaranteeing 0 DRC misses.
     """
     out = np.zeros((H, W), dtype=bool)
     if geom is None or geom.is_empty:
@@ -115,12 +299,241 @@ def _rasterize_geom(geom: sh.Geometry, x0_mm: float, y0_mm: float, step_mm: floa
     iy1 = min(H, int(math.ceil((by1 - y0_mm) / step_mm)) + 1)
     if ix0 >= ix1 or iy0 >= iy1:
         return out
+    sh.prepare(geom)
     xs = x0_mm + np.arange(ix0, ix1, dtype=np.float64) * step_mm
     ys = y0_mm + np.arange(iy0, iy1, dtype=np.float64) * step_mm
     gx, gy = np.meshgrid(xs, ys, indexing="xy")
     hit = sh.intersects_xy(geom, gx, gy)
     out[iy0:iy1, ix0:ix1] = hit
     return out
+
+
+def _stamp_geom_hard_bbox(
+    plane_2d: np.ndarray,
+    geom: sh.Geometry,
+    x0_mm: float,
+    y0_mm: float,
+    step_mm: float,
+    W: int,
+    H: int,
+    *,
+    radius_mm: float = 0.0,
+) -> None:
+    """Stamp `-1` into `plane_2d` in-place over `geom`'s local bbox using exact distance or intersects_xy."""
+    if geom is None or geom.is_empty:
+        return
+    bx0, by0, bx1, by1 = geom.bounds
+    pad_r = max(0.0, radius_mm)
+    ix0 = max(0, int(math.floor((bx0 - pad_r - x0_mm) / step_mm)))
+    iy0 = max(0, int(math.floor((by0 - pad_r - y0_mm) / step_mm)))
+    ix1 = min(W, int(math.ceil((bx1 + pad_r - x0_mm) / step_mm)) + 1)
+    iy1 = min(H, int(math.ceil((by1 + pad_r - y0_mm) / step_mm)) + 1)
+    if ix0 >= ix1 or iy0 >= iy1:
+        return
+    xs = x0_mm + np.arange(ix0, ix1, dtype=np.float64) * step_mm
+    ys = y0_mm + np.arange(iy0, iy1, dtype=np.float64) * step_mm
+    gx, gy = np.meshgrid(xs, ys, indexing="xy")
+    if radius_mm > 0.0:
+        hit = sh.distance(geom, sh.points(gx, gy)) <= radius_mm
+    else:
+        sh.prepare(geom)
+        hit = sh.intersects_xy(geom, gx, gy)
+    if hit.any():
+        plane_2d[iy0:iy1, ix0:ix1][hit] = -1
+
+
+def _stamp_geom_multiradius_hard(
+    static: np.ndarray,
+    layer_indices: Sequence[int],
+    geom: sh.Geometry,
+    radii_by_wi: Sequence[float],
+    via_r: Optional[float],
+    x0_mm: float,
+    y0_mm: float,
+    step_mm: float,
+    W: int,
+    H: int,
+) -> None:
+    """Compute exact Euclidean distance to `geom` ONCE over max bbox and stamp `-1` into all widths + via."""
+    if geom is None or geom.is_empty:
+        return
+    K = len(radii_by_wi)
+    r_max = max(radii_by_wi, default=0.0)
+    if via_r is not None and via_r > r_max:
+        r_max = via_r
+    bx0, by0, bx1, by1 = geom.bounds
+    ix0 = max(0, int(math.floor((bx0 - r_max - x0_mm) / step_mm)))
+    iy0 = max(0, int(math.floor((by0 - r_max - y0_mm) / step_mm)))
+    ix1 = min(W, int(math.ceil((bx1 + r_max - x0_mm) / step_mm)) + 1)
+    iy1 = min(H, int(math.ceil((by1 + r_max - y0_mm) / step_mm)) + 1)
+    if ix0 >= ix1 or iy0 >= iy1:
+        return
+    xs = x0_mm + np.arange(ix0, ix1, dtype=np.float64) * step_mm
+    ys = y0_mm + np.arange(iy0, iy1, dtype=np.float64) * step_mm
+    gx, gy = np.meshgrid(xs, ys, indexing="xy")
+    d = sh.distance(geom, sh.points(gx, gy))
+    for wi, r in enumerate(radii_by_wi):
+        hit = d <= r
+        if hit.any():
+            for li in layer_indices:
+                static[wi, li, iy0:iy1, ix0:ix1][hit] = -1
+    if via_r is not None:
+        vhit = d <= via_r
+        if vhit.any():
+            static[K, 0, iy0:iy1, ix0:ix1][vhit] = -1
+
+
+def _stamp_geom_multiradius_owner(
+    static: np.ndarray,
+    li: int,
+    geom: sh.Geometry,
+    owner: int,
+    radii_by_wi: Sequence[float],
+    via_r: Optional[float],
+    x0_mm: float,
+    y0_mm: float,
+    step_mm: float,
+    W: int,
+    H: int,
+) -> None:
+    """Compute exact Euclidean distance to `geom` ONCE over max bbox and stamp net ownership across widths + via."""
+    if geom is None or geom.is_empty:
+        return
+    K = len(radii_by_wi)
+    r_max = max(radii_by_wi, default=0.0)
+    if via_r is not None and via_r > r_max:
+        r_max = via_r
+    bx0, by0, bx1, by1 = geom.bounds
+    ix0 = max(0, int(math.floor((bx0 - r_max - x0_mm) / step_mm)))
+    iy0 = max(0, int(math.floor((by0 - r_max - y0_mm) / step_mm)))
+    ix1 = min(W, int(math.ceil((bx1 + r_max - x0_mm) / step_mm)) + 1)
+    iy1 = min(H, int(math.ceil((by1 + r_max - y0_mm) / step_mm)) + 1)
+    if ix0 >= ix1 or iy0 >= iy1:
+        return
+    xs = x0_mm + np.arange(ix0, ix1, dtype=np.float64) * step_mm
+    ys = y0_mm + np.arange(iy0, iy1, dtype=np.float64) * step_mm
+    gx, gy = np.meshgrid(xs, ys, indexing="xy")
+    d = sh.distance(geom, sh.points(gx, gy))
+    for wi, r in enumerate(radii_by_wi):
+        hit = d <= r
+        if not hit.any():
+            continue
+        sub = static[wi, li, iy0:iy1, ix0:ix1]
+        if owner < 0:
+            sub[hit] = -1
+        else:
+            cur = sub[hit]
+            sub[hit] = np.where((cur == 0) | (cur == owner), owner, -1)
+    if via_r is not None:
+        vhit = d <= via_r
+        if vhit.any():
+            sub_v = static[K, 0, iy0:iy1, ix0:ix1]
+            if owner < 0:
+                sub_v[vhit] = -1
+            else:
+                cur_v = sub_v[vhit]
+                sub_v[vhit] = np.where((cur_v == 0) | (cur_v == owner), owner, -1)
+
+
+def pick_step_um_for_pitch(min_pitch_um: int, default_step_um: int = 80) -> int:
+    """Pick a routing grid pitch in [50, 125] um that divides `min_pitch_um` cleanly.
+
+    Examples: 400 um (0.40 mm QFN) -> 80 um, 500 um -> 100 um, 650 um -> 65 um, 800 um -> 100 um.
+    """
+    if min_pitch_um <= 0 or min_pitch_um >= 1200:
+        fallback = default_step_um if default_step_um > 0 else 100
+        return max(50, min(125, int(fallback)))
+    hi_cap = 100 if min_pitch_um <= 800 else 125
+    exact = [
+        d for d in range(50, hi_cap + 1)
+        if (min_pitch_um % d == 0) and (min_pitch_um // d >= 5)
+    ]
+    if exact:
+        return max(exact)
+    exact_wide = [
+        d for d in range(50, 126)
+        if (min_pitch_um % d == 0) and (min_pitch_um // d >= 4)
+    ]
+    if exact_wide:
+        return max(exact_wide)
+    # Near-exact fallback (e.g. imperial 0.635 mm / 0.508 mm pitches): minimize fractional snap error
+    best_d = max(50, min(125, default_step_um if default_step_um > 0 else 80))
+    best_key: Optional[Tuple[float, int, int]] = None
+    for d in range(50, 126):
+        cells = round(min_pitch_um / d)
+        if cells < 4:
+            continue
+        rem = abs(min_pitch_um - cells * d)
+        key = (rem / float(d), 0 if cells >= 5 else 1, abs(d - 80))
+        if best_key is None or key < best_key:
+            best_key = key
+            best_d = d
+    return best_d
+
+
+def _infer_step_and_pitch_from_board(k, b, default_step_um: int = 80) -> Tuple[int, int]:
+    """Compute `(auto_step_um, min_ic_pitch_um)` from an already-loaded pcbnew `BOARD`."""
+    pitches_um: List[int] = []
+    for fp in b.GetFootprints():
+        smd_pads = [
+            pd for pd in fp.Pads()
+            if pd.GetAttribute() == k.PAD_ATTRIB_SMD
+            and (pd.GetSize().x > 0 and pd.GetSize().y > 0)
+        ]
+        if len(smd_pads) < 4:
+            continue
+        areas = sorted((pd.GetSize().x / NM) * (pd.GetSize().y / NM) for pd in smd_pads)
+        med_area = areas[len(areas) // 2]
+        # Exclude exposed thermal pads when measuring pin-row pitch
+        row_pts = [
+            (pd.GetPosition().x / NM, pd.GetPosition().y / NM)
+            for pd in smd_pads
+            if (pd.GetSize().x / NM) * (pd.GetSize().y / NM) <= max(med_area * 2.5, 0.5)
+        ]
+        if len(row_pts) < 4:
+            continue
+        fp_nn_um: List[int] = []
+        for i, (xi, yi) in enumerate(row_pts):
+            best_d = 999.0
+            for j, (xj, yj) in enumerate(row_pts):
+                if i == j:
+                    continue
+                dx = abs(xi - xj)
+                dy = abs(yi - yj)
+                # Prefer row-aligned neighbors so adjacent pins define pitch rather than diagonal corner pins
+                if dx < 0.03 or dy < 0.03:
+                    d = max(dx, dy)
+                    if 0.20 <= d <= 1.50 and d < best_d:
+                        best_d = d
+            if best_d < 999.0:
+                fp_nn_um.append(int(round(best_d * 1000.0)))
+        if len(fp_nn_um) >= 2:
+            fp_nn_um.sort()
+            # Take tightest pitch supported by at least 2 pad pairs (within 10 um tolerance)
+            for idx_p, val in enumerate(fp_nn_um):
+                if idx_p + 1 < len(fp_nn_um) and abs(fp_nn_um[idx_p + 1] - val) <= 10:
+                    pitches_um.append(val)
+                    break
+    if not pitches_um:
+        return pick_step_um_for_pitch(0, default_step_um=default_step_um), 0
+    min_pitch_um = min(pitches_um)
+    return pick_step_um_for_pitch(min_pitch_um, default_step_um=default_step_um), min_pitch_um
+
+
+def infer_step_and_pitch_from_pcb(pcb_path: Path, default_step_um: int = 80) -> Tuple[int, int]:
+    """Scan multi-pad IC footprints in `pcb_path` and return `(auto_step_um, min_ic_pitch_um)`."""
+    pcb_path = Path(pcb_path)
+    if not pcb_path.is_file():
+        return max(50, min(125, default_step_um if default_step_um > 0 else 80)), 0
+    k = pcbnew()
+    b = k.LoadBoard(str(pcb_path))
+    return _infer_step_and_pitch_from_board(k, b, default_step_um=default_step_um)
+
+
+def infer_step_um_from_pcb(pcb_path: Path, default_step_um: int = 80) -> int:
+    """Return an automatically chosen routing `step_um` dividing the board's tightest IC pad pitch."""
+    step_um, _ = infer_step_and_pitch_from_pcb(pcb_path, default_step_um=default_step_um)
+    return step_um
 
 
 def extract_board(
@@ -130,15 +543,32 @@ def extract_board(
     via_od_override_um: Optional[int] = None,
     via_drill_override_um: Optional[int] = None,
     dedicated_plane_layers: Optional[Sequence[str]] = None,
+    *,
+    max_grid_cells: int = DEFAULT_MAX_GRID_CELLS,
+    extra_widths_um: Sequence[int] = (),
 ) -> ExtractedBoard:
     """Extract all geometry, rules, nets, and pre-rasterized multi-width obstacle maps from a KiCad 10 board."""
-    k = get_pcbnew()
+    pcb_path = Path(pcb_path)
+    if not pcb_path.is_file():
+        raise FileNotFoundError(f"Board file not found: {pcb_path}")
+    if step_um < 0:
+        raise ValueError(f"step_um must be positive (or 0 for auto), got {step_um!r}")
+
+    k = pcbnew()
     b = k.LoadBoard(str(pcb_path))
+    if step_um == 0:
+        step_um, _ = _infer_step_and_pitch_from_board(k, b)
     ds = b.GetDesignSettings()
 
     copper_count = int(b.GetCopperLayerCount())
-    # Sort copper layers in physical stackup order: F.Cu -> In1.Cu -> In2.Cu -> ... -> B.Cu!
-    raw_cu = [(lid, b.GetLayerName(lid)) for lid in range(64) if b.IsLayerEnabled(lid) and k.IsCopperLayer(lid)]
+    max_layer_id = int(getattr(k, "PCB_LAYER_ID_COUNT", 64))
+    # Sort copper layers in physical stackup order: F.Cu -> In1.Cu -> In2.Cu -> ... -> B.Cu
+    raw_cu = [
+        (lid, b.GetLayerName(lid))
+        for lid in range(max_layer_id)
+        if b.IsLayerEnabled(lid) and k.IsCopperLayer(lid)
+    ]
+
     def stack_order(item):
         _, ln = item
         if ln == "F.Cu":
@@ -146,12 +576,19 @@ def extract_board(
         if ln == "B.Cu":
             return (2, 0)
         if ln.startswith("In") and ln.endswith(".Cu"):
-            return (1, int(ln[2:-3]))
+            try:
+                return (1, int(ln[2:-3]))
+            except ValueError:
+                return (1, 99)
         return (1, 99)
+
     all_cu = sorted(raw_cu, key=stack_order)
 
     # Identify copper pour nets and dedicated unbroken reference planes (e.g. In1.Cu/In4.Cu GND on 6L)
     pour_nets: Set[str] = set()
+    pour_layers: Dict[str, Set[str]] = defaultdict(set)
+    pour_geom_lists: Dict[str, List[sh.Geometry]] = defaultdict(list)
+    pour_layer_geom_lists: Dict[str, Dict[str, List[sh.Geometry]]] = defaultdict(lambda: defaultdict(list))
     plane_nets: Dict[str, List[str]] = defaultdict(list)
     zones_by_layer: Dict[str, List[str]] = defaultdict(list)
     for z in b.Zones():
@@ -159,13 +596,27 @@ def extract_board(
             nn = z.GetNetname()
             if nn:
                 pour_nets.add(nn)
+                zp_pour = _poly_set_to_shapely(z.Outline())
+                if not zp_pour.is_empty:
+                    pour_geom_lists[nn].append(zp_pour)
                 for lid in z.GetLayerSet().Seq():
-                    zones_by_layer[b.GetLayerName(lid)].append(nn)
+                    ln_z = b.GetLayerName(lid)
+                    zones_by_layer[ln_z].append(nn)
+                    pour_layers[nn].add(ln_z)
+                    if not zp_pour.is_empty:
+                        pour_layer_geom_lists[nn][ln_z].append(zp_pour)
+    pour_polys: Dict[str, sh.Geometry] = {
+        nn: sh.unary_union(gs) for nn, gs in pour_geom_lists.items() if gs
+    }
+    pour_polys_by_layer: Dict[str, Dict[str, sh.Geometry]] = {
+        nn: {ln_z: sh.unary_union(gs) for ln_z, gs in by_l.items() if gs}
+        for nn, by_l in pour_layer_geom_lists.items()
+    }
 
     if dedicated_plane_layers is not None:
         ded_set = set(dedicated_plane_layers)
     elif copper_count >= 6:
-        # Standard 6L rule: In1.Cu and In4.Cu are unbroken GND reference planes!
+        # Standard 6L rule: In1.Cu and In4.Cu are unbroken GND reference planes
         ded_set = {"In1.Cu", "In4.Cu"}
     elif copper_count == 4:
         ded_set = {"In1.Cu"}
@@ -175,62 +626,143 @@ def extract_board(
     for ln in sorted(ded_set):
         for nn in zones_by_layer.get(ln, ()):
             plane_nets[nn].append(ln)
-    # On 6L, In3.Cu SYS_3V3 is also a plane net (while still routable if needed with higher layer cost!)
-    if copper_count >= 6:
+    # On 6L, In3.Cu non-GND plane is still routable if needed with higher layer cost
+    if copper_count >= 6 and dedicated_plane_layers is None:
         for nn in zones_by_layer.get("In3.Cu", ()):
             if nn not in ("GND", ""):
                 plane_nets[nn].append("In3.Cu")
 
     route_layers = [ln for _, ln in all_cu if ln not in ded_set]
     route_layer_ids = [lid for lid, ln in all_cu if ln not in ded_set]
-    lid_to_idx = {lid: i for i, lid in enumerate(route_layer_ids)}
+    if not route_layers:
+        raise ValueError(f"No routable copper layers remain after excluding {sorted(ded_set)}")
     L = len(route_layers)
 
-    # Design rules from KiCad board settings (converted to microns)
-    min_track_um = max(100, round(ds.m_TrackMinWidth / 1000))
-    clearance_um = max(100, round(ds.GetSmallestClearanceValue() / 1000))
-    via_od_um = via_od_override_um or max(350, round(ds.m_ViasMinSize / 1000))
-    via_drill_um = via_drill_override_um or max(150, round(ds.m_MinThroughDrill / 1000))
-    hole_clr_um = max(180, round(ds.m_HoleClearance / 1000))
-    hole_to_hole_um = max(220, round(ds.m_HoleToHoleMin / 1000))
-    edge_clr_um = max(250, round(ds.m_CopperEdgeClearance / 1000))
-    # Parse optional .kicad_dru custom hole/edge/pad clearance floors with full S-expr parser
-    dru = parse_kicad_dru(pcb_path.with_suffix(".kicad_dru"))
-    dru_slot_hole_um = max(hole_clr_um, dru.slot_hole_clearance_um)
-    hole_clr_um = max(hole_clr_um, dru.hole_clearance_um)
-    clearance_um = max(clearance_um, dru.clearance_um)
-    min_track_um = max(min_track_um, dru.track_width_um)
-    hole_to_hole_um = max(hole_to_hole_um, dru.hole_to_hole_um)
-    edge_clr_um = max(edge_clr_um, dru.edge_clearance_um)
+    # Design rules from KiCad board settings (converted to microns, rounding minima UP)
+    min_track_um = max(100, math.ceil(ds.m_TrackMinWidth / 1000.0 - 1e-9))
+    min_clr_board = int(getattr(ds, "m_MinClearance", 0) or 0)
+    clearance_um = max(
+        100,
+        math.ceil(ds.GetSmallestClearanceValue() / 1000.0 - 1e-9),
+        math.ceil(min_clr_board / 1000.0 - 1e-9),
+    )
+    via_od_um = via_od_override_um or max(350, math.ceil(ds.m_ViasMinSize / 1000.0 - 1e-9))
+    via_drill_um = via_drill_override_um or max(150, math.ceil(ds.m_MinThroughDrill / 1000.0 - 1e-9))
+    hole_clr_um = max(180, math.ceil(ds.m_HoleClearance / 1000.0 - 1e-9))
+    hole_to_hole_um = max(220, math.ceil(ds.m_HoleToHoleMin / 1000.0 - 1e-9))
+    edge_clr_um = max(250, math.ceil(ds.m_CopperEdgeClearance / 1000.0 - 1e-9))
+
+    # Parse optional .kicad_dru custom hole clearance floors respecting actual rule conditions
+    dru_path = pcb_path.with_suffix(".kicad_dru")
+    dru_hole_um = hole_clr_um
+    dru_slot_hole_um = hole_clr_um
+    if dru_path.is_file():
+        dru_hole_um, dru_slot_hole_um = _parse_dru_hole_clearances(
+            dru_path.read_text(encoding="utf-8", errors="replace"),
+            hole_clr_um,
+        )
+    hole_clr_um = max(hole_clr_um, dru_hole_um)
 
     if width_um is None:
-        if copper_count <= 2:
-            width_um = [max(min_track_um, 160), 180, 210, 280, 450]
-        else:
-            width_um = [max(min_track_um, 120), 210, 300, 450, 700]
+        base_ladder = [160, 180, 210, 280, 450] if copper_count <= 2 else [120, 210, 300, 450, 700]
+        raw_widths = list(base_ladder) + [int(w) for w in extra_widths_um if int(w) > 0]
+        width_um = sorted({max(min_track_um, w) for w in raw_widths})
+    else:
+        raw_widths = [int(w) for w in width_um]
+        if not raw_widths or any(w <= 0 for w in raw_widths):
+            raise ValueError(f"width_um must contain positive ints, got {raw_widths!r}")
+        width_um = sorted({max(min_track_um, w) for w in raw_widths})
+    if not width_um or any(w <= 0 for w in width_um):
+        raise ValueError(f"width_um must contain positive ints, got {width_um!r}")
     K = len(width_um)
 
-    # Board outline polygon (with interior slots!)
+    # Board outline polygon (with interior slots)
     outlines = k.SHAPE_POLY_SET()
     b.GetBoardPolygonOutlines(outlines, False)
     board_poly = _poly_set_to_shapely(outlines)
-    assert not board_poly.is_empty
+    if board_poly.is_empty:
+        raise ValueError(f"Board outline polygon is empty for {pcb_path}")
     bx0, by0, bx1, by1 = board_poly.bounds
     step_mm = step_um / 1000.0
     margin_cells = 14
-    x0_mm = math.floor(bx0 / step_mm) * step_mm - margin_cells * step_mm
-    y0_mm = math.floor(by0 / step_mm) * step_mm - margin_cells * step_mm
+
+    # Align grid phase (phase_x, phase_y) to the tightest fine-pitch IC pins (pitch <= max(550, 6*step_um))
+    # so exact-divisor grids (e.g. 80 um for 0.40 mm QFNs) land dead-center on fine-pitch IC rows instead of
+    # being outvoted by coarse 0.80/1.27 mm modules or straddling half-cells where pitch collapses!
+    phase_x_counts: Dict[int, int] = defaultdict(int)
+    phase_y_counts: Dict[int, int] = defaultdict(int)
+    fine_pitch_lim_mm = max(0.55, (6.0 * step_um) / 1000.0)
+    for fp in b.GetFootprints():
+        smd_pds = [
+            pd for pd in fp.Pads()
+            if pd.GetAttribute() == k.PAD_ATTRIB_SMD
+            and pd.GetSize().x > 0 and pd.GetSize().y > 0
+        ]
+        if len(smd_pds) < 6:
+            continue
+        areas_p = sorted((pd.GetSize().x / NM) * (pd.GetSize().y / NM) for pd in smd_pds)
+        med_a = areas_p[len(areas_p) // 2]
+        row_pds = [
+            pd for pd in smd_pds
+            if (pd.GetSize().x / NM) * (pd.GetSize().y / NM) <= max(med_a * 2.5, 0.5)
+        ]
+        if len(row_pds) < 4:
+            continue
+        pts_p = [(pd.GetPosition().x / NM, pd.GetPosition().y / NM) for pd in row_pds]
+        min_d_fp = 999.0
+        for i_p, (xi, yi) in enumerate(pts_p):
+            for j_p in range(i_p + 1, len(pts_p)):
+                dx_p = abs(xi - pts_p[j_p][0])
+                dy_p = abs(yi - pts_p[j_p][1])
+                if dx_p < 0.03 or dy_p < 0.03:
+                    d_p = max(dx_p, dy_p)
+                    if 0.20 <= d_p < min_d_fp:
+                        min_d_fp = d_p
+        if min_d_fp > fine_pitch_lim_mm:
+            continue
+        for pd in row_pds:
+            ppos = pd.GetPosition()
+            px_um = round(ppos.x / 1000.0)
+            py_um = round(ppos.y / 1000.0)
+            phase_x_counts[px_um % step_um] += 1
+            phase_y_counts[py_um % step_um] += 1
+    phase_x_mm = (max(phase_x_counts.items(), key=lambda kv: (kv[1], -kv[0]))[0] / 1000.0) if phase_x_counts else 0.0
+    phase_y_mm = (max(phase_y_counts.items(), key=lambda kv: (kv[1], -kv[0]))[0] / 1000.0) if phase_y_counts else 0.0
+
+    x0_mm = math.floor((bx0 - phase_x_mm) / step_mm) * step_mm + phase_x_mm - margin_cells * step_mm
+    y0_mm = math.floor((by0 - phase_y_mm) / step_mm) * step_mm + phase_y_mm - margin_cells * step_mm
     W = int(math.ceil((bx1 - x0_mm) / step_mm)) + margin_cells
     H = int(math.ceil((by1 - y0_mm) / step_mm)) + margin_cells
+
+    # Enforce safe grid-cell and static-byte budgets BEFORE allocating the static obstacle grid
+    if isinstance(max_grid_cells, bool) or not isinstance(max_grid_cells, int) or max_grid_cells < 1:
+        raise ValueError(f"max_grid_cells must be a positive int, got {max_grid_cells!r}")
+    n_cells = W * H
+    total_layer_cells = L * n_cells
+    static_bytes = (K + 1) * total_layer_cells * 2  # int16
+    max_static_bytes = max(256 * 1024 * 1024, max_grid_cells * 64)
+    if W <= 0 or H <= 0:
+        raise ValueError(f"Invalid routing grid dimensions W={W}, H={H} at step_um={step_um}")
+    if (
+        n_cells > max_grid_cells
+        or static_bytes > max_static_bytes
+        or total_layer_cells > (2**31 - 1 - 4096) // 2
+    ):
+        raise ValueError(
+            f"Routing grid {W}x{H}x{L} ({n_cells:,} cells/layer, "
+            f"{static_bytes / (1024 * 1024):.1f} MiB static mask) at step_um={step_um} "
+            f"exceeds max_grid_cells={max_grid_cells:,}; increase step_um (e.g. --step-um 80)"
+        )
 
     # Net dictionary
     net_ids: Dict[str, int] = {}
     id_to_net: Dict[int, str] = {}
     next_id = 1
 
-    # Count net pad multiplicity first so multi-pad 'unconnected-*' mechanical nets (e.g. J3-MT-PadMP) are preserved!
+    # Count net pad multiplicity first so multi-pad 'unconnected-*' mechanical nets are preserved
     raw_net_counts: Dict[str, int] = defaultdict(int)
-    for fp in b.GetFootprints():
+    footprints = sorted(b.GetFootprints(), key=lambda f: f.GetReference())
+    for fp in footprints:
         for pd in fp.Pads():
             nn = pd.GetNetname()
             if nn:
@@ -243,23 +775,35 @@ def extract_board(
         if nn.startswith("unconnected-") and raw_net_counts.get(nn, 0) < 2:
             return 0
         if nn not in net_ids:
+            if next_id > _INT16_MAX:
+                raise ValueError(f"Board exceeds int16_t net-id limit ({_INT16_MAX})")
             net_ids[nn] = next_id
             id_to_net[next_id] = nn
             next_id += 1
         return net_ids[nn]
 
-    # Extract all pads, holes, rule areas, and silk/paste exclusions
+    # Extract all pads, holes, rule areas, footprint bodies, and silk/paste exclusions
     pads: Dict[str, PadInfo] = {}
     net_pads: Dict[str, List[str]] = defaultdict(list)
     holes: List[sh.Geometry] = []
     slot_holes: List[sh.Geometry] = []
     via_exclude_paste: List[sh.Geometry] = []
     via_exclude_silk: List[sh.Geometry] = []
+    fp_bodies: List[sh.Geometry] = []
+    fp_centers: Dict[str, Tuple[float, float]] = {}
     seen_pad_keys: Dict[str, int] = defaultdict(int)
 
-    for fp in sorted(b.GetFootprints(), key=lambda f: f.GetReference()):
+    for fp in footprints:
         ref = fp.GetReference()
-        for idx, pd in enumerate(fp.Pads()):
+        fp_pos = fp.GetPosition()
+        fp_centers[ref] = (fp_pos.x / NM, fp_pos.y / NM)
+        fp_pads = list(fp.Pads())
+        if len(fp_pads) >= 6 and not ref.startswith("J"):
+            bb = fp.GetBoundingBox(False, False)
+            fp_bodies.append(sh.box(bb.GetLeft() / NM, bb.GetTop() / NM, bb.GetRight() / NM, bb.GetBottom() / NM))
+
+        fp_clr = (fp.GetLocalClearance() or 0) if hasattr(fp, "GetLocalClearance") else 0
+        for pd in fp_pads:
             nn = pd.GetNetname()
             if nn.startswith("unconnected-") and raw_net_counts.get(nn, 0) < 2:
                 nn = ""
@@ -293,7 +837,6 @@ def extract_board(
                 if abs(dx_mm - dy_mm) < 1e-4:
                     drill_poly = sh.Point(xy).buffer(dx_mm / 2.0, quad_segs=16)
                 else:
-                    # Oval slot rotated by pad orientation
                     ang = pd.GetOrientationDegrees()
                     if dx_mm >= dy_mm:
                         half = (dx_mm - dy_mm) / 2.0
@@ -303,13 +846,12 @@ def extract_board(
                         half = (dy_mm - dx_mm) / 2.0
                         seg = sh.LineString([(xy[0], xy[1] - half), (xy[0], xy[1] + half)])
                         r = dx_mm / 2.0
-                    from shapely.affinity import rotate
                     drill_poly = rotate(seg, -ang, origin=xy).buffer(r, quad_segs=16)
                     if is_pth:
                         slot_holes.append(drill_poly)
                 holes.append(drill_poly)
 
-            # Exclude vias from solder paste openings (prevents via-in-pad paste wicking!)
+            # Exclude vias from solder paste openings (prevents via-in-pad paste wicking)
             for p_lid in (k.F_Paste, k.B_Paste):
                 if p_lid in lset:
                     ps = k.SHAPE_POLY_SET()
@@ -318,7 +860,6 @@ def extract_board(
                     if not pg.is_empty:
                         via_exclude_paste.append(pg)
 
-            fp_clr = (fp.GetLocalClearance() or 0) if hasattr(fp, "GetLocalClearance") else 0
             pd_clr = pd.GetLocalClearance() or 0
             local_clr = max(clearance_um / 1000.0, fp_clr / NM, pd_clr / NM)
             pinfo = PadInfo(
@@ -330,25 +871,79 @@ def extract_board(
             if nn and pad_layers:
                 net_pads[nn].append(key)
 
-    # Rule areas (keepout zones for tracks and vias)
+    # Rule areas (layer-scoped keepout zones from BOTH board and ALL footprints, preserving holes)
     keep_tracks: Dict[int, List[sh.Geometry]] = {i: [] for i in range(L)}
     keep_vias: List[sh.Geometry] = []
-    for z in b.Zones():
+    rule_keepouts: List[Tuple[Set[int], bool, bool, sh.Geometry]] = []
+    all_rule_zones = list(b.Zones())
+    for fp in footprints:
+        if hasattr(fp, "Zones"):
+            all_rule_zones.extend(fp.Zones())
+    for z in all_rule_zones:
         if not z.GetIsRuleArea():
             continue
         zp = _poly_set_to_shapely(z.Outline())
         if zp.is_empty:
             continue
         zlids = set(z.GetLayerSet().Seq())
-        if z.GetDoNotAllowTracks():
-            for li, klid in enumerate(route_layer_ids):
-                if klid in zlids:
-                    keep_tracks[li].append(zp)
-        if z.GetDoNotAllowVias():
+        no_tr = bool(z.GetDoNotAllowTracks())
+        no_via = bool(z.GetDoNotAllowVias())
+        r_idxs = {li for li, klid in enumerate(route_layer_ids) if klid in zlids}
+        if no_tr or no_via:
+            rule_keepouts.append((r_idxs, no_tr, no_via, zp))
+        if no_tr:
+            for li in r_idxs:
+                keep_tracks[li].append(zp)
+        if no_via:
             keep_vias.append(zp)
 
-    # Protect permanent board-level silkscreen drawings from vias, AND protect board-level F.Mask/B.Mask
-    # bare solder-mask openings (fiducials / test openings) from tracks so no mask-bridge DRC occurs!
+    # Resolve native KiCad netclass assignments via board GetNetInfo() + optional .kicad_pro
+    net_classes: Dict[str, Set[str]] = {}
+    net_info = b.GetNetInfo() if hasattr(b, "GetNetInfo") else None
+    if net_info is not None and hasattr(net_info, "NetsByName"):
+        for raw_nm, nobj in net_info.NetsByName().items():
+            nm_s = str(raw_nm)
+            if nm_s in net_ids and nobj is not None and hasattr(nobj, "GetNetClassName"):
+                net_classes[nm_s] = _parse_kicad_netclass_tokens(nobj.GetNetClassName())
+    for fp in footprints:
+        for pd in fp.Pads():
+            nn = pd.GetNetname()
+            if nn in net_ids and nn not in net_classes and hasattr(pd, "GetNetClassName"):
+                net_classes[nn] = _parse_kicad_netclass_tokens(pd.GetNetClassName())
+    pro_path = pcb_path.with_suffix(".kicad_pro")
+    if pro_path.is_file():
+        try:
+            pro_data = json.loads(pro_path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, json.JSONDecodeError):
+            pro_data = {}
+        net_settings = pro_data.get("net_settings") if isinstance(pro_data, dict) else None
+        if isinstance(net_settings, dict):
+            nc_assign = net_settings.get("netclass_assignments")
+            if isinstance(nc_assign, dict):
+                for nn, cls_vals in nc_assign.items():
+                    if nn in net_ids and isinstance(cls_vals, list):
+                        explicit_c = {str(c).strip() for c in cls_vals if isinstance(c, str) and c.strip()}
+                        if explicit_c:
+                            cur = net_classes.get(nn, set())
+                            merged_c = (cur - {"Default"}) | explicit_c
+                            net_classes[nn] = merged_c or {"Default"}
+            nc_pats = net_settings.get("netclass_patterns")
+            if isinstance(nc_pats, list):
+                for pat_entry in nc_pats:
+                    if not isinstance(pat_entry, dict):
+                        continue
+                    pat_str = pat_entry.get("pattern")
+                    cls_nm = pat_entry.get("netclass")
+                    if isinstance(pat_str, str) and pat_str and isinstance(cls_nm, str) and cls_nm.strip():
+                        for nn in net_ids:
+                            if fnmatch.fnmatchcase(nn, pat_str):
+                                cur = net_classes.get(nn, set())
+                                merged_c = (cur - {"Default"}) | {cls_nm.strip()}
+                                net_classes[nn] = merged_c or {"Default"}
+    for nn in net_ids:
+        net_classes.setdefault(nn, {"Default"})
+
+    # Protect board-level silkscreen drawings from vias and mask openings from tracks
     mask_to_rli = {}
     for li, ln in enumerate(route_layers):
         if ln == "F.Cu":
@@ -381,91 +976,90 @@ def extract_board(
     via_od_mm = via_od_um / 1000.0
     via_drill_mm = via_drill_um / 1000.0
     h2h_mm = hole_to_hole_um / 1000.0
-    # Exact Shapely intersects_xy rasterization needs only a tiny 7 um cushion (no 0.5-pixel PIL bloat!)
-    grid_pad_mm = 0.007
+    grid_pad_mm = DEFAULT_MARGINS.raster_cushion_mm
 
-    # 1. Board boundary + holes + rule areas per track width class
-    holes_u = sh.unary_union(holes) if holes else sh.Polygon()
-    slot_u = sh.unary_union(slot_holes) if slot_holes else sh.Polygon()
+    # 1. Board boundary + holes + rule areas per track width class (bbox-sliced, zero full-board masks)
     slot_clr_mm = dru_slot_hole_um / 1000.0
+    all_layer_idxs = list(range(L))
+    inner_layer_idxs = [li for li in range(L) if route_layers[li].startswith("In")]
     for wi, w_um in enumerate(width_um):
         hw = (w_um / 1000.0) / 2.0
         allowed_w = board_poly.buffer(-(edge_clr_mm + hw + grid_pad_mm))
-        inside = _rasterize_geom(allowed_w, x0_mm, y0_mm, step_mm, W, H)
-        wall = ~inside
-        if not holes_u.is_empty:
-            wall |= _rasterize_geom(holes_u.buffer(hole_clr_mm + hw + grid_pad_mm, quad_segs=12), x0_mm, y0_mm, step_mm, W, H)
-        slot_wall = _rasterize_geom(slot_u.buffer(slot_clr_mm + hw + grid_pad_mm, quad_segs=12), x0_mm, y0_mm, step_mm, W, H) if (not slot_u.is_empty and slot_clr_mm > hole_clr_mm) else None
+        wall = ~_rasterize_geom(allowed_w, x0_mm, y0_mm, step_mm, W, H)
         for li in range(L):
-            lw = wall.copy()
-            if slot_wall is not None and route_layers[li].startswith("In"):
-                lw |= slot_wall
-            if keep_tracks[li]:
-                ku = sh.unary_union(keep_tracks[li]).buffer(hw + 0.015, quad_segs=8)
-                lw |= _rasterize_geom(ku, x0_mm, y0_mm, step_mm, W, H)
-            static[wi, li, lw] = -1
+            static[wi, li, wall] = -1
 
-    # 2. Via layer (class K, stored in static[K, 0]): edge, holes, keep_vias, paste/artwork!
+    # 2. Via layer (class K, stored in static[K, 0]): edge, holes, keep_vias, paste/artwork
     via_edge = board_poly.buffer(-(edge_clr_mm + via_od_mm / 2.0 + grid_pad_mm))
     vwall = ~_rasterize_geom(via_edge, x0_mm, y0_mm, step_mm, W, H)
-    if not holes_u.is_empty:
-        v_hole_buf = max(hole_clr_mm + via_od_mm / 2.0, h2h_mm + via_drill_mm / 2.0) + grid_pad_mm
-        vwall |= _rasterize_geom(holes_u.buffer(v_hole_buf, quad_segs=12), x0_mm, y0_mm, step_mm, W, H)
-    if not slot_u.is_empty and slot_clr_mm > hole_clr_mm:
-        vwall |= _rasterize_geom(slot_u.buffer(slot_clr_mm + via_od_mm / 2.0 + grid_pad_mm, quad_segs=12), x0_mm, y0_mm, step_mm, W, H)
-    if keep_vias:
-        vwall |= _rasterize_geom(sh.unary_union(keep_vias).buffer(via_od_mm / 2.0 + 0.01, quad_segs=8), x0_mm, y0_mm, step_mm, W, H)
-    if via_exclude_paste:
-        # Strict paste/mask-window exclusion (zero via-in-paste wicking or mask bridge!)
-        vwall |= _rasterize_geom(sh.unary_union(via_exclude_paste).buffer(via_drill_mm / 2.0 + 0.08, quad_segs=8), x0_mm, y0_mm, step_mm, W, H)
-    if via_exclude_silk:
-        # Exact bore exclusion for permanent artwork silkscreen without walling off tight SMD ground islands!
-        vwall |= _rasterize_geom(sh.unary_union(via_exclude_silk).buffer(via_drill_mm / 2.0 + 0.015, quad_segs=8), x0_mm, y0_mm, step_mm, W, H)
-    via_exclude_extra = via_exclude_paste + via_exclude_silk
     static[K, 0, vwall] = -1
 
-    # 3. Stamp every copper pad into static[wi, li] and static[K, 0] with net ownership!
-    # Unconnected/NC pads (nid == 0) become hard -1 walls for everyone!
+    if holes:
+        hole_radii_w = [hole_clr_mm + (w_um / 2000.0) + grid_pad_mm for w_um in width_um]
+        v_hole_buf = max(hole_clr_mm + via_od_mm / 2.0, h2h_mm + via_drill_mm / 2.0) + grid_pad_mm
+        for hg in holes:
+            _stamp_geom_multiradius_hard(
+                static, all_layer_idxs, hg, hole_radii_w, v_hole_buf,
+                x0_mm, y0_mm, step_mm, W, H,
+            )
+    if slot_holes and slot_clr_mm > hole_clr_mm:
+        slot_radii_w = [slot_clr_mm + (w_um / 2000.0) + grid_pad_mm for w_um in width_um]
+        v_slot_buf = slot_clr_mm + via_od_mm / 2.0 + grid_pad_mm
+        for sg in slot_holes:
+            _stamp_geom_multiradius_hard(
+                static, inner_layer_idxs, sg, slot_radii_w, v_slot_buf,
+                x0_mm, y0_mm, step_mm, W, H,
+            )
+    for li in range(L):
+        if keep_tracks[li]:
+            keep_radii_w = [(w_um / 2000.0) + 0.015 for w_um in width_um]
+            for kg in keep_tracks[li]:
+                _stamp_geom_multiradius_hard(
+                    static, [li], kg, keep_radii_w, None,
+                    x0_mm, y0_mm, step_mm, W, H,
+                )
+    for kv in keep_vias:
+        _stamp_geom_hard_bbox(
+            static[K, 0], kv, x0_mm, y0_mm, step_mm, W, H,
+            radius_mm=via_od_mm / 2.0 + 0.01,
+        )
+    paste_r = via_drill_mm / 2.0 + 0.08
+    for pg_p in via_exclude_paste:
+        _stamp_geom_hard_bbox(static[K, 0], pg_p, x0_mm, y0_mm, step_mm, W, H, radius_mm=paste_r)
+    silk_r = via_drill_mm / 2.0 + 0.015
+    for sg_s in via_exclude_silk:
+        _stamp_geom_hard_bbox(static[K, 0], sg_s, x0_mm, y0_mm, step_mm, W, H, radius_mm=silk_r)
+    via_exclude_extra = via_exclude_paste + via_exclude_silk
+
+    # 3. Stamp every copper pad into static[wi, li] and static[K, 0] with net ownership (single distance per pad)
+    # Unconnected/NC pads (nid == 0) become hard -1 walls for everyone
+    half_widths_mm = [w_um / 2000.0 for w_um in width_um]
+    via_half_mm = via_od_mm / 2.0
     for pinfo in pads.values():
         owner = pinfo.net_id if pinfo.net_id > 0 else -1
         pclr = max(clr_mm, pinfo.clearance_mm)
+        pad_radii_w = [pclr + hw + grid_pad_mm for hw in half_widths_mm]
+        pad_via_r = pclr + via_half_mm + grid_pad_mm
         for li, pg in pinfo.cu_polys.items():
-            for wi, w_um in enumerate(width_um):
-                hw = (w_um / 1000.0) / 2.0
-                buf = pg.buffer(pclr + hw + grid_pad_mm, quad_segs=10)
-                m = _rasterize_geom(buf, x0_mm, y0_mm, step_mm, W, H)
-                cur = static[wi, li, m]
-                if owner < 0:
-                    static[wi, li, m] = -1
-                else:
-                    static[wi, li, m] = np.where((cur == 0) | (cur == owner), owner, -1)
-            # Also block foreign through-vias near this pad!
-            vbuf = pg.buffer(pclr + via_od_mm / 2.0 + grid_pad_mm, quad_segs=10)
-            vm = _rasterize_geom(vbuf, x0_mm, y0_mm, step_mm, W, H)
-            cur_v = static[K, 0, vm]
-            if owner < 0:
-                static[K, 0, vm] = -1
-            else:
-                static[K, 0, vm] = np.where((cur_v == 0) | (cur_v == owner), owner, -1)
+            _stamp_geom_multiradius_owner(
+                static, li, pg, owner, pad_radii_w, pad_via_r,
+                x0_mm, y0_mm, step_mm, W, H,
+            )
 
-    # 4. Enforce 1-cell border guard & map every connected pad to a BFS-verified reachable grid node!
+    # 4. Enforce 1-cell border guard & map every connected pad to a BFS-verified reachable grid node
     static[:, :, 0, :] = -1
     static[:, :, H - 1, :] = -1
     static[:, :, :, 0] = -1
     static[:, :, :, W - 1] = -1
 
-    from collections import deque as _deque
-
     def is_open_component(li: int, ix: int, iy: int, nid: int, min_cells: int = 24) -> bool:
-        """Verify (ix, iy) on layer li belongs to a real routable open region (>= min_cells), not a trapped 2-cell pocket!"""
         s0 = static[0, li]
         if not (s0[iy, ix] == 0 or s0[iy, ix] == nid):
             return False
         vis = {(ix, iy)}
-        q = _deque([(ix, iy)])
+        q = deque([(ix, iy)])
         while q and len(vis) < min_cells:
             cx, cy = q.popleft()
-            # 8-connected BFS so valid 45-deg diagonal escapes (e.g. MEMS mic corners!) count as open!
             for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)):
                 nx_, ny_ = cx + dx, cy + dy
                 if 1 <= nx_ < W - 1 and 1 <= ny_ < H - 1 and (nx_, ny_) not in vis:
@@ -475,54 +1069,88 @@ def extract_board(
                         q.append((nx_, ny_))
         return len(vis) >= min_cells
 
-    # Build per-layer pad/hole/keepout STRtrees for checking continuous radial escape stubs
-    pad_trees = {}
+    # Build per-layer pad/hole/keepout STRtrees with max foreign clearance for exact dwithin bound
+    pad_trees: Dict[int, Tuple[List[Tuple[int, sh.Geometry, float]], Optional[sh.STRtree], float]] = {}
     for li in range(L):
-        items_li = [(p.net_id, p.cu_polys[li], max(clr_mm, p.clearance_mm)) for p in pads.values() if li in p.cu_polys]
+        items_li: List[Tuple[int, sh.Geometry, float]] = [
+            (p.net_id, p.cu_polys[li], max(clr_mm, p.clearance_mm))
+            for p in pads.values() if li in p.cu_polys
+        ]
         for hg in holes:
             items_li.append((-1, hg, hole_clr_mm))
+        if route_layers[li].startswith("In") and slot_holes and slot_clr_mm > hole_clr_mm:
+            for sg in slot_holes:
+                items_li.append((-1, sg, slot_clr_mm))
         for kg in keep_tracks[li]:
-            items_li.append((-1, kg, 0.010))
-        pad_trees[li] = (items_li, sh.STRtree([x[1] for x in items_li]) if items_li else None)
+            items_li.append((-1, kg, DEFAULT_MARGINS.stub_probe_cushion_mm))
+        max_oclr = max((x[2] for x in items_li), default=clr_mm)
+        pad_trees[li] = (items_li, sh.STRtree([x[1] for x in items_li]) if items_li else None, max_oclr)
 
-    def stub_is_clean(li: int, nid: int, p0: Tuple[float, float], p1: Tuple[float, float], p_clr_mm: float = 0.0, pad_poly: Optional[sh.Geometry] = None) -> bool:
+    stub_hw = (width_um[0] / 1000.0) / 2.0
+    stub_board_inset = board_poly.buffer(-(edge_clr_mm + stub_hw + 0.004))
+    sh.prepare(stub_board_inset)
+
+    def stub_is_clean(
+        li: int,
+        nid: int,
+        p0: Tuple[float, float],
+        p1: Tuple[float, float],
+        p_clr_mm: float = 0.0,
+        pad_poly: Optional[sh.Geometry] = None,
+    ) -> bool:
         if math.hypot(p0[0] - p1[0], p0[1] - p1[1]) < 1e-4:
             return True
         seg = sh.LineString([p0, p1])
-        # Only test the portion of the escape stub that extends OUTSIDE the pad's own copper polygon!
-        # (Prevents false rejection on MEMS mics/connectors whose pad sits 0.21 mm from its own acoustic/locator hole.)
         ext_seg = seg.difference(pad_poly) if (pad_poly is not None and not pad_poly.is_empty) else seg
         if ext_seg.is_empty:
             return True
-        hw = (width_um[0] / 1000.0) / 2.0
-        if not board_poly.buffer(-(edge_clr_mm + hw + 0.004)).covers(ext_seg):
+        if not stub_board_inset.covers(ext_seg):
             return False
-        items_li, tree_li = pad_trees[li]
+        items_li, tree_li, max_oclr = pad_trees[li]
         if tree_li is not None:
-            for q in tree_li.query(ext_seg, predicate="dwithin", distance=max(clr_mm, hole_clr_mm, p_clr_mm) + hw + 0.15):
+            q_dist = max(max_oclr, p_clr_mm) + stub_hw + DEFAULT_MARGINS.stub_probe_cushion_mm + 0.01
+            for q in tree_li.query(ext_seg, predicate="dwithin", distance=q_dist):
                 onid, og, oclr = items_li[q]
                 if onid == nid and nid > 0:
                     continue
-                if ext_seg.distance(og) < max(oclr, p_clr_mm) + hw + 0.003:
+                if ext_seg.distance(og) < max(oclr, p_clr_mm) + stub_hw + 0.003:
                     return False
         return True
 
-    # Footprint centers to guide radial outward fan-out on fine-pitch QFNs / TSSOPs / LGAs!
-    fp_centers = {fp.GetReference(): (fp.GetPosition().x / NM, fp.GetPosition().y / NM) for fp in b.GetFootprints()}
-
     pin_nodes: Dict[str, Tuple[int, List[Tuple[float, float]]]] = {}
+    pin_node_fallbacks: List[str] = []
+    # Track assigned foreign-net pin nodes per layer so two adjacent fine-pitch pads on different nets
+    # never snap toward each other within the C kernel's base-track clearance footprint!
+    min_pin_sep_um = clearance_um + width_um[0] + 16
+    min_pin_sep2_cells = (min_pin_sep_um * min_pin_sep_um) / float(step_um * step_um)
+    assigned_pin_xy: Dict[int, List[Tuple[int, int, int]]] = {li: [] for li in range(L)}
+
+    def _clashes_assigned_pin(li: int, ix: int, iy: int, nid: int) -> bool:
+        for ax, ay, anid in assigned_pin_xy[li]:
+            if anid == nid:
+                continue
+            dx = ix - ax
+            dy = iy - ay
+            if dx * dx + dy * dy < min_pin_sep2_cells:
+                return True
+        return False
+
     N = W * H
     for key, pinfo in pads.items():
         if pinfo.net_id <= 0 or not pinfo.layers:
             continue
         px, py = pinfo.xy_mm
-        gx = int(round((px - x0_mm) / step_mm))
-        gy = int(round((py - y0_mm) / step_mm))
+        # Consistent half-up rounding (never Python banker's alternating round-half-to-even!)
+        gx = int(math.floor((px - x0_mm) / step_mm + 0.5))
+        gy = int(math.floor((py - y0_mm) / step_mm + 0.5))
         nid = pinfo.net_id
         best = None
         for li in pinfo.layers:
             found_pt = None
-            # 1. Try local concentric ring up to 10 cells first (short direct entry!)
+            found_xy = None
+            fallback_clash_pt = None
+            fallback_clash_xy = None
+            # 1. Local concentric ring up to 10 cells first (short direct entry)
             for rad in range(0, 11):
                 cands = []
                 for dy in range(-rad, rad + 1):
@@ -535,19 +1163,33 @@ def extract_board(
                             if sv == 0 or sv == nid:
                                 nx_mm = x0_mm + ix * step_mm
                                 ny_mm = y0_mm + iy * step_mm
-                                cands.append((math.hypot(nx_mm - px, ny_mm - py), ix, iy, nx_mm, ny_mm))
+                                d_mm = math.hypot(nx_mm - px, ny_mm - py)
+                                cands.append((round(d_mm, 4), iy, ix, nx_mm, ny_mm))
                 cands.sort()
-                for _, ix, iy, nx_mm, ny_mm in cands:
+                for _, iy, ix, nx_mm, ny_mm in cands:
                     if not is_open_component(li, ix, iy, nid):
                         continue
                     if not stub_is_clean(li, nid, (px, py), (nx_mm, ny_mm), pinfo.clearance_mm, pinfo.cu_polys.get(li)):
                         continue
-                    found_pt = (li * N + iy * W + ix, [(px, py), (nx_mm, ny_mm)] if math.hypot(nx_mm - px, ny_mm - py) > 1e-4 else [])
+                    cand_pt = (
+                        li * N + iy * W + ix,
+                        [(px, py), (nx_mm, ny_mm)] if math.hypot(nx_mm - px, ny_mm - py) > 1e-4 else [],
+                    )
+                    if _clashes_assigned_pin(li, ix, iy, nid):
+                        if fallback_clash_pt is None:
+                            fallback_clash_pt = cand_pt
+                            fallback_clash_xy = (ix, iy)
+                        continue
+                    found_pt = cand_pt
+                    found_xy = (ix, iy)
                     break
                 if found_pt is not None:
                     break
+            if found_pt is None and fallback_clash_pt is not None:
+                found_pt = fallback_clash_pt
+                found_xy = fallback_clash_xy
 
-            # 2. Automatic fine-pitch radial fan-out escape (handles 0.4-0.5 mm QFNs/TSSOPs/LGAs & MEMS mics like MK1/MK2/U4/U5!)
+            # 2. Radial fan-out escape for fine-pitch QFNs/TSSOPs/LGAs & MEMS mics
             if found_pt is None:
                 fcx, fcy = fp_centers.get(pinfo.ref, (px, py))
                 base_ang = math.atan2(py - fcy, px - fcx) if math.hypot(px - fcx, py - fcy) > 0.05 else 0.0
@@ -556,9 +1198,11 @@ def extract_board(
                     for ang in angles:
                         tx_mm = px + dist_mm * math.cos(ang)
                         ty_mm = py + dist_mm * math.sin(ang)
-                        ix = int(round((tx_mm - x0_mm) / step_mm))
-                        iy = int(round((ty_mm - y0_mm) / step_mm))
+                        ix = int(math.floor((tx_mm - x0_mm) / step_mm + 0.5))
+                        iy = int(math.floor((ty_mm - y0_mm) / step_mm + 0.5))
                         if not (1 <= ix < W - 1 and 1 <= iy < H - 1):
+                            continue
+                        if _clashes_assigned_pin(li, ix, iy, nid):
                             continue
                         if not is_open_component(li, ix, iy, nid):
                             continue
@@ -566,28 +1210,67 @@ def extract_board(
                         ny_mm = y0_mm + iy * step_mm
                         if not stub_is_clean(li, nid, (px, py), (nx_mm, ny_mm), pinfo.clearance_mm, pinfo.cu_polys.get(li)):
                             continue
-                        # Reserve this fan-out stub in static so no foreign net crosses it!
                         stub_seg = sh.LineString([(px, py), (nx_mm, ny_mm)])
-                        for wi, w_um in enumerate(width_um):
-                            hw_w = (w_um / 1000.0) / 2.0
-                            sm = _rasterize_geom(stub_seg.buffer(max(clr_mm, pinfo.clearance_mm) + hw_w + grid_pad_mm, quad_segs=8), x0_mm, y0_mm, step_mm, W, H)
-                            cur_s = static[wi, li, sm]
-                            static[wi, li, sm] = np.where((cur_s == 0) | (cur_s == nid), nid, -1)
-                        static[0, li, iy, ix] = nid
+                        stub_clr = max(clr_mm, pinfo.clearance_mm)
+                        stub_radii_w = [stub_clr + hw + grid_pad_mm for hw in half_widths_mm]
+                        _stamp_geom_multiradius_owner(
+                            static, li, stub_seg, nid, stub_radii_w, None,
+                            x0_mm, y0_mm, step_mm, W, H,
+                        )
+                        if static[0, li, iy, ix] == 0:
+                            static[0, li, iy, ix] = nid
                         found_pt = (li * N + iy * W + ix, [(px, py), (nx_mm, ny_mm)])
+                        found_xy = (ix, iy)
                         break
                     if found_pt is not None:
                         break
 
             if found_pt is not None:
                 best = found_pt
+                if found_xy is not None:
+                    assigned_pin_xy[li].append((found_xy[0], found_xy[1], nid))
                 break
+
         if best is None:
-            li = pinfo.layers[0]
-            ix = max(1, min(W - 2, gx))
-            iy = max(1, min(H - 2, gy))
-            static[0, li, iy, ix] = nid
-            best = (li * N + iy * W + ix, [(px, py), (x0_mm + ix * step_mm, y0_mm + iy * step_mm)])
+            # Never silently clobber a -1 hard wall or foreign net cell!
+            pin_node_fallbacks.append(key)
+            li_fb = pinfo.layers[0]
+            ix_fb = max(1, min(W - 2, gx))
+            iy_fb = max(1, min(H - 2, gy))
+            found_safe = None
+            for li in pinfo.layers:
+                for rad in range(0, 6):
+                    for dy in range(-rad, rad + 1):
+                        for dx in range(-rad, rad + 1):
+                            ix, iy = gx + dx, gy + dy
+                            if 1 <= ix < W - 1 and 1 <= iy < H - 1:
+                                sv = static[0, li, iy, ix]
+                                if sv == 0 or sv == nid:
+                                    found_safe = (li, ix, iy)
+                                    break
+                        if found_safe is not None:
+                            break
+                    if found_safe is not None:
+                        break
+                if found_safe is not None:
+                    break
+            if found_safe is not None:
+                li_fb, ix_fb, iy_fb = found_safe
+                if static[0, li_fb, iy_fb, ix_fb] == 0:
+                    static[0, li_fb, iy_fb, ix_fb] = nid
+                log.warning(
+                    "Pad %s (net %s) fell back to unverified passable cell (%d,%d) on layer %s",
+                    key, pinfo.net, ix_fb, iy_fb, route_layers[li_fb],
+                )
+            else:
+                log.warning(
+                    "Pad %s (net %s) has no passable escape cell; leaving static grid walls intact",
+                    key, pinfo.net,
+                )
+            best = (
+                li_fb * N + iy_fb * W + ix_fb,
+                [(px, py), (x0_mm + ix_fb * step_mm, y0_mm + iy_fb * step_mm)],
+            )
         pin_nodes[key] = best
 
     return ExtractedBoard(
@@ -622,4 +1305,11 @@ def extract_board(
         pin_nodes=pin_nodes,
         slot_holes=slot_holes,
         slot_clr_mm=slot_clr_mm,
+        rule_keepouts=rule_keepouts,
+        fp_bodies=fp_bodies,
+        pin_node_fallbacks=pin_node_fallbacks,
+        pour_layers=dict(pour_layers),
+        pour_polys=pour_polys,
+        pour_polys_by_layer=pour_polys_by_layer,
+        net_classes=net_classes,
     )

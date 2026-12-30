@@ -6,6 +6,7 @@ a hook gives it the same privileges as the caller; this is not a sandbox.
 """
 from __future__ import annotations
 
+import ast
 import fcntl
 import importlib.util
 import inspect
@@ -18,17 +19,21 @@ from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from typing import Any
 from uuid import uuid4
 
 # unittest discovery rooted at slime/ also imports this package as `plugins`.
+from slime.config import user_config_dir
+from slime.engine import SlimeConfig, SlimeResult
+from slime.io_utils import atomic_write_bytes
 from slime.model import BoardSpec
 from slime.overrides import BoardOverrides
-from slime.engine import SlimeConfig, SlimeResult
 
-_PLUGIN_DIR = Path(__file__).resolve().parent
+_PACKAGE_PLUGIN_DIR = Path(__file__).resolve().parent
+_PLUGIN_DIR = _PACKAGE_PLUGIN_DIR
+_BUILTIN_PLUGINS = frozenset({'rf_keepout_guard', 'bus_corridor_polish', 'bypass_loop_guard'})
 _HOOKS = {'pre_condition': 3, 'post_solve': 3, 'rank_key': 2}
+_SELFTEST_TIMEOUT_S = 120.0
 
 
 @dataclass
@@ -111,6 +116,8 @@ def _load(path: Path, source: bytes) -> SlimePlugin:
     # dataclasses and relative imports a real package during module execution.
     key = f'{__name__}._hook_{uuid4().hex}'
     spec = importlib.util.spec_from_file_location(key, path)
+    if spec is None:
+        raise ValueError(f'cannot load plugin module from {path}')
     module = importlib.util.module_from_spec(spec)
     sys.modules[key] = module
     try:
@@ -137,8 +144,22 @@ def load_plugin(name_or_path: str | Path) -> SlimePlugin:
     return plugin
 
 
+def _defaults_read_path() -> Path:
+    if _PLUGIN_DIR == _PACKAGE_PLUGIN_DIR:
+        user_path = user_config_dir() / 'plugins.json'
+        if user_path.exists() or user_path.is_symlink():
+            return user_path
+    return _PLUGIN_DIR / 'defaults.json'
+
+
+def _defaults_write_path() -> Path:
+    if _PLUGIN_DIR == _PACKAGE_PLUGIN_DIR:
+        return user_config_dir() / 'plugins.json'
+    return _PLUGIN_DIR / 'defaults.json'
+
+
 def _defaults() -> list[str]:
-    path = _PLUGIN_DIR / 'defaults.json'
+    path = _defaults_read_path()
     if not path.exists():
         return []
     data = json.loads(path.read_text(encoding='utf-8'))
@@ -147,28 +168,75 @@ def _defaults() -> list[str]:
     return list(dict.fromkeys(_check_name(name) for name in data['enabled']))
 
 
+def _extract_plugin_metadata_ast(path: Path) -> tuple[str, str]:
+    """Read plugin name and description via AST without executing module code."""
+    name = path.stem
+    description = ''
+    try:
+        source = path.read_text(encoding='utf-8')
+        tree = ast.parse(source, filename=str(path))
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return name, description
+    doc = ast.get_docstring(tree) or ''
+    const_desc = ''
+    class_desc = ''
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == 'DESCRIPTION':
+                    if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                        const_desc = node.value.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            if node.target.id == 'DESCRIPTION' and isinstance(node.value, ast.Constant):
+                if isinstance(node.value.value, str):
+                    const_desc = node.value.value
+        elif isinstance(node, ast.ClassDef) and not class_desc:
+            for item in node.body:
+                if isinstance(item, ast.Assign):
+                    for tgt in item.targets:
+                        if isinstance(tgt, ast.Name) and tgt.id == 'description':
+                            if isinstance(item.value, ast.Constant) and isinstance(item.value.value, str):
+                                class_desc = item.value.value
+                elif isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+                    if item.target.id == 'description' and isinstance(item.value, ast.Constant):
+                        if isinstance(item.value.value, str):
+                            class_desc = item.value.value
+    description = const_desc or class_desc or doc
+    return name, description
+
+
 def list_plugins() -> list[dict[str, Any]]:
     enabled = set(_defaults())
-    return [{'name': path.stem, 'description': load_plugin(path.stem).description,
-             'path': str(path), 'enabled': path.stem in enabled}
-            for path in sorted(_PLUGIN_DIR.glob('*.py')) if not path.stem.startswith('_')]
+    out = []
+    for path in sorted(_PLUGIN_DIR.glob('*.py')):
+        if path.stem.startswith('_'):
+            continue
+        name, description = _extract_plugin_metadata_ast(path)
+        out.append({'name': name, 'description': description,
+                    'path': str(path), 'enabled': path.stem in enabled})
+    return out
 
 
 def load_active_plugins(hook_specs: Sequence[str] = (), *,
                         include_defaults: bool = True) -> list[SlimePlugin]:
     """Run each hook once, in defaults-first declaration order."""
     names = _defaults() if include_defaults else []
-    active = {}
+    active: dict[str, tuple[Path, SlimePlugin]] = {}
     for path in dict.fromkeys(map(_plugin_path, [*names, *hook_specs])):
         hook = load_plugin(path)
-        active.setdefault(hook.name, hook)
-    return list(active.values())
+        if hook.name in active:
+            prev_path, _ = active[hook.name]
+            raise ValueError(f'duplicate plugin name {hook.name!r}: {prev_path} and {path}')
+        active[hook.name] = (path, hook)
+    return [hook for _, hook in active.values()]
 
 
 @contextmanager
 def _registry_lock():
     # Serialize writers through selftest and rollback without a leftover lockfile.
-    fd = os.open(_PLUGIN_DIR, os.O_RDONLY | os.O_DIRECTORY)
+    lock_dir = _PLUGIN_DIR if os.access(_PLUGIN_DIR, os.R_OK) else _defaults_write_path().parent
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock_dir, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
@@ -178,38 +246,49 @@ def _registry_lock():
 
 def _atomic_write(path: Path, data: bytes) -> None:
     mode = path.stat().st_mode & 0o777 if path.exists() else 0o644
-    with NamedTemporaryFile(dir=path.parent, delete_on_close=False) as tmp:
-        tmp.write(data)
-        tmp.flush()
-        os.fchmod(tmp.fileno(), mode)
-        os.fsync(tmp.fileno())
-        os.replace(tmp.name, path)
+    atomic_write_bytes(path, data)
+    os.chmod(path, mode)
 
 
 def _write_defaults(names: list[str]) -> None:
+    defaults = _defaults_write_path()
+    if defaults.is_symlink():
+        raise ValueError(f'refusing to replace a symlink in the plugin registry: {defaults}')
     data = json.dumps({'enabled': names}, ensure_ascii=False) + '\n'
-    _atomic_write(_PLUGIN_DIR / 'defaults.json', data.encode('utf-8'))
+    _atomic_write(defaults, data.encode('utf-8'))
 
 
 def set_default_plugins(names: Sequence[str]) -> list[str]:
     enabled = list(dict.fromkeys(_check_name(name) for name in names))
     with _registry_lock():
+        defaults = _defaults_write_path()
+        if defaults.is_symlink():
+            raise ValueError(f'refusing to replace a symlink in the plugin registry: {defaults}')
         for name in enabled:
+            target = _PLUGIN_DIR / f'{name}.py'
+            if target.is_symlink():
+                raise ValueError(f'refusing to enable a symlink plugin: {target}')
             load_plugin(name)
         _write_defaults(enabled)
     return enabled
 
 
-def _run_selftest() -> None:
-    test = subprocess.run([sys.executable, '-B', '-m', 'slime', 'selftest'],
-                          cwd=Path(__file__).resolve().parents[2],
-                          capture_output=True, text=True, check=False)
+def _run_selftest(timeout_s: float = _SELFTEST_TIMEOUT_S) -> None:
+    try:
+        test = subprocess.run(
+            [sys.executable, '-B', '-m', 'slime', 'selftest'],
+            cwd=Path(__file__).resolve().parents[2],
+            capture_output=True, text=True, check=False, timeout=timeout_s,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f'slime selftest timed out after {timeout_s}s') from exc
     if test.returncode:
         raise RuntimeError(f'slime selftest failed ({test.returncode}):\n{test.stdout}{test.stderr}')
 
 
 def promote_plugin(src_path: str | Path, *, name: str | None = None,
-                   enable_default: bool = False, run_selftest: bool = True) -> dict[str, Any]:
+                   enable_default: bool = False, run_selftest: bool = True,
+                   allow_builtin_overwrite: bool = False) -> dict[str, Any]:
     """Install exactly the validated bytes and restore the prior registry on failure."""
     src = Path(src_path).expanduser()
     if src.suffix != '.py':
@@ -220,7 +299,9 @@ def promote_plugin(src_path: str | Path, *, name: str | None = None,
     candidate = _load(src, source)
     name = name or _check_name(candidate.name)
     target = _PLUGIN_DIR / f'{name}.py'
-    defaults = _PLUGIN_DIR / 'defaults.json'
+    if name in _BUILTIN_PLUGINS and target.exists() and not allow_builtin_overwrite:
+        raise ValueError(f'refusing to overwrite built-in plugin {name!r} without allow_builtin_overwrite=True')
+    defaults = _defaults_write_path()
     with _registry_lock():
         if target.is_symlink() or defaults.is_symlink():
             raise ValueError('refusing to replace a symlink in the plugin registry')

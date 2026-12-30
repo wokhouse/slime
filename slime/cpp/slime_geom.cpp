@@ -1,3 +1,4 @@
+#include "slime_proto.h"
 #include "slime_types.hpp"
 
 #include <algorithm>
@@ -9,6 +10,7 @@ namespace slime {
 namespace {
 using Ring = std::vector<Pt>;
 using Wide = __int128_t;
+using UWide = unsigned __int128;
 
 bool equal(Pt a, Pt b) { return a.x == b.x && a.y == b.y; }
 Pt diff(Pt a, Pt b) { return {a.x - b.x, a.y - b.y}; }
@@ -16,12 +18,13 @@ Wide cross(Pt a, Pt b) { return Wide(a.x)*b.y - Wide(a.y)*b.x; }
 Wide dot(Pt a, Pt b) { return Wide(a.x)*b.x + Wide(a.y)*b.y; }
 Wide orient(Pt a, Pt b, Pt c) { return cross(diff(b,a), diff(c,a)); }
 int sign(Wide a) { return (a > 0) - (a < 0); }
-Wide magnitude(Wide a) { return a < 0 ? -a : a; }
+UWide magnitude(Wide a) { return a < 0 ? UWide(-(a + 1)) + 1 : UWide(a); }
 Box bounds(Pt a, Pt b) {
     return {std::min(a.x,b.x), std::min(a.y,b.y), std::max(a.x,b.x), std::max(a.y,b.y)};
 }
 bool apart(Box a, Box b, int64_t gap = 0) {
-    return a.x1 + gap < b.x0 || b.x1 + gap < a.x0 || a.y1 + gap < b.y0 || b.y1 + gap < a.y0;
+    return Wide(a.x1) + gap < b.x0 || Wide(b.x1) + gap < a.x0 ||
+           Wide(a.y1) + gap < b.y0 || Wide(b.y1) + gap < a.y0;
 }
 bool contains(Box a, Box b) {
     return a.x0 <= b.x0 && a.y0 <= b.y0 && b.x1 <= a.x1 && b.y1 <= a.y1;
@@ -113,18 +116,18 @@ bool intersects(Pt a, Pt b, Pt c, Pt d) {
 // Exact coverage and interior overlap: split each boundary at all intersections.
 // On the open subedges the occupancy on either side is constant. This also detects
 // fully enclosed voids and seams where two allowed polygons meet or overlap.
-struct Fraction { Wide n, d; }; // nonnegative, denominator positive
+struct Fraction { UWide n, d; }; // nonnegative, denominator positive
 int compare(Fraction a, Fraction b) {
-    Wide l, r;
-    if (!__builtin_mul_overflow(a.n,b.d,&l) && !__builtin_mul_overflow(b.n,a.d,&r)) return sign(l-r);
+    UWide l, r;
+    if (!__builtin_mul_overflow(a.n,b.d,&l) && !__builtin_mul_overflow(b.n,a.d,&r)) return (l > r) - (l < r);
     // Long segments can overflow even a 128-bit cross product of two fractions.
     int s = 1;
     for (;;) {
-        const Wide q = a.n/a.d, t = b.n/b.d;
-        if (q != t) return s*sign(q-t);
+        const UWide q = a.n/a.d, t = b.n/b.d;
+        if (q != t) return s*((q > t) - (q < t));
         a.n %= a.d;
         b.n %= b.d;
-        if (!a.n || !b.n) return s*sign(a.n-b.n);
+        if (!a.n || !b.n) return s*((a.n > b.n) - (a.n < b.n));
         std::swap(a.n,a.d);
         std::swap(b.n,b.d);
         s = -s;
@@ -139,23 +142,25 @@ void cut_edge(Pt a, Pt b, Pt c, Pt d, std::vector<Fraction>& cuts) {
         den = dot(u,u);
         for (Pt p : {c,d}) {
             Wide n = dot(diff(p,a),u);
-            if (n > 0 && n < den) cuts.push_back({n,den});
+            if (n > 0 && n < den) cuts.push_back({UWide(n),UWide(den)});
         }
     } else {
         Wide n = cross(diff(c,a),v), m = cross(diff(c,a),u);
         if (den < 0) { den = -den; n = -n; m = -m; }
-        if (n > 0 && n < den && m >= 0 && m <= den) cuts.push_back({n,den});
+        if (n > 0 && n < den && m >= 0 && m <= den) cuts.push_back({UWide(n),UWide(den)});
     }
 }
 // Sign of an affine function at the rational interior sample, without rounding to nm.
 int sample_sign(Wide a, Wide b, Fraction t) {
     if (a == 0 || b == 0 || sign(a) == sign(b)) return a ? sign(a) : sign(b);
-    return sign(b)*compare(t, {magnitude(a), magnitude(a)+magnitude(b)});
+    const UWide ma = magnitude(a), mb = magnitude(b);
+    return sign(b)*compare(t, {ma, ma+mb});
 }
 // Mask 1/2 = positive/negative cross-product side of directed edge a->b.
 int ring_mask(const Ring& r, Pt a, Pt b, Fraction t) {
     bool in = false;
     int boundary = 0;
+    const bool pos_area = area2(r) > 0;
     any_edge(r, [&](Pt c, Pt d) {
         const int cy = sample_sign(c.y-a.y,c.y-b.y,t);
         const int dy = sample_sign(d.y-a.y,d.y-b.y,t);
@@ -165,7 +170,7 @@ int ring_mask(const Ring& r, Pt a, Pt b, Fraction t) {
             const int cx = sample_sign(c.x-a.x,c.x-b.x,t);
             const int dx = sample_sign(d.x-a.x,d.x-b.x,t);
             if (cx*dx <= 0) {
-                boundary = (area2(r)>0) == (dot(diff(b,a),diff(d,c))>0) ? 1 : 2;
+                boundary = pos_area == (dot(diff(b,a),diff(d,c))>0) ? 1 : 2;
                 return true;
             }
         }
@@ -249,6 +254,7 @@ void compute_poly_meta(Poly& p) {
     p.bbox = b;
     Wide a = magnitude(area2(p.outer));
     for (const auto& h : p.holes) a -= magnitude(area2(h));
+    if (a < 0) a = 0;
     p.area_mm2 = double(a)/(2.0*NM*NM);
 }
 Pt transform_pt(int64_t px, int64_t py, int64_t x0, int64_t y0, double a0,
@@ -351,12 +357,19 @@ void raster(std::vector<uint8_t>& grid, int nx, int ny, int64_t x0, int64_t y0,
         for (size_t k = 1; k < xs.size(); k += 2)
             std::fill(grid.begin()+j*nx+xs[k-1],grid.begin()+j*nx+xs[k],1);
     }
-    const int64_t r = std::abs(pad);
-    const double rr = double(r)*r;
+    const uint64_t r_u = pad < 0 ? uint64_t(-(pad + 1)) + 1u : uint64_t(pad);
+    const Wide r = Wide(r_u);
+    const double rr = double(r_u)*double(r_u);
+    auto floor_div_w = [](Wide a, int64_t b) -> int64_t {
+        return int64_t(a/b - (a%b < 0));
+    };
+    auto ceil_div_w = [](Wide a, int64_t b) -> int64_t {
+        return int64_t(a/b + (a%b > 0));
+    };
     any_edge(p,[&](Pt a, Pt b) {
         const Box bb = bounds(a,b);
-        const int l = clip(ceil_div(bb.x0-r-x0,step),nx), h = clip(floor_div(bb.x1+r-x0,step)+1,nx);
-        const int t = clip(ceil_div(bb.y0-r-y0,step),ny), bot = clip(floor_div(bb.y1+r-y0,step)+1,ny);
+        const int l = clip(ceil_div_w(Wide(bb.x0)-r-x0,step),nx), h = clip(floor_div_w(Wide(bb.x1)+r-x0,step)+1,nx);
+        const int t = clip(ceil_div_w(Wide(bb.y0)-r-y0,step),ny), bot = clip(floor_div_w(Wide(bb.y1)+r-y0,step)+1,ny);
         for (int j = t; j < bot; ++j) for (int i = l; i < h; ++i) {
             auto& cell = grid[j*nx+i];
             if (cell == (pad >= 0)) continue;
@@ -381,7 +394,7 @@ void cache_static(const BoardData& b, StaticEnv& e) {
 } // namespace
 
 namespace detail {
-// Private to rf_geom/rf_router. Placement samples cell centers; routing samples grid nodes.
+// Private to slime_geom/slime_router. Placement samples cell centers; routing samples grid nodes.
 void static_mask(const BoardData& b, int64_t step, bool routing, int64_t& x0, int64_t& y0,
                  int& nx, int& ny, std::vector<uint8_t>& grid) {
     if (step <= 0) throw std::invalid_argument("invalid grid step");
@@ -394,26 +407,33 @@ void static_mask(const BoardData& b, int64_t step, bool routing, int64_t& x0, in
     }
     x0 = floor_div(bb.x0,step)*step;
     y0 = floor_div(bb.y0,step)*step;
-    const auto width = ceil_div(bb.x1-x0,step)+(routing ? 1 : 2);
-    const auto height = ceil_div(bb.y1-y0,step)+(routing ? 1 : 2);
-    if (width < 1 || height < 1 || Wide(width+1)*(height+1) > std::numeric_limits<int>::max()/2)
+    const Wide dx_w = Wide(bb.x1) - x0;
+    const Wide dy_w = Wide(bb.y1) - y0;
+    const Wide width = dx_w/step + (dx_w%step > 0) + (routing ? 1 : 2);
+    const Wide height = dy_w/step + (dy_w%step > 0) + (routing ? 1 : 2);
+    if (width < 1 || height < 1 || (width+1)*(height+1) > std::numeric_limits<int>::max()/2)
         throw std::length_error("grid too large");
     nx = int(width); ny = int(height);
-    grid.assign(nx*ny,1);
+    grid.assign(size_t(nx)*ny,1);
     const int64_t sx = x0+(routing ? 0 : step/2), sy = y0+(routing ? 0 : step/2);
-    std::vector<uint8_t> inside(nx*ny);
+    std::vector<uint8_t> inside(size_t(nx)*ny);
     for (const auto& p : outlines) {
         std::fill(inside.begin(),inside.end(),0);
         raster(inside,nx,ny,sx,sy,step,p,routing ? -300000 : -10000);
-        for (int i = 0; i < nx*ny; ++i) grid[i] &= !inside[i];
+        for (size_t i = 0; i < size_t(nx)*ny; ++i) grid[i] &= !inside[i];
     }
     for (const auto& o : b.obstacles) {
-        if (routing && o.kind != "drill" && o.kind != "antenna" && o.kind != "cord" &&
-            o.kind != "cut" && o.kind != "flange") continue;
+        if (routing && o.kind != "drill" && o.kind != "rule" && o.kind != "service" &&
+            o.kind != "antenna" && o.kind != "cord" && o.kind != "cut" && o.kind != "flange") continue;
+        if (o.gap_nm < 0 || o.gap_nm > proto::kMaxGapNm)
+            throw std::invalid_argument("invalid obstacle gap_nm");
         raster(grid,nx,ny,sx,sy,step,o.poly,routing ? std::max<int64_t>(o.gap_nm,200000) : o.gap_nm+10000);
     }
-    if (!routing) for (const auto& p : b.parts) if (p.fixed)
+    if (!routing) for (const auto& p : b.parts) if (p.fixed) {
+        if (b.gap_nm < 0 || b.gap_nm > proto::kMaxGapNm)
+            throw std::invalid_argument("invalid gap_nm");
         raster(grid,nx,ny,sx,sy,step,p.court0,b.gap_nm+10000);
+    }
 }
 } // namespace detail
 
@@ -427,7 +447,10 @@ StaticEnv build_static_env(const BoardData& b, int64_t step) {
 void build_integral_image(const uint8_t* grid, int nx, int ny, std::vector<int32_t>& I) {
     if (nx < 0 || ny < 0) throw std::invalid_argument("negative SAT dimensions");
     const size_t stride = size_t(nx)+1;
-    I.resize(stride*(ny+1));
+    const size_t rows = size_t(ny)+1;
+    if (rows > std::numeric_limits<size_t>::max() / stride)
+        throw std::length_error("SAT dimensions overflow");
+    I.resize(stride*rows);
     std::fill_n(I.data(),stride,0);
     for (int y = 0; y < ny; ++y) {
         int sum = 0;
@@ -499,6 +522,15 @@ std::string validate(const BoardData& b, const StaticEnv& env, const std::vector
                      const std::vector<Poly>& courts, const std::vector<Pads>& pads,
                      const std::vector<Pose>& poses, std::vector<Candidate>& group) {
     const int n = int(b.parts.size());
+    if (b.gap_nm < 0 || b.gap_nm > proto::kMaxGapNm ||
+        b.copper_gap_nm < 0 || b.copper_gap_nm > proto::kMaxGapNm ||
+        b.ink_pad_gap_nm < 0 || b.ink_pad_gap_nm > proto::kMaxGapNm ||
+        b.ink_fab_gap_nm < 0 || b.ink_fab_gap_nm > proto::kMaxGapNm)
+        return "invalid_gap";
+    for (const auto& ob : b.obstacles)
+        if (ob.gap_nm < 0 || ob.gap_nm > proto::kMaxGapNm) return "invalid_gap:obstacle:" + ob.id;
+    for (const auto& r : b.moving_rules)
+        if (r.gap_nm < 0 || r.gap_nm > proto::kMaxGapNm) return "invalid_gap:rule:" + r.id;
     std::vector<int> index(n,-1);
     const auto& allowed = b.allowed_polys.empty() ? b.edge_polys : b.allowed_polys;
     for (int k = 0; k < int(group.size()); ++k) {
@@ -508,11 +540,19 @@ std::string validate(const BoardData& b, const StaticEnv& env, const std::vector
         index[id] = k;
         const auto& p = b.parts[id];
         if (!std::isfinite(c.pose.ang_deg)) return "invalid_angle:"+p.ref;
+        if (c.pose.x_nm < -proto::kMaxCoordNm || c.pose.x_nm > proto::kMaxCoordNm ||
+            c.pose.y_nm < -proto::kMaxCoordNm || c.pose.y_nm > proto::kMaxCoordNm)
+            return "coord_out_of_range:"+p.ref;
         if (p.fixed) {
             if (moved(p,c.pose)) return "fixed_moved:"+p.ref;
             continue;
         }
-        if (!p.can_rotate && norm_angle(c.pose.ang_deg) != norm_angle(p.ang0_deg)) return "forbidden_rotation:"+p.ref;
+        const double ang_norm = norm_angle(c.pose.ang_deg);
+        if (!p.can_rotate && ang_norm != norm_angle(p.ang0_deg)) return "forbidden_rotation:"+p.ref;
+        if (!p.allowed_angles.empty() &&
+            std::none_of(p.allowed_angles.begin(), p.allowed_angles.end(),
+                         [&](double a) { return norm_angle(a) == ang_norm; }))
+            return "forbidden_angle:"+p.ref;
         c.court = part_court_at(p,c.pose);
         if (!poly_covers_poly(allowed,c.court)) return "outside_allowed:"+p.ref;
         for (size_t i = 0; i < env.obs_polys.size(); ++i) {
@@ -561,6 +601,7 @@ std::string validate(const BoardData& b, const StaticEnv& env, const std::vector
         const auto& owners = r.owner_part_ids;
         if (owners.empty()) return "moving_rule_shear:"+r.id;
         bool have = false;
+        int first_owner = -1;
         Pose delta;
         for (int i : owners) {
             if (i < 0 || i >= n) return "invalid_rule_owner:"+r.id;
@@ -573,12 +614,21 @@ std::string validate(const BoardData& b, const StaticEnv& env, const std::vector
             }
             if (have && (d.x_nm != delta.x_nm || d.y_nm != delta.y_nm || d.ang_deg != delta.ang_deg))
                 return "moving_rule_shear:"+r.id;
+            if (!have) first_owner = i;
             delta = d;
             have = true;
         }
         if (!have) continue;
         if (r.keep_angle_fixed && delta.ang_deg != 0) return "moving_rule_rotated:"+r.id;
-        const Poly mp = transform_poly(r.poly0,0,0,0,delta.x_nm,delta.y_nm,0);
+        Poly mp;
+        if (r.keep_angle_fixed || delta.ang_deg == 0.0) {
+            mp = transform_poly(r.poly0,0,0,0,delta.x_nm,delta.y_nm,0);
+        } else {
+            const auto& p0 = b.parts[first_owner];
+            const Pose q0 = p0.fixed ? Pose{p0.x0_nm, p0.y0_nm, p0.ang0_deg}
+                                     : (index[first_owner] >= 0 ? group[index[first_owner]].pose : poses[first_owner]);
+            mp = transform_poly(r.poly0,p0.x0_nm,p0.y0_nm,p0.ang0_deg,q0.x_nm,q0.y_nm,q0.ang_deg);
+        }
         if (!poly_covers_poly(b.edge_polys,mp)) return "moving_rule_outside_edge:"+r.id;
         for (const auto& ob : b.obstacles) {
             if (ob.kind != "drill" && ob.kind != "rule" && ob.kind != "service") continue;
@@ -586,7 +636,8 @@ std::string validate(const BoardData& b, const StaticEnv& env, const std::vector
         }
         for (int i = 0; i < n; ++i) {
             if (!active(i) || std::find(owners.begin(),owners.end(),i) != owners.end()) continue;
-            if (b.parts[i].ref.starts_with("OPP_")) continue;
+            // SL01 does not serialize per-part face; opposite-face virtual anchors use OPP_ + empty court.
+            if (b.parts[i].ref.starts_with("OPP_") || court(i).outer.empty()) continue;
             if (too_close(mp,court(i),r.gap_nm)) return "moving_rule_court:"+r.id+":"+b.parts[i].ref;
         }
     }

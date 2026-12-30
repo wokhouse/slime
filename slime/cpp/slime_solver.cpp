@@ -1,3 +1,4 @@
+#include "slime_proto.h"
 #include "slime_types.hpp"
 
 #include <algorithm>
@@ -69,9 +70,62 @@ double separation_cost(const Seg4& a, const std::vector<Seg4>& existing, double 
 }
 
 void validate(const BoardData& b, const SolverConfig& cfg) {
+    if (cfg.angle_mode < 0 || cfg.angle_mode > 2)
+        throw std::invalid_argument("invalid angle_mode");
     if (cfg.sat_step_nm <= 0 || !std::isfinite(cfg.detour_grid_mm) || cfg.detour_grid_mm*NM < 1 ||
-        !std::isfinite(cfg.alns_budget_ms) || !std::isfinite(cfg.porosity_strength))
+        !std::isfinite(cfg.alns_budget_ms) || !std::isfinite(cfg.porosity_strength) ||
+        cfg.porosity_strength < 0.0)
         throw std::invalid_argument("invalid grid or solver parameters");
+    if (cfg.num_threads < 0 || cfg.num_threads > proto::kMaxNumThreads)
+        throw std::invalid_argument("num_threads out of range");
+    if (cfg.seeds.size() > proto::kMaxSeeds)
+        throw std::invalid_argument("too many seeds");
+    if (cfg.pathfinder_iters < 0 || cfg.pathfinder_iters > proto::kMaxPathfinderIters)
+        throw std::invalid_argument("pathfinder_iters out of range");
+    if (cfg.ot_max_iters < 0 || cfg.ot_max_iters > proto::kMaxOtIters)
+        throw std::invalid_argument("ot_max_iters out of range");
+    if (cfg.alns_budget_ms < 0.0 || cfg.alns_budget_ms > proto::kMaxAlnsBudgetMs)
+        throw std::invalid_argument("alns_budget_ms out of range");
+    if (b.parts.size() > proto::kMaxParts)
+        throw std::invalid_argument("too many parts");
+    if (cfg.explicit_nuclei.size() > proto::kMaxNuclei)
+        throw std::invalid_argument("too many explicit nuclei");
+    if (!cfg.explicit_nuclei.empty() &&
+        b.parts.size() > proto::kMaxAffinityElements / cfg.explicit_nuclei.size())
+        throw std::invalid_argument("parts * explicit_nuclei exceeds limit");
+    auto check_coord = [](int64_t v, const char* what) {
+        if (v < -proto::kMaxCoordNm || v > proto::kMaxCoordNm)
+            throw std::invalid_argument(what);
+    };
+    auto check_gap = [](int64_t v, const char* what) {
+        if (v < 0 || v > proto::kMaxGapNm)
+            throw std::invalid_argument(what);
+    };
+    auto check_poly = [&](const Poly& poly) {
+        for (const auto& pt : poly.outer) {
+            check_coord(pt.x, "coordinate out of range");
+            check_coord(pt.y, "coordinate out of range");
+        }
+        for (const auto& hole : poly.holes) {
+            for (const auto& pt : hole) {
+                check_coord(pt.x, "coordinate out of range");
+                check_coord(pt.y, "coordinate out of range");
+            }
+        }
+    };
+    check_gap(b.gap_nm, "invalid gap_nm");
+    check_gap(b.copper_gap_nm, "invalid copper_gap_nm");
+    check_gap(b.ink_pad_gap_nm, "invalid ink_pad_gap_nm");
+    check_gap(b.ink_fab_gap_nm, "invalid ink_fab_gap_nm");
+    if (b.has_circle_center) {
+        check_coord(b.circle_cx_nm, "circle center out of range");
+        check_coord(b.circle_cy_nm, "circle center out of range");
+    }
+    for (int64_t x : b.datum_x_nm) check_coord(x, "datum coordinate out of range");
+    for (int64_t y : b.datum_y_nm) check_coord(y, "datum coordinate out of range");
+    for (const auto& p : b.edge_polys) check_poly(p);
+    for (const auto& p : b.allowed_polys) check_poly(p);
+    for (const auto& p : b.ink_polys) check_poly(p);
     if (b.edge_polys.empty() && b.allowed_polys.empty()) throw std::invalid_argument("missing board outline");
     auto part = [&](int id) -> const PartSpec& {
         if (id < 0 || size_t(id) >= b.parts.size()) throw std::invalid_argument("invalid part id");
@@ -83,18 +137,35 @@ void validate(const BoardData& b, const SolverConfig& cfg) {
     for (const auto& p : b.parts) {
         if (&part(p.id) != &p) throw std::invalid_argument("part ids must match vector indices");
         if (!std::isfinite(p.ang0_deg)) throw std::invalid_argument("invalid part angle");
+        check_coord(p.x0_nm, "part coordinate out of range");
+        check_coord(p.y0_nm, "part coordinate out of range");
+        check_poly(p.court0);
+        if (p.has_fab) check_poly(p.fab0);
+        for (const auto& pad : p.pads) {
+            check_coord(pad.x0_nm, "pad coordinate out of range");
+            check_coord(pad.y0_nm, "pad coordinate out of range");
+            check_poly(pad.poly0);
+        }
         for (double a : p.allowed_angles) if (!std::isfinite(a)) throw std::invalid_argument("invalid angle");
     }
+    for (const auto& ob : b.obstacles) {
+        check_gap(ob.gap_nm, "invalid obstacle gap_nm");
+        check_poly(ob.poly);
+    }
     for (const auto& n : b.nets) {
-        if (!std::isfinite(n.weight) || !std::isfinite(n.width_mm)) throw std::invalid_argument("invalid net");
+        if (!std::isfinite(n.weight) || n.weight < 0.0 || !std::isfinite(n.width_mm) || n.width_mm < 0.0)
+            throw std::invalid_argument("invalid net");
         for (auto [i,j] : n.pins) pin(i,j);
     }
     for (const auto& br : b.explicit_branches) {
         pin(br.part_a,br.pad_a); pin(br.part_b,br.pad_b);
-        if (!std::isfinite(br.width_mm) || !std::isfinite(br.weight)) throw std::invalid_argument("invalid branch");
+        if (!std::isfinite(br.width_mm) || br.width_mm < 0.0 || !std::isfinite(br.weight) || br.weight < 0.0)
+            throw std::invalid_argument("invalid branch");
     }
     for (const auto& rule : b.moving_rules) {
         if (rule.owner_part_ids.empty()) throw std::invalid_argument("empty rule owners");
+        check_gap(rule.gap_nm, "invalid moving rule gap_nm");
+        check_poly(rule.poly0);
         for (int i : rule.owner_part_ids) part(i);
     }
     for (int i : cfg.explicit_nuclei) part(i);
@@ -123,6 +194,8 @@ class Search {
     const StaticEnv& env;
     const FastRouter& router;
     const bool warm;
+    const AutoConditioning* shared_ac_ = nullptr;
+    const OnionWeb* shared_web_ = nullptr;
     const int n;
     std::mt19937 rng;
     AutoConditioning ac;
@@ -183,11 +256,11 @@ class Search {
     }
 
     void prepare() {
-        ac = auto_condition_board(b,cfg);
-        web = peel_circuit_web(b,cfg.explicit_nuclei);
+        ac = shared_ac_ ? *shared_ac_ : auto_condition_board(b,cfg);
+        web = shared_web_ ? *shared_web_ : peel_circuit_web(b,cfg.explicit_nuclei);
         for (const auto& net : b.nets) {
             if (net.tier == 1) tier1.insert(net.id);
-            if (net.name == "GND" || net.name == "/GND" || net.name == "gnd" ||
+            if (is_ground_net(net.name) ||
                 net.pins.size() < 2 || net.pins.size() > 20 || net.weight <= 0) continue;
             const double weight = net.weight / (net.pins.size()-1);
             for (auto [i,j] : net.pins) for (auto [k,l] : net.pins) if (i != k) {
@@ -263,7 +336,8 @@ class Search {
         double sum = 0;
         for (int i : groups[id]) for (const auto& e : links[i]) if (placed[e.peer]) {
             Pt q = pad(e.peer,e.peer_pad,poses[e.peer]);
-            double w = e.weight*(b.parts[e.peer].fixed ? 1.5 : 1.);
+            double mult = e.net->tier == 1 ? 2.0 : (b.parts[e.peer].fixed ? 1.5 : 1.0);
+            double w = e.weight * mult;
             t.x += w*(q.x - b.parts[i].x0_nm + b.parts[id].x0_nm);
             t.y += w*(q.y - b.parts[i].y0_nm + b.parts[id].y0_nm);
             sum += w;
@@ -319,13 +393,20 @@ class Search {
 
     std::vector<double> angles(int id, XY t) const {
         const auto& p = b.parts[id];
-        if (locked[id]) return {p.ang0_deg};
+        if (locked[id]) return {norm_angle(p.ang0_deg)};
         std::vector<double> a;
+        const bool restricted = !p.allowed_angles.empty();
+        auto is_allowed = [&](double v) {
+            if (!restricted) return true;
+            return std::any_of(p.allowed_angles.begin(), p.allowed_angles.end(),
+                               [&](double x) { return norm_angle(x) == v; });
+        };
         auto add = [&](double v) {
             v = norm_angle(v);
+            if (!is_allowed(v)) return;
             if (std::find(a.begin(),a.end(),v) == a.end()) a.push_back(v);
         };
-        if (p.allowed_angles.empty()) for (int v = 0; v < 360; v += 90) add(v);
+        if (!restricted) for (int v = 0; v < 360; v += 90) add(v);
         else for (double v : p.allowed_angles) add(v);
         if (cfg.angle_mode >= 1 && (p.is_two_pin || (cfg.angle_mode == 2 && !web.shell[id])))
             for (int v = 45; v < 360; v += 90) add(v);
@@ -337,6 +418,7 @@ class Search {
                     add(v + 15*std::round(-std::atan2(t.y-b.circle_cy_nm,t.x-b.circle_cx_nm)*12/PI));
             }
         }
+        if (a.empty()) a.push_back(norm_angle(p.ang0_deg));
         return a;
     }
 
@@ -387,13 +469,20 @@ class Search {
         }
         // Sample the swept courtyard, not just its center: a long package
         // can choke a pin escape while its center is well outside the field.
-        if (level >= 2 && !porosity.empty() && !(p.is_two_pin && p.ref.starts_with('C') &&
-            std::any_of(links[id].begin(),links[id].end(),[](const Link& e){return e.net->tier == 1;}))) {
+        const bool is_cap_ref = p.ref.size() >= 2 && (p.ref[0] == 'C' || p.ref[0] == 'c') &&
+            std::isdigit(static_cast<unsigned char>(p.ref[1]));
+        const bool bypass_cap = p.is_two_pin &&
+            (p.role == "bypass" || p.role == "decoupling" ||
+             (is_cap_ref && std::any_of(links[id].begin(),links[id].end(),[](const Link& e){return e.net->tier == 1;})));
+        if (level >= 2 && !porosity.empty() && !bypass_cap) {
             float peak = 0;
+            auto floor_div_i64 = [](int64_t a, int64_t b) -> int64_t {
+                return a / b - (a % b < 0);
+            };
             for (int64_t y : {box.y0,(box.y0+box.y1)/2,box.y1-1})
                 for (int64_t x : {box.x0,(box.x0+box.x1)/2,box.x1-1}) {
-                    auto ix = (q.x_nm+x-env.sat_x0)/env.sat_step;
-                    auto iy = (q.y_nm+y-env.sat_y0)/env.sat_step;
+                    auto ix = floor_div_i64(q.x_nm+x-env.sat_x0, env.sat_step);
+                    auto iy = floor_div_i64(q.y_nm+y-env.sat_y0, env.sat_step);
                     if (ix >= 0 && ix < env.sat_nx && iy >= 0 && iy < env.sat_ny)
                         peak = std::max(peak,porosity[iy*env.sat_nx+ix]);
                 }
@@ -424,7 +513,8 @@ class Search {
                     if (d < best) { best = d; end = dest; }
                 } while (k < links[i].size() && links[i][k].pad == link.pad && links[i][k].net == link.net);
                 if (!std::isfinite(best)) continue;
-                cost += .05*link.net->weight*std::sqrt(best)*mm;
+                const double wl_gain = link.net->tier == 1 ? .12 : .05;
+                cost += wl_gain*link.net->weight*std::sqrt(best)*mm;
                 added.push_back({start.x*mm,start.y*mm,end.x*mm,end.y*mm,link.net->id});
                 double margin = std::max(.25, b.copper_gap_nm*mm+link.net->width_mm+.12);
                 cost += 1.25*separation_cost(added.back(),existing,margin);
@@ -535,38 +625,80 @@ class Search {
 
     std::optional<Pose> fallback(int id, XY t, const std::vector<double>& axes) const {
         // SAT is deliberately conservative: e.g. the notch in a rigid L can
-        // straddle a fixed pad. Retry exact geometry without a box filter.
-        for (Pose q : {poses[id],native(b.parts[id])})
-            if (std::find(axes.begin(),axes.end(),q.ang_deg) != axes.end() && legal(id,q)) return q;
-        std::vector<std::pair<double,Pt>> sites;
-        for (int y = 0; y < env.sat_ny; ++y) for (int x = 0; x < env.sat_nx; ++x) {
-            Pt p{env.sat_x0 + x*env.sat_step,env.sat_y0 + y*env.sat_step};
-            sites.push_back({sq(p.x-t.x)+sq(p.y-t.y),p});
+        // straddle a fixed pad, or a narrow strip can sit off the 0.25 mm grid.
+        // Pre-prune by the allowed-outline bbox and try free-grid sites first
+        // before sweeping the remaining in-bounds sites for full completeness.
+        const Time fb_deadline = (deadline != Time::max())
+            ? deadline
+            : (Clock::now() + std::chrono::seconds(30));
+        int tick = 0;
+        auto fb_expired = [&] { return (++tick & 63) == 0 && Clock::now() >= fb_deadline; };
+        auto ang_ok = [&](double deg) {
+            return std::find(axes.begin(), axes.end(), norm_angle(deg)) != axes.end();
+        };
+        for (Pose q : {poses[id], native(b.parts[id])})
+            if (ang_ok(q.ang_deg) && legal(id, q)) return q;
+        if (Clock::now() >= fb_deadline) return {};
+
+        const auto& allowed = b.allowed_polys.empty() ? b.edge_polys : b.allowed_polys;
+        Box abb = allowed.front().bbox;
+        for (const auto& p : allowed) {
+            abb.x0 = std::min(abb.x0, p.bbox.x0); abb.x1 = std::max(abb.x1, p.bbox.x1);
+            abb.y0 = std::min(abb.y0, p.bbox.y0); abb.y1 = std::max(abb.y1, p.bbox.y1);
         }
-        std::sort(sites.begin(),sites.end(),[](const auto& a,const auto& b){return a.first < b.first;});
-        std::vector<Box> boxes;
-        for (double a : axes) boxes.push_back(bounds(id,a));
-        for (const auto& s : sites) for (size_t k = 0; k < axes.size(); ++k) {
-            // Try both the footprint anchor and the oriented box origin. A
-            // narrow slot may fit only the latter when the anchor is off-grid.
-            Pose q{s.second.x,s.second.y,axes[k]};
-            if (legal(id,q)) return q;
-            if (boxes[k].x0 % env.sat_step || boxes[k].y0 % env.sat_step) {
-                q.x_nm -= boxes[k].x0;
-                q.y_nm -= boxes[k].y0;
-                if (legal(id,q)) return q;
+        std::vector<Box> boxes, pboxes;
+        boxes.reserve(axes.size());
+        pboxes.reserve(axes.size());
+        for (double a : axes) {
+            boxes.push_back(bounds(id, a));
+            pboxes.push_back(part_court_at(b.parts[id], {0, 0, a}).bbox);
+        }
+        auto fits_abb = [&](Pose q, const Box& pb) {
+            return q.x_nm + pb.x0 >= abb.x0 && q.x_nm + pb.x1 <= abb.x1 &&
+                   q.y_nm + pb.y0 >= abb.y0 && q.y_nm + pb.y1 <= abb.y1;
+        };
+
+        std::vector<std::pair<double, Pt>> free_sites, blocked_sites;
+        const size_t total = size_t(env.sat_nx) * env.sat_ny;
+        free_sites.reserve(total / 2 + 1);
+        for (int y = 0; y < env.sat_ny; ++y) {
+            if (fb_expired()) return {};
+            for (int x = 0; x < env.sat_nx; ++x) {
+                Pt p{env.sat_x0 + x * env.sat_step, env.sat_y0 + y * env.sat_step};
+                const double d2 = sq(p.x - t.x) + sq(p.y - t.y);
+                if (!grid[size_t(y) * env.sat_nx + x]) free_sites.push_back({d2, p});
+                else blocked_sites.push_back({d2, p});
             }
         }
-        return {};
+        auto try_sites = [&](std::vector<std::pair<double, Pt>>& sites) -> std::optional<Pose> {
+            std::sort(sites.begin(), sites.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            for (const auto& s : sites) {
+                if (fb_expired()) return {};
+                for (size_t k = 0; k < axes.size(); ++k) {
+                    // Try both the footprint anchor and the oriented box origin. A
+                    // narrow slot may fit only the latter when the anchor is off-grid.
+                    Pose q{s.second.x, s.second.y, axes[k]};
+                    if (fits_abb(q, pboxes[k]) && legal(id, q)) return q;
+                    if (boxes[k].x0 % env.sat_step || boxes[k].y0 % env.sat_step) {
+                        q.x_nm -= boxes[k].x0;
+                        q.y_nm -= boxes[k].y0;
+                        if (fits_abb(q, pboxes[k]) && legal(id, q)) return q;
+                    }
+                }
+            }
+            return {};
+        };
+        if (auto found = try_sites(free_sites)) return found;
+        return try_sites(blocked_sites);
     }
 
-    bool place(int id, XY t, bool rotate = false) {
+    bool place(int id, XY t, double rotate_delta = 0.0) {
         if (expired()) return false;
         auto axes = angles(id,t);
         std::optional<Pose> best;
-        if (rotate) {
+        if (rotate_delta != 0.0) {
             Pose q = poses[id];
-            q.ang_deg = norm_angle(q.ang_deg+90.);
+            q.ang_deg = norm_angle(q.ang_deg + rotate_delta);
             if (locked[id] || std::find(axes.begin(),axes.end(),q.ang_deg) == axes.end()) return false;
             axes = {q.ang_deg};
             if (legal(id,q)) best = q;
@@ -600,11 +732,13 @@ class Search {
             flip.ang_deg = norm_angle(flip.ang_deg+180.);
             auto axes = angles(i,target(i));
             if (std::find(axes.begin(),axes.end(),flip.ang_deg) == axes.end()) continue;
+            // Euclidean distance strictly penalizes X-crossings that tie under L1 Manhattan.
             auto length = [&](Pose q) {
                 double cost = 0;
                 for (const auto& e : links[i]) {
+                    if (!placed[e.peer]) continue;
                     auto a = pad(i,e.pad,q), z = pad(e.peer,e.peer_pad,poses[e.peer]);
-                    cost += e.weight*mm*(std::abs(a.x-z.x)+std::abs(a.y-z.y));
+                    cost += e.weight*mm*std::hypot(double(a.x-z.x),double(a.y-z.y));
                 }
                 return cost;
             };
@@ -615,7 +749,7 @@ class Search {
         }
     }
 
-    bool grow(const Ids& ids, const std::vector<XY>& goals, int rotate = -1) {
+    bool grow(const Ids& ids, const std::vector<XY>& goals, int rotate = -1, double rotate_delta = 0.0) {
         bool refresh = true;
         for (int id : ids) {
             if (expired()) return false;
@@ -629,7 +763,7 @@ class Search {
                 double mix = web.shell[id] == 0 ? 1. : rotate >= 0 ? .15 : .65;
                 t.x += mix*(goals[id].x-t.x); t.y += mix*(goals[id].y-t.y);
             }
-            if (!place(id,t,id == rotate)) return false;
+            if (!place(id,t,id == rotate ? rotate_delta : 0.0)) return false;
         }
         polish(ids);
         return !expired();
@@ -693,23 +827,37 @@ class Search {
         return heat;
     }
 
-    Ids neighborhood(const std::vector<double>& heat, int attempt, int& rotate) {
+    Ids neighborhood(const std::vector<double>& heat, int attempt, int stale,
+                     int& rotate, double& rotate_delta, bool& swap_pair) {
         Ids ranked = order;
         std::stable_sort(ranked.begin(),ranked.end(),[&](int i,int j){return heat[i] > heat[j];});
-        // Reserve an early trial for the worst rotatable nucleus, then revisit
-        // after accepted repairs. Never independently rotate a rigid partner.
+        // Cycle through +90, +180, +270 rotations across rotatable nuclei so CG-ALNS
+        // can reach opposite orientations even when an intermediate 90-degree turn fails.
         rotate = -1;
-        if (attempt % 5 == 0) for (int i : ranked) {
-            if (web.shell[i] || locked[i]) continue;
-            auto a = angles(i,center(poses[i]));
-            if (std::find(a.begin(),a.end(),norm_angle(poses[i].ang_deg+90.)) != a.end()) {
-                rotate = i; break;
+        rotate_delta = 0.0;
+        swap_pair = false;
+        if (attempt % 5 == 0) {
+            Ids rot_nuclei;
+            for (int i : ranked) if (!web.shell[i] && !locked[i]) rot_nuclei.push_back(i);
+            if (!rot_nuclei.empty()) {
+                static constexpr double kDeltas[3] = {90.0, 180.0, 270.0};
+                const int rot_slot = attempt / 5;
+                const int nuc = rot_nuclei[(rot_slot / 3) % rot_nuclei.size()];
+                const auto a = angles(nuc, center(poses[nuc]));
+                for (int d = 0; d < 3; ++d) {
+                    const double delta = kDeltas[(rot_slot + d) % 3];
+                    if (std::find(a.begin(), a.end(), norm_angle(poses[nuc].ang_deg + delta)) != a.end()) {
+                        rotate = nuc;
+                        rotate_delta = delta;
+                        break;
+                    }
+                }
             }
         }
         const int pivot = rotate >= 0 ? rotate : ranked[(attempt ? attempt-1 : 0) % ranked.size()];
         Ids result{pivot};
         size_t used = groups[pivot].size();
-        const size_t limit = rotate >= 0 ? 6 : 3+rng()%4;
+        const size_t limit = rotate >= 0 ? 6 : size_t(3 + rng() % 4 + (stale >= 3 ? 2 : 0));
         std::vector<double> affinity(n);
         for (int i : groups[pivot]) for (const auto& e : links[i]) affinity[root[e.peer]] += e.weight;
         for (int i : ranked) {
@@ -725,6 +873,17 @@ class Search {
             used += groups[i].size();
         }
         std::stable_sort(result.begin(),result.end(),[&](int i,int j){return web.shell[i] < web.shell[j];});
+        if (rotate < 0 && attempt % 4 == 2 && result.size() >= 2) {
+            swap_pair = true;
+        } else if (rotate < 0 && stale >= 2 && result.size() >= 2) {
+            // Shuffle same-shell placement order on stalls to break greedy packing deadlocks.
+            for (size_t s = 0; s < result.size();) {
+                size_t e = s + 1;
+                while (e < result.size() && web.shell[result[e]] == web.shell[result[s]]) ++e;
+                if (e - s > 1) std::shuffle(result.begin() + std::ptrdiff_t(s), result.begin() + std::ptrdiff_t(e), rng);
+                s = e;
+            }
+        }
         return result;
     }
 
@@ -741,12 +900,26 @@ class Search {
         // before launching another one. Check the deadline inside growth too.
         auto can_audit = [&] { return elapsed(start)+1.35*audit_ms < budget && !expired(); };
         for (int attempt = 0; stale < (warm ? 5 : 14) && can_audit(); ++attempt) {
-            int rotate;
-            const auto cluster = neighborhood(heat,attempt,rotate);
+            int rotate = -1;
+            double rotate_delta = 0.0;
+            bool swap_pair = false;
+            auto cluster = neighborhood(heat,attempt,stale,rotate,rotate_delta,swap_pair);
             auto goals = harmonic(cluster);
+            if (swap_pair) {
+                // Swap goals and placement order of two same-shell cluster peers to uncross swaps.
+                for (size_t a = 0; a + 1 < cluster.size(); ++a) {
+                    if (web.shell[cluster[a]] == web.shell[cluster[a + 1]]) {
+                        const int u = cluster[a], v = cluster[a + 1];
+                        goals[u] = center(poses[v]);
+                        goals[v] = center(poses[u]);
+                        std::swap(cluster[a], cluster[a + 1]);
+                        break;
+                    }
+                }
+            }
             Extras snapshot;
             for (int id : cluster) {
-                if (attempt > 1 && rotate < 0) {
+                if (attempt > 1 && rotate < 0 && !swap_pair) {
                     // Vary the repair radius after stalls, then contract on success.
                     double span = env.sat_step*std::min(8,stale+1);
                     std::uniform_real_distribution<double> jitter(-span,span);
@@ -758,7 +931,7 @@ class Search {
                 }
             }
             rebuild_grid(); // restamp to preserve overlaps between clearance halos
-            if (grow(cluster,goals,rotate) && can_audit()) {
+            if (grow(cluster,goals,rotate,rotate_delta) && can_audit()) {
                 SolveResult trial;
                 auto t = Clock::now();
                 audit(trial);
@@ -780,8 +953,11 @@ class Search {
 
 public:
     Search(const BoardData& board, const SolverConfig& config, const StaticEnv& e,
-           const FastRouter& r, uint32_t seed, bool incremental)
-        : b(board), cfg(config), env(e), router(r), warm(incremental), n(int(b.parts.size())),
+           const FastRouter& r, uint32_t seed, bool incremental,
+           const AutoConditioning* shared_ac = nullptr,
+           const OnionWeb* shared_web = nullptr)
+        : b(board), cfg(config), env(e), router(r), warm(incremental),
+          shared_ac_(shared_ac), shared_web_(shared_web), n(int(b.parts.size())),
           rng(seed), links(n), priority(n), root(n), groups(n), locked(n), active(n), placed(n),
           poses(n), courts(n), pads(n), grid(env.static_grid) {}
 
@@ -803,11 +979,13 @@ public:
                 commit(i,warm && !cfg.warm_poses.empty() ? cfg.warm_poses[i] : native(b.parts[i]));
         }
         times.growth_ms = elapsed(t);
+        bool have_audit = false;
         if (complete && !order.empty() && cfg.enable_cg_alns && cfg.alns_budget_ms > 0) {
             SolveResult incumbent;
             t = Clock::now();
             audit(incumbent);
             times.route_ms = elapsed(t);
+            have_audit = true;
             double budget = cfg.alns_budget_ms;
             if (warm) budget = std::min(budget,45.-elapsed(start)-times.route_ms);
             if (budget > 1.35*times.route_ms) {
@@ -815,10 +993,20 @@ public:
                 out.alns_accepted = refine(incumbent,budget,times.route_ms);
                 times.alns_ms = elapsed(t);
             }
+            if (have_audit) {
+                out.hard_ok = incumbent.hard_ok;
+                out.hard_error = std::move(incumbent.hard_error);
+                out.crossings = incumbent.crossings;
+                out.total_wl_mm = incumbent.total_wl_mm;
+                out.tier1_wl_mm = incumbent.tier1_wl_mm;
+                out.route_summary = std::move(incumbent.route_summary);
+            }
         }
-        t = Clock::now();
-        audit(out);
-        times.route_ms += elapsed(t);
+        if (!have_audit) {
+            t = Clock::now();
+            audit(out);
+            times.route_ms += elapsed(t);
+        }
         out.poses = std::move(poses);
         out.shell = std::move(web.shell);
         out.owner1 = std::move(web.owner1);
@@ -845,6 +1033,11 @@ SolveResult solve_portfolio(const BoardData& board, const SolverConfig& cfg) {
     validate(board,cfg);
     const auto env = build_static_env(board,cfg.sat_step_nm);
     const FastRouter router(board,cfg.detour_grid_mm);
+    const auto shared_ac = auto_condition_board(board,cfg);
+    auto shared_web = peel_circuit_web(board,cfg.explicit_nuclei);
+    // Drop dense affinity matrix before fanning out across concurrent seed threads.
+    shared_web.affinity.clear();
+    shared_web.affinity.shrink_to_fit();
     const int count = std::max(1,int(cfg.seeds.size()));
     std::vector<SolveResult> results(count);
     std::vector<std::exception_ptr> errors(count);
@@ -856,7 +1049,8 @@ SolveResult solve_portfolio(const BoardData& board, const SolverConfig& cfg) {
         // An exception must not cross the OpenMP structured block.
         try {
             auto seed = cfg.seeds.empty() ? 42u : cfg.seeds[i];
-            results[i] = solve_single_seed(board,cfg,seed,&env,&router);
+            results[i] = Search(board,cfg,env,router,seed,false,&shared_ac,&shared_web)
+                             .solve(Clock::now(),seed);
         } catch (...) { errors[i] = std::current_exception(); }
     }
     for (const auto& error : errors) if (error) std::rethrow_exception(error);
@@ -873,8 +1067,12 @@ SolveResult solve_incremental(const BoardData& board, const SolverConfig& cfg) {
     validate(board,cfg);
     if (!cfg.warm_poses.empty() && cfg.warm_poses.size() != board.parts.size())
         throw std::invalid_argument("warm_poses must cover every part");
-    for (const auto& q : cfg.warm_poses) if (!std::isfinite(q.ang_deg))
-        throw std::invalid_argument("invalid warm angle");
+    for (const auto& q : cfg.warm_poses) {
+        if (!std::isfinite(q.ang_deg)) throw std::invalid_argument("invalid warm angle");
+        if (q.x_nm < -proto::kMaxCoordNm || q.x_nm > proto::kMaxCoordNm ||
+            q.y_nm < -proto::kMaxCoordNm || q.y_nm > proto::kMaxCoordNm)
+            throw std::invalid_argument("warm pose coordinate out of range");
+    }
     for (int id : cfg.dirty_parts) if (id < 0 || size_t(id) >= board.parts.size())
         throw std::invalid_argument("invalid dirty part id");
     const auto env = build_static_env(board,cfg.sat_step_nm);

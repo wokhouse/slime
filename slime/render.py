@@ -7,23 +7,40 @@ invoke local Blender/Cycles directly or forward the prepared scene over SSH to a
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from typing import Any
 
+from slime.config import resolve_render_paths
+from slime.io_utils import (
+    _ignore_symlinks,
+    _is_within,
+    assert_safe_output_dir,
+    atomic_write_json,
+    copy_kicad_sidecars,
+    replace_dir_atomically,
+)
+
 HOME = Path.home()
-SEXYRENDR_BUNDLE = Path(os.environ.get("SLIME_SEXYRENDR_BUNDLE", str(HOME / ".local/opt/sexyrendr/d3b939c7a0df6132d9e352b83efc8b8d751e4260")))
-CATALOG_LAUNCHER = Path(os.environ.get("SLIME_CATALOG_LAUNCHER", str(HOME / "bin/pcb-catalog")))
-CATALOG_ASSETS = Path(os.environ.get("SLIME_CATALOG_ASSETS", str(HOME / ".local/share/pcb-catalog")))
-SEXYRENDR_TRANSPORT = Path(os.environ.get("SLIME_RENDER_TRANSPORT", str(HOME / "bin/sexyrendr-pair")))
-KICAD_CLI = Path(os.environ.get("KICAD_CLI", shutil.which("kicad-cli") or "/usr/bin/kicad-cli"))
+_INITIAL_PATHS = resolve_render_paths()
+SEXYRENDR_BUNDLE = _INITIAL_PATHS.sexyrendr_bundle
+CATALOG_LAUNCHER = _INITIAL_PATHS.catalog_launcher
+CATALOG_ASSETS = _INITIAL_PATHS.catalog_assets
+SEXYRENDR_TRANSPORT = _INITIAL_PATHS.render_transport
+KICAD_CLI = _INITIAL_PATHS.kicad_cli
+
+_REQUIRED_OUTPUTS = ("preview.png", "catalog.png", "catalog.blend")
+_EXTRA_MODEL_DIRS = ("3dmodels", "models", "packages3d")
 
 # Same gr_circle bounding-box fix as cad-and-pcb-rendering/scripts/prepare_sexyrendr.py;
 # transparent no-op when Edge.Cuts has no gr_circle nodes.
@@ -99,11 +116,17 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def preset_fingerprint(home: Path = HOME) -> dict[str, Any]:
+def preset_fingerprint(home: Path | None = None) -> dict[str, Any]:
     """Hash the live pcb-catalog launcher, transport dependency, and installed assets."""
-    launcher = home / "bin/pcb-catalog"
-    transport = home / "bin/sexyrendr-pair"
-    assets_dir = home / ".local/share/pcb-catalog"
+    if home is not None:
+        launcher = home / "bin/pcb-catalog"
+        transport = home / "bin/sexyrendr-pair"
+        assets_dir = home / ".local/share/pcb-catalog"
+    else:
+        paths = resolve_render_paths()
+        launcher = paths.catalog_launcher
+        transport = paths.render_transport
+        assets_dir = paths.catalog_assets
     if not launcher.is_file():
         raise FileNotFoundError(f"missing catalog launcher: {launcher}")
     if not assets_dir.is_dir():
@@ -121,54 +144,48 @@ def preset_fingerprint(home: Path = HOME) -> dict[str, Any]:
 
 
 def _copy_sidecars(pcb_path: Path, project_dir: Path, source_dir: Path | None) -> None:
-    stem = pcb_path.stem
+    copy_kicad_sidecars(
+        pcb_path,
+        project_dir,
+        source_dir=source_dir,
+        copy_pcb=False,
+        include_fab=True,
+        include_shapes=True,
+    )
     search_dirs = [pcb_path.parent]
     if source_dir is not None and Path(source_dir).resolve() != pcb_path.parent.resolve():
         search_dirs.append(Path(source_dir))
-
-    for suffix in (".kicad_pro", ".kicad_dru", ".fab.json"):
-        dst = project_dir / f"{stem}{suffix}"
-        if dst.exists():
-            continue
-        for sdir in search_dirs:
-            direct = sdir / f"{stem}{suffix}"
-            if direct.is_file():
-                shutil.copy2(direct, dst)
-                break
-            # If pcb_path was named "<orig>.placed.kicad_pcb", check "<orig><suffix>" too
-            if stem.endswith(".placed"):
-                orig = sdir / f"{stem[:-7]}{suffix}"
-                if orig.is_file():
-                    shutil.copy2(orig, dst)
-                    break
-
-    for model_dir_name in ("Shapes", "3dmodels", "models", "packages3d"):
+    for model_dir_name in _EXTRA_MODEL_DIRS:
         dst_dir = project_dir / model_dir_name
         if dst_dir.exists():
             continue
         for sdir in search_dirs:
+            sdir_res = sdir.resolve()
             cand = sdir / model_dir_name
+            if cand.is_symlink() and not _is_within(cand.resolve(), sdir_res):
+                continue
             if cand.is_dir():
-                shutil.copytree(cand, dst_dir, symlinks=False)
-                break
+                cand_res = cand.resolve()
+                if not _is_within(project_dir.resolve(), cand_res):
+                    shutil.copytree(cand_res, dst_dir, symlinks=False, ignore=_ignore_symlinks)
+                    break
 
 
-def _replace_dir_atomically(staged: Path, dest: Path) -> None:
-    """Atomically install staged render dir at dest without losing an existing good render on failure."""
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    backup: Path | None = None
-    if dest.exists() or dest.is_symlink():
-        backup = dest.parent / f".{dest.name}.old-{os.getpid()}-{int(time.time() * 1000)}"
-        dest.rename(backup)
-    try:
-        staged.rename(dest)
-    except Exception:
-        if backup is not None and backup.exists() and not dest.exists():
-            backup.rename(dest)
-        raise
-    else:
-        if backup is not None and backup.exists():
-            shutil.rmtree(backup, ignore_errors=True)
+# Backward-compatible alias (used by slime/test_render.py)
+_replace_dir_atomically = replace_dir_atomically
+
+
+def _validate_fab_options(fab_options: Mapping[str, str] | None) -> dict[str, str] | None:
+    if fab_options is None:
+        return None
+    if not isinstance(fab_options, Mapping):
+        raise ValueError("fab_options must be a mapping of string keys to string values")
+    cleaned: dict[str, str] = {}
+    for k, v in fab_options.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            raise ValueError(f"fab_options entries must be str->str, got {k!r}: {v!r}")
+        cleaned[k] = v
+    return cleaned
 
 
 def render_kicad_catalog(
@@ -183,27 +200,63 @@ def render_kicad_catalog(
     timeout_s: float = 300.0,
 ) -> RenderArtifacts:
     """Prepare a KiCad board with SexyRendr and render a 3D catalog via the configured GPU launcher."""
-    if not 1 <= samples <= 256:
-        raise ValueError(f"samples must be 1..256, got {samples}")
-    pcb = Path(pcb_path).resolve(strict=True)
-    if pcb.suffix != ".kicad_pcb":
-        raise ValueError(f"expected a .kicad_pcb file, got {pcb}")
-    if not SEXYRENDR_BUNDLE.is_dir():
-        raise FileNotFoundError(f"missing SexyRendr bundle: {SEXYRENDR_BUNDLE}")
-    if not KICAD_CLI.is_file():
-        raise FileNotFoundError(f"missing kicad-cli: {KICAD_CLI}")
+    if type(samples) is not int or not 1 <= samples <= 256:
+        raise ValueError(f"samples must be an int in 1..256, got {samples!r}")
+    if (
+        isinstance(timeout_s, bool)
+        or not isinstance(timeout_s, (int, float))
+        or not math.isfinite(timeout_s)
+        or timeout_s <= 0
+    ):
+        raise ValueError(f"timeout_s must be a positive finite number, got {timeout_s!r}")
+    clean_fab = _validate_fab_options(fab_options)
 
-    dest = Path(out_dir).resolve()
+    pcb = Path(pcb_path).resolve(strict=True)
+    if not pcb.is_file() or pcb.suffix != ".kicad_pcb":
+        raise ValueError(f"expected a .kicad_pcb file, got {pcb}")
+
+    _, dest = assert_safe_output_dir(pcb, out_dir)
+    if source_dir is not None:
+        sdir_resolved = Path(source_dir).resolve()
+        if sdir_resolved == dest or _is_within(sdir_resolved, dest):
+            raise ValueError(f"Output directory ({dest}) must not contain source_dir ({sdir_resolved})")
+
+    paths = resolve_render_paths()
+    bwrap_bin = shutil.which("bwrap")
+    if not bwrap_bin:
+        raise FileNotFoundError("missing bwrap sandbox executable in PATH")
+    if not paths.catalog_launcher.is_file():
+        raise FileNotFoundError(f"missing catalog launcher: {paths.catalog_launcher}")
+    if not paths.sexyrendr_bundle.is_dir():
+        raise FileNotFoundError(f"missing SexyRendr bundle: {paths.sexyrendr_bundle}")
+    if not paths.kicad_cli.is_file():
+        raise FileNotFoundError(f"missing kicad-cli: {paths.kicad_cli}")
+
     dest.parent.mkdir(parents=True, exist_ok=True)
     board_sha_before = _sha256(pcb)
     preset_before = preset_fingerprint()
     t0 = time.monotonic()
+    deadline = t0 + float(timeout_s)
+
+    def _remaining_timeout(stage: str) -> float:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError(f"render timed out after {timeout_s}s before {stage}")
+        return rem
 
     scratch_root = Path(os.environ.get("TMPDIR") or str(dest.parent))
     scratch_root.mkdir(parents=True, exist_ok=True)
 
-    with tempfile.TemporaryDirectory(prefix="rf-sexyrendr-", dir=scratch_root) as tmp_str:
-        work = Path(tmp_str)
+    kicad_cli_resolved = paths.kicad_cli.resolve()
+    kicad_cli_parent = str(kicad_cli_resolved.parent)
+    extra_binds: list[str] = []
+    box_path = "/usr/bin:/bin"
+    if not kicad_cli_parent.startswith("/usr/") and kicad_cli_parent != "/usr":
+        extra_binds.extend(["--ro-bind", kicad_cli_parent, kicad_cli_parent])
+        box_path = f"{kicad_cli_parent}:{box_path}"
+
+    with tempfile.TemporaryDirectory(prefix="slime-sexyrendr-", dir=scratch_root) as tmp_str:
+        work = Path(tmp_str).resolve()
         (work / "home").mkdir(mode=0o700)
         (work / "run").mkdir(mode=0o700)
         proj = work / "project"
@@ -212,17 +265,18 @@ def render_kicad_catalog(
         staged_pcb = proj / pcb.name
         shutil.copy2(pcb, staged_pcb)
         _copy_sidecars(pcb, proj, Path(source_dir) if source_dir is not None else None)
-        if fab_options is not None:
-            (proj / f"{pcb.stem}.fab.json").write_text(
-                json.dumps({"kind": "pcb", "source": pcb.name, "options": dict(fab_options)}, indent=2) + "\n",
-                encoding="utf-8",
+        if clean_fab is not None:
+            atomic_write_json(
+                proj / f"{pcb.stem}.fab.json",
+                {"kind": "pcb", "source": pcb.name, "options": clean_fab},
+                indent=2,
             )
 
         shim_path = work / "prep_shim.py"
         shim_path.write_text(_CIRCLE_SHIM, encoding="utf-8")
 
         box = [
-            "bwrap",
+            bwrap_bin,
             "--unshare-user",
             "--unshare-net",
             "--die-with-parent",
@@ -233,10 +287,11 @@ def render_kicad_catalog(
             "--symlink", "usr/bin", "/bin",
             "--dev", "/dev",
             "--proc", "/proc",
-            "--ro-bind", str(SEXYRENDR_BUNDLE), str(SEXYRENDR_BUNDLE),
+            *extra_binds,
+            "--ro-bind", str(paths.sexyrendr_bundle), str(paths.sexyrendr_bundle),
             "--bind", str(work), str(work),
             "--chdir", str(proj),
-            "--setenv", "PATH", "/usr/bin:/bin",
+            "--setenv", "PATH", box_path,
             "--setenv", "HOME", str(work / "home"),
             "--setenv", "TMPDIR", str(work / "run"),
             "--setenv", "XDG_RUNTIME_DIR", str(work / "run"),
@@ -246,24 +301,24 @@ def render_kicad_catalog(
 
         # Initialize KiCad private config serially before SexyRendr starts concurrent GLB exports.
         init_proc = subprocess.run(
-            [*box, str(KICAD_CLI), "pcb", "export", "glb", "--board-only", "--force",
+            [*box, str(kicad_cli_resolved), "pcb", "export", "glb", "--board-only", "--force",
              "-o", str(work / "native-board.glb"), str(staged_pcb)],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout_s,
+            timeout=_remaining_timeout("kicad-cli glb init"),
         )
         if init_proc.returncode != 0:
             raise RuntimeError(f"kicad-cli glb init failed: {init_proc.stderr.strip() or init_proc.stdout.strip()}")
 
         prep_proc = subprocess.run(
-            [*box, str(SEXYRENDR_BUNDLE / "python/bin/python"), "-IB", str(shim_path),
-             str(SEXYRENDR_BUNDLE / "sexcrandr-py/cli.py"),
-             "prepare", "--pcb", str(staged_pcb), "--kicad-cli", str(KICAD_CLI), "--force"],
+            [*box, str(paths.sexyrendr_bundle / "python/bin/python"), "-IB", str(shim_path),
+             str(paths.sexyrendr_bundle / "sexcrandr-py/cli.py"),
+             "prepare", "--pcb", str(staged_pcb), "--kicad-cli", str(kicad_cli_resolved), "--force"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout_s,
+            timeout=_remaining_timeout("SexyRendr prepare"),
         )
         if prep_proc.returncode != 0:
             raise RuntimeError(f"SexyRendr prepare failed: {prep_proc.stderr.strip() or prep_proc.stdout.strip()}")
@@ -272,8 +327,14 @@ def render_kicad_catalog(
             scene_info = json.loads(prep_proc.stdout)
         except json.JSONDecodeError as exc:
             raise RuntimeError(f"SexyRendr prepare emitted non-JSON output: {prep_proc.stdout[:400]!r}") from exc
+        if not isinstance(scene_info, dict) or not isinstance(scene_info.get("scene_json"), str):
+            raise RuntimeError(f"SexyRendr prepare emitted unexpected JSON payload: {prep_proc.stdout[:400]!r}")
 
-        scene_json = Path(scene_info["scene_json"])
+        scene_json = Path(scene_info["scene_json"]).resolve()
+        try:
+            scene_json.relative_to(work)
+        except ValueError as exc:
+            raise RuntimeError(f"SexyRendr scene_json escaped scratch directory: {scene_json}") from exc
         if not scene_json.is_file():
             raise FileNotFoundError(f"SexyRendr scene.json missing: {scene_json}")
 
@@ -282,9 +343,9 @@ def render_kicad_catalog(
         staged_out = stage_dir / "rendered"
         try:
             cmd = [
-                "/usr/bin/python3",
+                sys.executable,
                 "-IB",
-                str(CATALOG_LAUNCHER),
+                str(paths.catalog_launcher),
                 str(scene_json),
                 str(staged_out),
                 "--samples", str(samples),
@@ -296,7 +357,7 @@ def render_kicad_catalog(
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
-                timeout=timeout_s,
+                timeout=_remaining_timeout("catalog renderer"),
             )
             combined_log = "\n".join(filter(None, (cat_proc.stdout, cat_proc.stderr)))
             if cat_proc.returncode != 0:
@@ -314,6 +375,10 @@ def render_kicad_catalog(
             if preset_fingerprint() != preset_before:
                 raise RuntimeError("installed pcb-catalog preset changed during render")
 
+            missing = [fname for fname in _REQUIRED_OUTPUTS if not (staged_out / fname).is_file()]
+            if missing:
+                raise RuntimeError(f"catalog renderer did not produce required outputs: {missing}")
+
             standins_raw = scene_info.get("standins")
             if isinstance(standins_raw, dict):
                 standins = list(standins_raw.get("generated_refs", []))
@@ -326,10 +391,17 @@ def render_kicad_catalog(
             runtime_s = round(time.monotonic() - t0, 3)
 
             output_hashes = {}
-            for fname in ("preview.png", "catalog.png", "catalog.blend", "quarter-credit.txt"):
+            for fname in (*_REQUIRED_OUTPUTS, "quarter-credit.txt"):
                 fpath = staged_out / fname
                 if fpath.is_file():
                     output_hashes[fname] = _sha256(fpath)
+
+            work_s = str(work)
+            stage_s = str(stage_dir)
+            redacted_log = [
+                line.replace(work_s, "<work>").replace(stage_s, "<stage>")
+                for line in combined_log.splitlines()
+            ]
 
             manifest = {
                 "board_path": str(pcb),
@@ -345,13 +417,10 @@ def render_kicad_catalog(
                 "optix_line": optix_lines[0],
                 "preset": preset_before,
                 "outputs_sha256": output_hashes,
-                "log": [line for line in combined_log.splitlines() if str(work) not in line and str(stage_dir) not in line],
+                "log": redacted_log,
             }
-            (staged_out / "render_manifest.json").write_text(
-                json.dumps(manifest, indent=2, sort_keys=True) + "\n",
-                encoding="utf-8",
-            )
-            _replace_dir_atomically(staged_out, dest)
+            atomic_write_json(staged_out / "render_manifest.json", manifest, indent=2, sort_keys=True)
+            replace_dir_atomically(staged_out, dest)
         finally:
             if stage_dir.exists():
                 shutil.rmtree(stage_dir, ignore_errors=True)

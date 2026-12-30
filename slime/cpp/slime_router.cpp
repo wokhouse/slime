@@ -81,7 +81,7 @@ std::vector<Seg4> build_ratsnest_segments(const BoardData& b, const std::vector<
                                           const std::vector<uint8_t>& placed) {
     std::vector<Seg4> out;
     for (const auto& net : b.nets) {
-        if (net.name == "GND" || net.pins.size() < 2 || net.pins.size() > 20) continue;
+        if (is_ground_net(net.name) || net.pins.size() < 2 || net.pins.size() > 20) continue;
         Pt pts[20];
         int n = 0;
         for (auto [i,j] : net.pins) {
@@ -135,14 +135,16 @@ struct Workspace {
     std::vector<double> score;
     std::vector<int> parent;
     std::vector<Node> heap;
+    std::vector<int> usage;
+    std::vector<float> history;
 };
 // A single immutable FastRouter is shared across OpenMP seeds. Only scratch
 // storage persists per thread, never the contents of a previous board or pose.
 thread_local Workspace scratch;
 
 struct Congestion {
-    std::vector<int> usage;
-    std::vector<float> history;
+    std::vector<int>& usage;
+    std::vector<float>& history;
     double present = 0;
 };
 struct Grid {
@@ -202,7 +204,8 @@ struct Window {
     Window(const Grid& g, Workspace& w, const BranchSpec& br, Pt a, Pt b, int64_t copper,
            double margin, bool two_layers, Result& result) : grid(g), work(w) {
         // Padded one-cell blocked rim makes every neighbour lookup branch-free.
-        const auto m = std::llrint(std::max(0.,margin)*NM);
+        const double safe_margin = std::clamp(std::isfinite(margin) ? margin : 0.0, 0.0, 1e5);
+        const auto m = std::llrint(safe_margin*NM);
         left = g.col(std::min(a.x,b.x)-m)-1;
         top = g.row(std::min(a.y,b.y)-m)-1;
         stride = g.col(std::max(a.x,b.x)+m)-left+2;
@@ -225,14 +228,22 @@ struct Window {
         const int64_t xmin = g.x0+(left+1)*g.step-inflate, ymin = g.y0+(top+1)*g.step-inflate;
         const int64_t xmax = g.x0+(left+stride-2)*g.step+inflate, ymax = g.y0+(top+height-2)*g.step+inflate;
         const Box* ends[2]{};
+        auto clamp_int = [](double v) -> int {
+            if (!std::isfinite(v)) return 0;
+            constexpr double lo = static_cast<double>(std::numeric_limits<int>::min() / 2);
+            constexpr double hi = static_cast<double>(std::numeric_limits<int>::max() / 2);
+            return static_cast<int>(std::clamp(v, lo, hi));
+        };
         for (const auto& pad : w.pads) {
             const Box& z = pad.box;
             if (pad.part == br.part_a && pad.pad == br.pad_a) { ends[0] = &z; continue; }
             if (pad.part == br.part_b && pad.pad == br.pad_b) { ends[1] = &z; continue; }
             if (pad.net >= 0 && pad.net == br.net_id) continue;
             if (z.x1 < xmin || z.y1 < ymin || z.x0 > xmax || z.y0 > ymax) continue;
-            rect(int(std::floor(double(z.x0-inflate-g.x0)/g.step)),int(std::floor(double(z.y0-inflate-g.y0)/g.step)),
-                 int(std::ceil(double(z.x1+inflate-g.x0)/g.step)),int(std::ceil(double(z.y1+inflate-g.y0)/g.step)),1);
+            rect(clamp_int(std::floor((double(z.x0)-inflate-g.x0)/g.step)),
+                 clamp_int(std::floor((double(z.y0)-inflate-g.y0)/g.step)),
+                 clamp_int(std::ceil((double(z.x1)+inflate-g.x0)/g.step)),
+                 clamp_int(std::ceil((double(z.y1)+inflate-g.y0)/g.step)),1);
         }
         for (const auto* z : ends) if (z) rect(g.col(z->x0),g.row(z->y0),g.col(z->x1),g.row(z->y1),0);
         const int radius = std::max(1,int(std::lrint(220000./g.step)));
@@ -418,9 +429,10 @@ NegotiatedSummary FastRouter::negotiate_branches(const std::vector<Pose>& q, con
         if (it == groups.end()) groups.push_back({net,{i},{}});
         else it->indices.push_back(i);
     }
-    Congestion cost;
-    cost.usage.resize(2*nx_*ny_);
-    cost.history.resize(2*nx_*ny_);
+    const size_t ncells = size_t(2)*nx_*ny_;
+    scratch.usage.assign(ncells, 0);
+    scratch.history.assign(ncells, 0.0f);
+    Congestion cost{scratch.usage, scratch.history, 0.0};
     std::vector<Result> results(branches.size());
     std::vector<int> path;
     auto rank = [](const NegotiatedSummary& r) {

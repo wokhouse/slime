@@ -1,0 +1,64 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "slime-pcb"
+version = "0.2.0"
+description = "Biomimetic Physarum PCB floorplanner, C++20/CUDA multi-layer KiCad router, and drop-in autorouter compatibility adapters."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "shapely>=2.0",
+]
+
+[project.optional-dependencies]
+ipc = [
+    "kicad-python>=0.3",
+]
+fieldplace = [
+    "clarabel>=0.9",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+    "clarabel>=0.9",
+]
+
+[project.scripts]
+slime = "slime.__main__:main"
+slime-freerouting = "slime.compat.freerouting_cli:main"
+slime-serve = "slime.compat.server:main"
+
+[tool.setuptools.packages.find]
+include = ["slime*", "fieldplace*"]
+
+[tool.setuptools.package-data]
+slime = [
+    "plugins/*.json",
+    "route/kernel.c",
+    "cpp/*.h",
+    "cpp/*.hpp",
+    "cpp/*.cpp",
+    "cpp/*.cu",
+    "cpp/Makefile",
+]
+
+[tool.setuptools.exclude-package-data]
+"*" = ["*.so", "*.dylib", "*.dll"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E9", "F", "B"]
+ignore = ["B023", "B905"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "slime"]
+python_files = ["test_*.py"]
