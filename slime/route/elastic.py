@@ -549,16 +549,31 @@ def tune_fascicle_bus_lengths(
                 if max_waves < 1:
                     continue
 
-                # Build layer foreign geometry once for fast clearance validation
-                other_tr = [
+                # Build foreign-net copper separately from own-pair non-adjacent copper!
+                # (Comparing the new meander against the pair's own connected endpoints at pu/pv/nu/nv
+                # always gave distance == 0.0 and falsely rejected every real-board wave!)
+                end_pts_self = (pu, pv, nu, nv)
+
+                def _touches_self_end(pt_a: Tuple[float, float], pt_b: Tuple[float, float]) -> bool:
+                    for ep in end_pts_self:
+                        if math.hypot(pt_a[0] - ep[0], pt_a[1] - ep[1]) < 0.02 or math.hypot(pt_b[0] - ep[0], pt_b[1] - ep[1]) < 0.02:
+                            return True
+                    return False
+
+                foreign_tr = [
                     (ow, sh.LineString([ou, ov]))
                     for oi, (on, oli, ow, ou, ov) in enumerate(cur_tracks)
-                    if oi not in (pi, ni) and oli == li
+                    if oi not in (pi, ni) and oli == li and on not in (hop.p_net, hop.n_net)
+                ]
+                own_nonadj_tr = [
+                    (ow, sh.LineString([ou, ov]))
+                    for oi, (on, oli, ow, ou, ov) in enumerate(cur_tracks)
+                    if oi not in (pi, ni) and oli == li and on in (hop.p_net, hop.n_net) and not _touches_self_end(ou, ov)
                 ]
                 other_ar = [
                     (ow, sh.LineString(_arc_to_polyline(au, am, av, 6)))
                     for on, ali, ow, au, am, av in cur_arcs
-                    if ali == li
+                    if ali == li and on not in (hop.p_net, hop.n_net)
                 ]
 
                 placed_waves = False
@@ -615,10 +630,10 @@ def tune_fascicle_bus_lengths(
                                 if math.hypot(n_e[0] - n_tail_st[0], n_e[1] - n_tail_st[1]) > 1e-5:
                                     cand_tr.append((hop.n_net, li, hop.width_mm, n_tail_st, n_e))
 
-                                geoms_all = [sh.LineString([u, v]) for _, _, _, u, v in cand_tr] + [
-                                    sh.LineString(_arc_to_polyline(u, m, v, 8)) for _, _, _, u, m, v in cand_ar
-                                ]
+                                wave_geoms = [sh.LineString(_arc_to_polyline(u, m, v, 8)) for _, _, _, u, m, v in cand_ar]
+                                geoms_all = [sh.LineString([u, v]) for _, _, _, u, v in cand_tr] + wave_geoms
                                 u_geom = sh.union_all(geoms_all)
+                                w_geom = sh.union_all(wave_geoms) if wave_geoms else u_geom
                                 if not board_inset.covers(u_geom):
                                     continue
                                 if any(u_geom.distance(hg) < hclr_mm + 0.5 * hop.width_mm + 0.01 for hg in eb.holes):
@@ -630,7 +645,9 @@ def tune_fascicle_bus_lengths(
                                     for vn, vx, vy in vias
                                 ):
                                     continue
-                                if any(u_geom.distance(og) < 0.5 * (hop.width_mm + ow) + clr_mm + 0.01 for ow, og in other_tr):
+                                if any(u_geom.distance(og) < 0.5 * (hop.width_mm + ow) + clr_mm + 0.01 for ow, og in foreign_tr):
+                                    continue
+                                if any(w_geom.distance(og) < 0.5 * (hop.width_mm + ow) + clr_mm + 0.01 for ow, og in own_nonadj_tr):
                                     continue
                                 if any(u_geom.distance(og) < 0.5 * (hop.width_mm + ow) + clr_mm + 0.01 for ow, og in other_ar):
                                     continue

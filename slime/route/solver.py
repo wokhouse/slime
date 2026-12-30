@@ -1663,6 +1663,7 @@ def route_inmem(
     phys_guide: Optional[PhysarumGuide] = None,
     diff_pair_hops: Sequence[Any] = (),
     diff_pair_fascicles: Sequence[Any] = (),
+    demoted_pair_partners: Optional[Mapping[str, str]] = None,
     hs_return_nets: Optional[Set[str]] = None,
     on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
     cancel_event: Optional[Any] = None,
@@ -2165,6 +2166,39 @@ def route_inmem(
                 pcost, pcost_x, pcost_y = get_phys_cost(jkey)
             else:
                 pcost, pcost_x, pcost_y = None, None, None
+            # Biomimetic apelin cohesion for demoted diff pairs: when partner net is already routed
+            # in PathFinder, softly attract this leg (0.58x) to hug its twin on the same layer!
+            if demoted_pair_partners and use_phys and jkey in demoted_pair_partners:
+                p_twin = demoted_pair_partners[jkey]
+                twin_r = routed.get(p_twin)
+                if twin_r is not None and len(twin_r[0]) > 0:
+                    step_mm_p = eb.step_um / 1000.0
+                    rad_c = max(2, int(round(0.95 / step_mm_p)))
+                    twin_bias = np.ones((L, eb.H, eb.W), dtype=np.float32)
+                    # Mild penalty for switching off partner's active layers, strong attraction beside partner
+                    twin_layers: Set[int] = set()
+                    for u_t in twin_r[0]:
+                        u_i = int(u_t)
+                        if u_i >= L * N:
+                            continue
+                        li_t = u_i // N
+                        rem_t = u_i % N
+                        ty_t, tx_t = rem_t // eb.W, rem_t % eb.W
+                        twin_layers.add(li_t)
+                        y0_t, y1_t = max(0, ty_t - rad_c), min(eb.H, ty_t + rad_c + 1)
+                        x0_t, x1_t = max(0, tx_t - rad_c), min(eb.W, tx_t + rad_c + 1)
+                        twin_bias[li_t, y0_t:y1_t, x0_t:x1_t] = 0.56
+                    for li_o in range(L):
+                        if li_o not in twin_layers:
+                            twin_bias[li_o] = 1.25
+                    tb_flat = np.ascontiguousarray(twin_bias.ravel())
+                    if pcost_x is not None and pcost_y is not None:
+                        pcost_x = np.ascontiguousarray(np.clip(pcost_x * tb_flat, 0.35, 2.8), dtype=np.float32)
+                        pcost_y = np.ascontiguousarray(np.clip(pcost_y * tb_flat, 0.35, 2.8), dtype=np.float32)
+                    elif pcost is not None:
+                        pcost = np.ascontiguousarray(np.clip(pcost * tb_flat, 0.35, 2.8), dtype=np.float32)
+                    else:
+                        pcost = tb_flat
             for comp in comps[1:]:
                 cand_goals = [
                     eb.pin_nodes[pk][0]
@@ -3047,6 +3081,13 @@ def route_board(
                 flush=True,
             )
 
+        demoted_pair_partners: Dict[str, str] = {}
+        coupled_ids = {h.hop_id for h in coupled_dp_hops}
+        for h_dp in dp_hops_all:
+            if h_dp.hop_id not in coupled_ids:
+                demoted_pair_partners[h_dp.p_net] = h_dp.n_net
+                demoted_pair_partners[h_dp.n_net] = h_dp.p_net
+
         track_keepouts = _collect_track_keepouts(eb)
         protected_ripup_nets: Set[str] = (
             set(eb.pour_nets)
@@ -3119,7 +3160,8 @@ def route_board(
                 fixed_copper_via_specs=preserved.via_specs,
                 phys_guide=shared_phys_guide,
                 diff_pair_hops=coupled_dp_hops,
-                diff_pair_fascicles=dp_fascicles_all if coupled_dp_hops else (),
+                diff_pair_fascicles=dp_fascicles_all if (coupled_dp_hops or demoted_pair_partners) else (),
+                demoted_pair_partners=demoted_pair_partners,
                 hs_return_nets=hs_return_nets,
                 on_progress=on_progress,
                 cancel_event=cancel_event,

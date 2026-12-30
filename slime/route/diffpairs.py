@@ -358,27 +358,32 @@ _INTRA_ONLY_RE = re.compile(r"(?:PCIE|PET\d|PER\d|USB|SATA|ETH|MDI|TRD\d|GMSL|SG
 
 
 def classify_bus_protocol(net_names: Sequence[str]) -> Tuple[str, bool, float]:
-    """Protocol-aware match-group gate -> `(family, inter_match, target_spread_mm)`.
+    """Protocol-aware match-group gate -> `(family, inter_match, target_spread_mm)` on signal basenames.
 
-    Matches empirical Zap25 human boards & primary specs:
-    - Forwarded-clock / source-synchronous (`MIPI`, `LVDS`, `DDR`): inter-pair length matching ON.
-    - Embedded-clock serial links (`PCIe`, `USB`, `SATA`, `1000BASE-T`, `GMSL2`): intra-pair ONLY
-      (adding inter-pair squigglies hurts insertion loss & crosstalk for zero timing gain).
+    Uses `signal_basename()` so hierarchical sheet names (e.g. `/DSI to LVDS/LVDS.D0_P`) never
+    misclassify an LVDS bus as DSI/MIPI.
     """
-    joined = " ".join(net_names)
+    from slime.nets import signal_basename
+
+    joined = " ".join(signal_basename(n) for n in net_names)
     if _INTRA_ONLY_RE.search(joined):
         return ("serial", False, 0.0)
-    if _INTER_MIPI_RE.search(joined):
-        return ("mipi", True, 0.12)
     if _INTER_LVDS_RE.search(joined):
         return ("lvds", True, 0.25)
+    if _INTER_MIPI_RE.search(joined):
+        return ("mipi", True, 0.12)
     if _INTER_DDR_RE.search(joined):
         return ("ddr", True, 0.15)
     return ("other", False, 0.0)
 
 
 def group_fascicles(eb: ExtractedBoard, hops: Sequence[PairHop]) -> List[Fascicle]:
-    """Group co-directed `PairHop`s sharing their primary IC/connector endpoint + protocol into ordered `Fascicle`s."""
+    """Group co-directed `PairHop`s sharing endpoint components + protocol into ordered `Fascicle`s.
+
+    When both endpoints are multi-pin ICs/connectors (>= 4 pads), keys by the unordered `(ref_a, ref_b)`
+    pair so buses leaving opposite sides of a bridge IC (e.g. DSI vs LVDS on U3) stay distinct.
+    When one endpoint is a 2-pin series passive (R*/C*), anchors on the parent IC/connector.
+    """
     if not hops:
         return []
     pad_cnt_by_ref: Dict[str, int] = defaultdict(int)
@@ -389,10 +394,10 @@ def group_fascicles(eb: ExtractedBoard, hops: Sequence[PairHop]) -> List[Fascicl
     for hop in hops:
         pa, pb = eb.pads[hop.p_pad_a], eb.pads[hop.p_pad_b]
         fam, _, _ = classify_bus_protocol((hop.p_net, hop.n_net))
-        # Key by the larger endpoint component (IC/connector), so lanes terminating on individual
-        # series passives (R22/R24 or C102/C103) still belong to the same bus fascicle!
         ca, cb = pad_cnt_by_ref[pa.ref], pad_cnt_by_ref[pb.ref]
-        if ca > cb:
+        if ca >= 4 and cb >= 4:
+            anchor = f"{min(pa.ref, pb.ref)}_{max(pa.ref, pb.ref)}"
+        elif ca > cb:
             anchor = pa.ref
         elif cb > ca:
             anchor = pb.ref
