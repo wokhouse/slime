@@ -110,6 +110,8 @@ def _cmd_plan(args: argparse.Namespace) -> int:
             render_samples=args.samples,
             render_shadows=args.shadows,
             render_fab=finish,
+            placer=args.placer,
+            schematic=args.schematic,
         )
     except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -477,6 +479,18 @@ def main(argv: list[str] | None = None) -> int:
     p_plan.add_argument("--no-default-hooks", action="store_true", help="Disable default enabled plugins.")
     p_plan.add_argument("--seeds", type=str, default=None, help="Comma-separated portfolio seeds (e.g. 42,7,13,29).")
     p_plan.add_argument("--angle-mode", choices=("cardinal", "octilinear", "radial_rim"), default=None)
+    p_plan.add_argument(
+        "--placer",
+        choices=("cpp", "relations_py"),
+        default="cpp",
+        help="Placement engine: cpp (default C++20 Pin-Relation solver) or relations_py (Python fallback).",
+    )
+    p_plan.add_argument(
+        "--schematic",
+        type=Path,
+        default=None,
+        help="Optional root .kicad_sch path for schematic_* placers (default: sibling of board).",
+    )
     p_plan.add_argument("--alns-ms", type=float, default=None, help="CG-ALNS budget in ms per seed.")
     p_plan.add_argument("--remote", type=str, default=None, help="Remote solver host:port or 'local'.")
     p_plan.add_argument("--no-verify", action="store_true", help="Skip final Python Shapely verify_hard_geometry check.")

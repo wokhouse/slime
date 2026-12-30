@@ -122,6 +122,19 @@ struct BranchSpec {
     bool front_only = false;
 };
 
+struct DecapHint {
+    int cap_part = -1;
+    int owner_part = -1;
+    int owner_pad = -1; // -1 if unspecified
+};
+
+struct PinRoleHint {
+    int part_id = -1;
+    int pad_idx = -1;
+    // 0=unknown, 1=gnd, 2=power_in, 3=power_out, 4=output, 5=input, 6=bidir, 7=passive
+    uint8_t role = 0;
+};
+
 struct BoardData {
     std::string name;
     char face = 'F';
@@ -142,6 +155,10 @@ struct BoardData {
     bool has_circle_center = false;
     int64_t circle_cx_nm = 0;
     int64_t circle_cy_nm = 0;
+    // Optional SL02 schematic pin-relation hints (empty for plain SL01 frames)
+    std::vector<DecapHint> decap_hints;
+    std::vector<PinRoleHint> pin_role_hints;
+    std::vector<int> esd_part_ids;
 };
 
 struct SolverConfig {
@@ -171,17 +188,77 @@ struct AutoConditioning {
     std::vector<std::array<float, 4>> pin_edge_demand;
 };
 
-struct OnionWeb {
-    std::vector<int> movable_nuclei;
-    std::vector<int> fixed_nuclei;
-    std::vector<int> all_nuclei;
-    std::vector<int> owner1;            // indexed by part_id, -1 if none
-    std::vector<int> owner2;            // indexed by part_id, -1 if none
-    std::vector<uint8_t> is_bridge;     // indexed by part_id
-    std::vector<int> shell;             // indexed by part_id: 0,1,2,3
-    std::vector<std::vector<int>> onion_members; // indexed by part_id (populated for nuclei)
-    // affinity[part_id][k] where k indexes all_nuclei
-    std::vector<std::vector<double>> affinity;
+enum class RelKind : uint8_t {
+    FixedAnchor = 0,
+    IcCore = 1,
+    FlyingCap = 2,
+    HotLoop = 3,
+    OscTank = 4,
+    EsdGuard = 5,
+    Decouples = 6,
+    RcSnubber = 7,
+    ResistorLadder = 8,
+    PinShunt = 9,
+    SeriesInline = 10,
+    PullBias = 11,
+    Misc = 12,
+};
+
+struct PinRef {
+    int part = -1;
+    int pad = -1; // -1 means part center
+};
+
+struct PartRelationMeta {
+    RelKind kind = RelKind::Misc;
+    int priority = 3;         // 0=IC/critical, 1=ESD/decap/motif/shunt, 2=inline/bias, 3=misc
+    int sub_order = 6;        // 0=pin_loop, 1=esd, 2=decap, 3=motif, 4=inline, 5=bias, 6=misc
+    int anchor_part = -1;     // primary owner IC or connector
+    int decap_rail_pad = -1;  // cap's own rail pad index
+    int decap_gnd_pad = -1;   // cap's own GND pad index
+    PinRef decap_target{};    // exact (owner_part, owner_pad) for Decouples
+    std::vector<PinRef> src_pins;
+    std::vector<PinRef> dst_pins;
+    double target_bias = 0.0; // 0.0=hug src, 0.15=ESD inward, 0.25=driver-biased, 0.50=midpoint
+    bool porosity_exempt = false;
+    int motif_partner = -1;   // predecessor in 2-3 part rc_snubber / resistor_ladder motif
+};
+
+struct ActiveEdge {
+    int a = -1;
+    int b = -1;
+    double weight = 0.0;
+};
+
+struct IndirectLink {
+    int my_pad = -1;
+    int peer_part = -1;
+    int peer_pad = -1;
+    double weight = 0.0;
+};
+
+struct PinRelationPlan {
+    std::vector<int> movable_actives;     // active movable ICs (shell 0)
+    std::vector<int> fixed_anchors;       // fixed ports/ICs/OPP_
+    std::vector<PartRelationMeta> parts;  // indexed by part_id
+    std::vector<ActiveEdge> active_edges; // bus + diff + power + collapsed 1-hop inline
+    std::vector<std::vector<IndirectLink>> indirect_links; // indexed by part_id
+    std::vector<double> local_reserve_mm2; // indexed by part_id (replaces Voronoi area)
+    std::vector<double> active_degree;     // indexed by part_id
+    std::vector<uint8_t> is_power_net;     // indexed by net_id
+    std::vector<std::vector<uint8_t>> pin_roles;            // [part_id][pad_idx]
+    std::vector<std::vector<uint8_t>> exempt_porosity_pins; // [part_id][pad_idx]
+    // Canonical SLR1 metadata
+    std::vector<int> owner1;               // indexed by part_id, -1 if none
+    std::vector<int> shell;                // indexed by part_id: 0=IC/anchor, 1=Tier0/1, 2=inline/bias, 3=misc
+    std::vector<uint8_t> is_bridge;        // indexed by part_id (1 for SeriesInline)
+};
+
+struct ActiveHaloResult {
+    std::vector<double> cx_nm;        // indexed by movable_actives k
+    std::vector<double> cy_nm;
+    std::vector<double> halo_r_mm;    // local breathing halo radius (mm)
+    std::vector<double> reserve_mm2;  // local_reserve_mm2 (exported in SLR1 weight slot)
 };
 
 struct StaticEnv {
@@ -344,41 +421,35 @@ private:
     std::vector<uint8_t> static_blocked_;
 };
 
-// -------------------- slime_prep.cpp (Worker 2) --------------------
+// -------------------- slime_prep.cpp (Pin-Relation IR & Halos) --------------------
 AutoConditioning auto_condition_board(const BoardData& board, const SolverConfig& cfg);
 
-OnionWeb peel_circuit_web(const BoardData& board,
-                          const std::vector<int>& explicit_nuclei,
-                          int min_nucleus_pads = 4,
-                          double min_nucleus_area_mm2 = 4.0);
+PinRelationPlan build_pin_relation_plan(const BoardData& board, const SolverConfig& cfg);
 
-struct PowerDiagramResult {
-    std::vector<double> cx_nm;      // indexed by movable_nuclei index
-    std::vector<double> cy_nm;
-    std::vector<double> weight_mm2;
-};
+ActiveHaloResult compute_active_halo_targets(const BoardData& board,
+                                             const StaticEnv& env,
+                                             const PinRelationPlan& plan,
+                                             uint32_t seed = 42);
 
-PowerDiagramResult equilibrate_power_diagram_ot(const BoardData& board,
-                                                const StaticEnv& env,
-                                                const OnionWeb& web,
-                                                uint32_t seed = 42,
-                                                int max_iters = 12);
+// DPS cyclic boundary pin-order + indirect 1-hop + crossing score for an active IC pose (lower is better)
+double score_active_dps_pose(const BoardData& board,
+                             const PinRelationPlan& plan,
+                             const std::vector<Pose>& poses,
+                             const std::vector<uint8_t>& is_placed,
+                             const std::vector<std::pair<double, double>>& macro_xy_nm,
+                             int active_id,
+                             const Pose& cand_pose);
 
-// DPS cyclic boundary pin-order + crossing score for a candidate Shell-0 nucleus pose (lower is better)
-double score_nucleus_dps_pose(const BoardData& board,
-                              const OnionWeb& web,
-                              const std::vector<Pose>& poses,
-                              const std::vector<uint8_t>& is_placed,
-                              const std::vector<std::pair<double, double>>& vor_xy_nm,
-                              int nuc_id,
-                              const Pose& cand_pose);
+// Signal-only pin-escape porosity field (protects fine-pitch QFN signal rows; exempts power/flying-cap pins)
+std::vector<float> compute_signal_porosity_field(const BoardData& board,
+                                                 const StaticEnv& env,
+                                                 const PinRelationPlan& plan,
+                                                 const std::vector<Pose>& poses,
+                                                 const std::vector<uint8_t>& is_placed,
+                                                 double strength = 1.0);
 
-// CRISP/CoPR pin-density porosity margin field (flat sat_ny * sat_nx float32 in [0, 1])
-std::vector<float> compute_porosity_field(const BoardData& board,
-                                          const StaticEnv& env,
-                                          const std::vector<Pose>& poses,
-                                          const std::vector<uint8_t>& is_placed,
-                                          double strength = 1.0);
+// Fine-pitch IC escape standoff in nm (> gap_nm for <=0.55 mm pitch QFNs, == gap_nm otherwise)
+int64_t fine_pitch_standoff_nm(const PartSpec& part, int64_t gap_nm);
 
 // -------------------- slime_solver.cpp (Worker 3) --------------------
 SolveResult solve_single_seed(const BoardData& board,

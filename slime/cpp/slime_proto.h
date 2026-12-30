@@ -8,6 +8,7 @@
 #define SLIME_MAX_FRAME_BYTES (64u * 1024u * 1024u)
 
 #define SLIME_MAGIC_SL01 "SL01"
+#define SLIME_MAGIC_SL02 "SL02"
 #define SLIME_MAGIC_SLR1 "SLR1"
 #define SLIME_MAGIC_PH01 "PH01"
 #define SLIME_MAGIC_PHR1 "PHR1"
@@ -23,6 +24,7 @@ inline constexpr uint32_t kWireVersion = SLIME_WIRE_VERSION;
 inline constexpr uint32_t kMaxFrameBytes = SLIME_MAX_FRAME_BYTES;
 
 inline constexpr char kMagicSL01[4] = {'S', 'L', '0', '1'};
+inline constexpr char kMagicSL02[4] = {'S', 'L', '0', '2'};
 inline constexpr char kMagicSLR1[4] = {'S', 'L', 'R', '1'};
 inline constexpr char kMagicPH01[4] = {'P', 'H', '0', '1'};
 inline constexpr char kMagicPHR1[4] = {'P', 'H', 'R', '1'};
@@ -40,6 +42,9 @@ inline constexpr int kMaxOtIters = 500;
 inline constexpr double kMaxAlnsBudgetMs = 600'000.0;       // 10 min
 inline constexpr size_t kMaxParts = 4096;
 inline constexpr size_t kMaxNuclei = 64;
+inline constexpr size_t kMaxDecapHints = 4096;
+inline constexpr size_t kMaxPinRoleHints = 32768;
+inline constexpr size_t kMaxEsdHints = 1024;
 // Dense matrix allocation caps for circuit-web affinity (n * m) and harmonic diffusion (nt * (nt + m)).
 inline constexpr size_t kMaxAffinityElements = 262'144u;            // 2 MiB of doubles
 inline constexpr size_t kMaxDiffusionElements = 4u * 1024u * 1024u; // 32 MiB of doubles

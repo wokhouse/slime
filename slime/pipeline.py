@@ -63,13 +63,23 @@ def plan_board(source: str | Path | BoardSpec, *, out_dir: str | Path | None = N
                render_samples: int = 112, render_shadows: bool = False,
                render_fab: dict[str, str] | None = None,
                fix_groups: bool = True,
-               mount_courtyards_both_faces: bool = False) -> PlanArtifacts:
-    """Apply policy, solve once, then verify and diagnose the final hook output.
+               mount_courtyards_both_faces: bool = False,
+               placer: str = 'cpp',
+               schematic: str | Path | None = None) -> PlanArtifacts:
+    """Apply policy, solve once with the C++20 Pin-Relation engine, then verify and diagnose.
 
     Hooks are trusted Python. Defaults precede override hooks and call-site hooks.
-    The native portfolio returns one winner; rank keys describe that final plan
-    for callers comparing runs, not the hidden native seed candidates.
+    When a sibling `.kicad_sch` (or explicit `schematic` path) exists, schematic
+    pin-relation hints (wide-rail decoupling, electrical pin types, ESD clamps) are
+    automatically extracted and sent to C++20 via SL02; otherwise C++ extracts all
+    pin relations directly from the board netlist via SL01.
+    `placer='cpp'` (default) runs the native C++20 Pin-Relation solver;
+    `placer='relations_py'` runs the pure-Python reference micro-cell packer.
     """
+    if placer not in ('cpp', 'relations_py', 'relations', 'relations_hybrid'):
+        raise ValueError(
+            f'unsupported placer {placer!r}: expected "cpp" or "relations_py"'
+        )
     if isinstance(source, BoardSpec):
         spec, board = source, None
     else:
@@ -112,12 +122,43 @@ def plan_board(source: str | Path | BoardSpec, *, out_dir: str | Path | None = N
         spec, cfg = hook.pre_condition(spec, cfg, ctx)
         ctx.config = cfg
 
-    # SL01 rejects *either* incremental input in portfolio mode. Preserve the
+    # Auto-extract schematic Pin-Relation hints when a sibling .kicad_sch (or explicit schematic) exists!
+    sch_ir = None
+    sch_src = schematic if schematic is not None else board
+    if sch_src is not None and placer in ('cpp', 'relations', 'relations_hybrid', 'relations_py'):
+        from .relations import extract_pin_relations
+        from .schematic import load_schematic_graph
+
+        sch_graph = None
+        try:
+            sch_graph = load_schematic_graph(sch_src)
+        except FileNotFoundError:
+            if schematic is not None:
+                raise
+        if sch_graph is not None:
+            sch_ir = extract_pin_relations(spec, sch_graph, explicit_couples=cfg.explicit_couples)
+            ctx.decoupling_owners = dict(sch_ir.decoupling_owners)
+            if cfg.relation_hints is None:
+                cfg = replace(cfg, relation_hints=sch_ir.to_engine_hints())
+                ctx.config = cfg
+
+    # SL01/SL02 rejects *either* incremental input in portfolio mode. Preserve the
     # effective settings (including local-only operation) for any repair hook.
+    rel_meta = None
     if cfg.dirty_parts and cfg.warm_poses is not None:
         mode = 'incremental'
         result = engine.solve_slime_incremental(spec, cfg.warm_poses, cfg.dirty_parts, cfg,
                                                        verify=False)
+    elif placer in ('relations_py', 'relations', 'relations_hybrid'):
+        from .relation_pack import solve_pin_relations
+        from .relations import extract_pin_relations
+
+        ir = sch_ir if sch_ir is not None else extract_pin_relations(spec, None, explicit_couples=cfg.explicit_couples)
+        ctx.decoupling_owners = dict(ir.decoupling_owners)
+        cfg = replace(cfg, warm_poses=None, dirty_parts=())
+        rmode = 'relations' if placer in ('relations', 'relations_py') else 'hybrid'
+        mode = placer
+        result, rel_meta = solve_pin_relations(spec, ir, cfg, mode=rmode)
     else:
         mode = 'portfolio'
         cfg = replace(cfg, warm_poses=None, dirty_parts=())
@@ -146,9 +187,18 @@ def plan_board(source: str | Path | BoardSpec, *, out_dir: str | Path | None = N
                 )
                 trial = engine.solve_slime_incremental(spec, result.poses, dirty, fb_cfg, verify=False)
                 if trial.hard_ok and rank_key(spec, trial) < cur_rank:
-                    result = trial
-                    cur_rank = rank_key(spec, trial)
-                    physarum_notes.append(f'improved rank via {", ".join(dirty)}')
+                    wl_ok = trial.total_wl_mm <= result.total_wl_mm * 1.03 + 3.0
+                    xng_ok = trial.crossings <= result.crossings + 5
+                    hard_fix = (
+                        trial.route_summary.unroutable_count < result.route_summary.unroutable_count
+                        or trial.route_summary.overlap_cells < result.route_summary.overlap_cells
+                    )
+                    if hard_fix or (wl_ok and xng_ok):
+                        result = trial
+                        cur_rank = rank_key(spec, trial)
+                        physarum_notes.append(f'improved rank via {", ".join(dirty)}')
+                    else:
+                        break
                 else:
                     break
     ctx.config = replace(cfg, verify=verify)
@@ -177,6 +227,29 @@ def plan_board(source: str | Path | BoardSpec, *, out_dir: str | Path | None = N
         hook_rank_keys=ranks,
         physarum_feedback_notes=locals().get('physarum_notes', []),
     )
+    if rel_meta is not None:
+        report['pin_relations'] = {
+            'mode': rel_meta.mode,
+            'seeds_tried': rel_meta.seeds_tried,
+            'best_seed': rel_meta.best_seed,
+            'relation_counts': rel_meta.relation_counts,
+            'micro_cell_counts': rel_meta.micro_cell_counts,
+            'timings_ms': rel_meta.timings_ms,
+            'polish_notes': rel_meta.polish_notes,
+            'decoupling_stats_before': list(rel_meta.decoupling_stats_before),
+            'decoupling_stats_after': list(rel_meta.decoupling_stats_after),
+            'ir': rel_meta.ir_summary,
+        }
+    elif sch_ir is not None:
+        ir_d = sch_ir.to_dict()
+        report['pin_relations'] = {
+            'mode': 'cpp_sl02',
+            'relation_counts': ir_d['relation_counts'],
+            'micro_cell_counts': ir_d['micro_cell_counts'],
+            'active_count': ir_d['active_count'],
+            'active_edge_count': ir_d['active_edge_count'],
+            'decoupling_count': ir_d['decoupling_count'],
+        }
     plan = PlanArtifacts(result, report, None, None, None, None, names)
     if directory is not None:
         _write_artifacts(plan, directory, board)

@@ -55,9 +55,9 @@ extern "C" void slime_free_buffer(uint8_t* buf) { std::free(buf); }
 
 extern "C" const char* slime_version_string(void) {
 #ifdef _OPENMP
-    return "Slime 2 (SL01/SLR1/PH01/PH02, C++20, OpenMP)";
+    return "Slime 3 (SL01/SL02/SLR1/PH01/PH02, Pin-Relations, C++20, OpenMP)";
 #else
-    return "Slime 2 (SL01/SLR1/PH01/PH02, C++20)";
+    return "Slime 3 (SL01/SL02/SLR1/PH01/PH02, Pin-Relations, C++20)";
 #endif
 }
 

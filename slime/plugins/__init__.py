@@ -46,6 +46,7 @@ class HookContext:
     def __post_init__(self):
         # Transient solver state for repairs, not part of the context payload.
         self.config: SlimeConfig | None = None
+        self.decoupling_owners: dict[str, str] | None = None
 
 
 class SlimePlugin:

@@ -45,6 +45,28 @@ _MAX_OT_ITERS = 500
 _MAX_ALNS_BUDGET_MS = 600_000.0
 
 
+_PIN_ROLE_TO_U8 = {
+    '': 0,
+    'unknown': 0,
+    'gnd': 1,
+    'power_in': 2,
+    'power_out': 3,
+    'output': 4,
+    'input': 5,
+    'bidirectional': 6,
+    'passive': 7,
+}
+
+
+@dataclass(frozen=True)
+class RelationHints:
+    """Optional schematic-derived pin-relation hints serialized in SL02 frames."""
+
+    decap_ties: Sequence[tuple[str, str, str]] = ()   # (cap_ref, owner_ref, owner_pad_num_or_empty)
+    pin_roles: Sequence[tuple[str, str, str]] = ()    # (ref, pad_num, role_name)
+    esd_parts: Sequence[str] = ()                     # ESD clamp refs
+
+
 @dataclass(frozen=True)
 class SlimeConfig:
     seeds: Sequence[int] = (42, 7, 13, 29)
@@ -66,6 +88,7 @@ class SlimeConfig:
     verify: bool = False
     compute_metrics: bool = True
     physarum_feedback_epochs: int = 1
+    relation_hints: RelationHints | None = None
 
 
 def _polygons(g):
@@ -225,8 +248,10 @@ def encode_board_request(spec: BoardSpec, config: SlimeConfig | None = None, *,
             raise ValueError(f'unknown pad: {key}')
         return pins[key]
 
+    hints = cfg.relation_hints
+    use_sl02 = hints is not None and bool(hints.decap_ties or hints.pin_roles or hints.esd_parts)
     w = _Writer()
-    w.put('4sI', b'SL01', mode)
+    w.put('4sI', b'SL02' if use_sl02 else b'SL01', mode)
     w.string(spec.name)
     center = cfg.circle_center_nm
     w.put('c4qBqq', spec.face.encode('ascii'), spec.gap_nm, spec.copper_gap_nm,
@@ -310,6 +335,31 @@ def encode_board_request(spec: BoardSpec, config: SlimeConfig | None = None, *,
                 raise ValueError(f'non-finite warm pose angle on {ref}')
             w.put('qqd', q.x_nm, q.y_nm, q.ang_deg)
     w.vector('i', [part_id(r) for r in cfg.dirty_parts])
+    if use_sl02 and hints is not None:
+        decap_rows = []
+        for cap_r, own_r, own_pn in hints.decap_ties:
+            if cap_r not in ids or own_r not in ids:
+                continue
+            opad = pins[(own_r, own_pn)][1] if (own_pn and (own_r, own_pn) in pins) else -1
+            decap_rows.append((ids[cap_r], ids[own_r], opad))
+        w.put('I', len(decap_rows))
+        for cid, oid, opad in decap_rows:
+            w.put('iii', cid, oid, opad)
+
+        role_rows = []
+        for ref, pnum, rname in hints.pin_roles:
+            if (ref, pnum) not in pins:
+                continue
+            rc = _PIN_ROLE_TO_U8.get(rname, 0)
+            if rc:
+                pid, pdi = pins[(ref, pnum)]
+                role_rows.append((pid, pdi, rc))
+        w.put('I', len(role_rows))
+        for pid, pdi, rc in role_rows:
+            w.put('iiB', pid, pdi, rc)
+
+        esd_ids = [ids[r] for r in hints.esd_parts if r in ids]
+        w.vector('i', esd_ids)
     return bytes(w.buf)
 
 
@@ -654,7 +704,16 @@ def _solve(spec, cfg, mode, branches, remote_url, client, verify):
                 _connections.failure = None
                 _connections.retry_at = 0.
             # Do not conflate wire-format decode errors with remote transport outages.
-            result = decode_solve_response(raw_reply, spec, **options)
+            try:
+                result = decode_solve_response(raw_reply, spec, **options)
+            except RuntimeError as e:
+                if cfg.relation_hints is not None and 'bad magic' in str(e).lower():
+                    # Older remote Slime 2 server doesn't speak SL02 yet; retry with SL01.
+                    req_v1 = encode_board_request(spec, replace(cfg, relation_hints=None), mode=mode, branches=branches)
+                    raw_reply = client.solve_binary(req_v1)
+                    result = decode_solve_response(raw_reply, spec, **options)
+                else:
+                    raise
             result.backend = 'remote'
             return result
     try:

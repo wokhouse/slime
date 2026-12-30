@@ -192,7 +192,9 @@ inline bool decode_solve_request_with_mode(
 ) {
     if (!data || len < 8) { err = "truncated header"; return false; }
     if (len > proto::kMaxFrameBytes) { err = "SL01 frame exceeds maximum size"; return false; }
-    if (std::memcmp(data, SLIME_MAGIC_SL01, 4) != 0) { err = "bad magic (expected SL01)"; return false; }
+    const bool is_sl01 = (std::memcmp(data, SLIME_MAGIC_SL01, 4) == 0);
+    const bool is_sl02 = (std::memcmp(data, SLIME_MAGIC_SL02, 4) == 0);
+    if (!is_sl01 && !is_sl02) { err = "bad magic (expected SL01 or SL02)"; return false; }
     wire::Reader r{data, len, 4, true};
     out_mode = r.u32();
     if (!r.ok || out_mode > 2) { err = "unknown solve mode"; return false; }
@@ -386,6 +388,32 @@ inline bool decode_solve_request_with_mode(
     if (!r.reserve_count(ndp, 4)) return fail("truncated or malformed SL01 request");
     cfg.dirty_parts.resize(ndp);
     for (uint32_t i = 0; i < ndp; ++i) cfg.dirty_parts[i] = r.i32();
+
+    if (is_sl02) {
+        uint32_t ndec = r.u32();
+        if (ndec > proto::kMaxDecapHints) return fail("too many decap hints in SL02 request");
+        if (!r.reserve_count(ndec, 12)) return fail("truncated or malformed SL02 request");
+        b.decap_hints.resize(ndec);
+        for (uint32_t i = 0; i < ndec; ++i) {
+            b.decap_hints[i].cap_part = r.i32();
+            b.decap_hints[i].owner_part = r.i32();
+            b.decap_hints[i].owner_pad = r.i32();
+        }
+        uint32_t npr = r.u32();
+        if (npr > proto::kMaxPinRoleHints) return fail("too many pin role hints in SL02 request");
+        if (!r.reserve_count(npr, 9)) return fail("truncated or malformed SL02 request");
+        b.pin_role_hints.resize(npr);
+        for (uint32_t i = 0; i < npr; ++i) {
+            b.pin_role_hints[i].part_id = r.i32();
+            b.pin_role_hints[i].pad_idx = r.i32();
+            b.pin_role_hints[i].role = r.u8();
+        }
+        uint32_t nesd = r.u32();
+        if (nesd > proto::kMaxEsdHints) return fail("too many ESD hints in SL02 request");
+        if (!r.reserve_count(nesd, 4)) return fail("truncated or malformed SL02 request");
+        b.esd_part_ids.resize(nesd);
+        for (uint32_t i = 0; i < nesd; ++i) b.esd_part_ids[i] = r.i32();
+    }
 
     if (!r.ok) return fail("truncated or malformed SL01 request");
     if (r.pos != len) return fail("trailing bytes in SL01 request");

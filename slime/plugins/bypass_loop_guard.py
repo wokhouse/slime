@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import replace
 import math
 import time
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 import numpy as np
 import shapely as sh
@@ -491,13 +491,19 @@ def bypass_loop_stats(
     spec: BoardSpec,
     poses: Dict[str, Pose],
     *,
-    explicit_nuclei: Sequence[str] = (),
+    explicit_nuclei: Optional[Sequence[str]] = None,
+    parent_overrides: Optional[Mapping[str, str]] = None,
     threshold_mm: float = 2.0,
 ) -> Tuple[int, float, float, int]:
     """Return (over_threshold_count, max_mm, mean_mm, total_caps) for decoupling caps."""
     if poses.keys() != spec.parts.keys():
         return (0, 0.0, 0.0, 0)
-    assignments = find_decoupling_assignments(spec, poses, explicit_nuclei=explicit_nuclei)
+    assignments = find_decoupling_assignments(
+        spec,
+        poses,
+        parent_overrides=parent_overrides,
+        explicit_nuclei=explicit_nuclei,
+    )
     if not assignments:
         return (0, 0.0, 0.0, 0)
     pad_lookup = {(r, pd.num): pd for r, p in spec.parts.items() for pd in p.pads}
@@ -517,6 +523,7 @@ def tighten_bypass_loops(
     trigger_dist_mm: float = 2.0,
     target_dist_mm: float = 2.0,
     source_name: str = NAME,
+    parent_overrides: Optional[Mapping[str, str]] = None,
 ) -> engine.SlimeResult:
     """Pull strayed IC decoupling caps tightly to their parent IC supply pins and re-audit cleanly."""
     if not result.hard_ok or result.poses.keys() != spec.parts.keys():
@@ -528,7 +535,15 @@ def tighten_bypass_loops(
     for mr in spec.moving_rules:
         locked_refs.update(mr.owners)
 
-    assignments = find_decoupling_assignments(spec, result.poses, explicit_nuclei=config.explicit_nuclei)
+    if parent_overrides is None and ctx is not None:
+        parent_overrides = getattr(ctx, "decoupling_owners", None)
+
+    assignments = find_decoupling_assignments(
+        spec,
+        result.poses,
+        parent_overrides=parent_overrides,
+        explicit_nuclei=config.explicit_nuclei,
+    )
     if not assignments:
         return result
 

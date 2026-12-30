@@ -403,68 +403,13 @@ void test_errors(BoardData b, SolverConfig cfg) {
 
         bool threw_peel = false;
         try {
-            (void)peel_circuit_web(b, bad_cfg.explicit_nuclei);
+            (void)build_pin_relation_plan(b, bad_cfg);
         } catch (const std::invalid_argument&) {
             threw_peel = true;
         }
         CHECK(threw_peel);
 
-        // Oversized parts * nuclei (600 fixed 2-pad parts -> 600 * 600 = 360,000 > kMaxAffinityElements).
-        BoardData dense_b;
-        dense_b.edge_polys = {rect(50*NM, 50*NM, 100*NM, 100*NM)};
-        dense_b.allowed_polys = dense_b.edge_polys;
-        for (int i = 0; i < 600; ++i) {
-            PartSpec p;
-            p.id = i; p.ref = "J" + std::to_string(i + 1);
-            p.fixed = true; p.can_rotate = false;
-            p.x0_nm = (i % 30) * 3 * NM; p.y0_nm = (i / 30) * 3 * NM;
-            p.court0 = rect(p.x0_nm, p.y0_nm, NM, NM);
-            p.pads.push_back({"1", -1, "", p.x0_nm, p.y0_nm, rect(p.x0_nm, p.y0_nm, NM/4, NM/4), 0});
-            p.pads.push_back({"2", -1, "", p.x0_nm + NM/2, p.y0_nm, rect(p.x0_nm + NM/2, p.y0_nm, NM/4, NM/4), 1});
-            dense_b.parts.push_back(std::move(p));
-        }
-        bool threw_affinity = false;
-        try {
-            (void)peel_circuit_web(dense_b, {});
-        } catch (const std::length_error&) {
-            threw_affinity = true;
-        }
-        CHECK(threw_affinity);
-        SolverConfig dense_cfg;
-        dense_cfg.seeds = {42}; dense_cfg.enable_cg_alns = false;
-        roundtrip(request(dense_b, dense_cfg, 1), nullptr);
-
-        // Oversized harmonic diffusion system: 1 fixed nucleus + 2100 connected movable parts
-        // -> nt = 2100, nt * (nt + 1) = 4,412,100 > kMaxDiffusionElements (rejected pre-alloc).
-        BoardData diff_b;
-        diff_b.edge_polys = {rect(50*NM, 50*NM, 100*NM, 100*NM)};
-        diff_b.allowed_polys = diff_b.edge_polys;
-        {
-            PartSpec anchor;
-            anchor.id = 0; anchor.ref = "J1"; anchor.fixed = true; anchor.can_rotate = false;
-            anchor.court0 = rect(NM, NM, NM, NM);
-            anchor.pads.push_back({"1", 0, "N0", NM, NM, rect(NM, NM, NM/4, NM/4), 0});
-            anchor.pads.push_back({"2", -1, "", NM, NM, rect(NM, NM, NM/4, NM/4), 1});
-            diff_b.parts.push_back(std::move(anchor));
-            for (int i = 1; i <= 2100; ++i) {
-                PartSpec p;
-                p.id = i; p.ref = "R" + std::to_string(i); p.is_two_pin = true;
-                p.court0 = rect(2*NM, 2*NM, NM, NM);
-                p.pads.push_back({"1", i - 1, "N" + std::to_string(i - 1), 2*NM, 2*NM, rect(2*NM, 2*NM, NM/4, NM/4), 0});
-                p.pads.push_back({"2", i, "N" + std::to_string(i), 2*NM, 2*NM, rect(2*NM, 2*NM, NM/4, NM/4), 1});
-                diff_b.parts.push_back(std::move(p));
-                diff_b.nets.push_back({i - 1, "N" + std::to_string(i - 1), 3, 1.0, 0.18, {{i - 1, (i == 1 ? 0 : 1)}, {i, 0}}});
-            }
-        }
-        bool threw_diff = false;
-        try {
-            (void)peel_circuit_web(diff_b, {});
-        } catch (const std::length_error&) {
-            threw_diff = true;
-        }
-        CHECK(threw_diff);
-
-        // Oversized parts count (> kMaxParts) rejected by peel_circuit_web, solver, and SL01 decode.
+        // Oversized parts count (> kMaxParts) rejected by build_pin_relation_plan, solver, and SL01 decode.
         BoardData many_b;
         many_b.edge_polys = {rect(50*NM, 50*NM, 100*NM, 100*NM)};
         many_b.allowed_polys = many_b.edge_polys;
@@ -476,11 +421,13 @@ void test_errors(BoardData b, SolverConfig cfg) {
         }
         bool threw_parts_peel = false;
         try {
-            (void)peel_circuit_web(many_b, {});
+            (void)build_pin_relation_plan(many_b, {});
         } catch (const std::invalid_argument&) {
             threw_parts_peel = true;
         }
         CHECK(threw_parts_peel);
+        SolverConfig dense_cfg;
+        dense_cfg.seeds = {42}; dense_cfg.enable_cg_alns = false;
         bool threw_parts_solve = false;
         try {
             (void)solve_single_seed(many_b, dense_cfg, 42);
@@ -626,19 +573,19 @@ void test_new_invariants() {
             add_n(("A" + std::to_string(k)).c_str(), {{1, k + 1}, {4 + k, 0}});
             add_n(("B" + std::to_string(k)).c_str(), {{4 + k, 1}, {2, k}});
         }
-        auto web = peel_circuit_web(b, {});
-        CHECK(std::find(web.movable_nuclei.begin(), web.movable_nuclei.end(), 0) != web.movable_nuclei.end());
-        CHECK(std::find(web.movable_nuclei.begin(), web.movable_nuclei.end(), 1) != web.movable_nuclei.end());
-        CHECK(std::find(web.fixed_nuclei.begin(), web.fixed_nuclei.end(), 2) != web.fixed_nuclei.end());
-        CHECK(std::find(web.fixed_nuclei.begin(), web.fixed_nuclei.end(), 3) == web.fixed_nuclei.end());
-        // Indirect DPS: with R1..R4 unplaced (and owned by HP1/DAC1), DAC1 at 0 deg faces HP1
-        // and must score strictly better than DAC1 flipped 180 deg!
+        auto plan = build_pin_relation_plan(b, {});
+        CHECK(std::find(plan.movable_actives.begin(), plan.movable_actives.end(), 0) != plan.movable_actives.end());
+        CHECK(std::find(plan.movable_actives.begin(), plan.movable_actives.end(), 1) != plan.movable_actives.end());
+        CHECK(std::find(plan.fixed_anchors.begin(), plan.fixed_anchors.end(), 2) != plan.fixed_anchors.end());
+        CHECK(std::find(plan.fixed_anchors.begin(), plan.fixed_anchors.end(), 3) == plan.fixed_anchors.end());
+        // Indirect DPS: with R1..R4 unplaced (collapsed as SeriesInline indirect_links),
+        // DAC1 at 0 deg faces HP1 and must score strictly better than DAC1 flipped 180 deg!
         std::vector<Pose> q;
         for (const auto& p : b.parts) q.push_back({p.x0_nm, p.y0_nm, p.ang0_deg});
         std::vector<uint8_t> pl(b.parts.size(), 0);
         pl[2] = 1; // only fixed HP1 placed
-        const double s0 = score_nucleus_dps_pose(b, web, q, pl, {}, 1, {16*NM, 10*NM, 0.0});
-        const double s180 = score_nucleus_dps_pose(b, web, q, pl, {}, 1, {16*NM, 10*NM, 180.0});
+        const double s0 = score_active_dps_pose(b, plan, q, pl, {}, 1, {16*NM, 10*NM, 0.0});
+        const double s180 = score_active_dps_pose(b, plan, q, pl, {}, 1, {16*NM, 10*NM, 180.0});
         CHECK(s0 < s180);
     }
 

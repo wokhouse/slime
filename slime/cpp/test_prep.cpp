@@ -142,286 +142,212 @@ void passive_matching() {
     check(a.pin_edge_demand[3][2]>0,"NetSpec-only edge demand");
 }
 
-void peeling() {
+void pin_relations() {
     BoardData b;
-    add(b,"U1",8,1,1); add(b,"U2",8,19,1); add(b,"R1",2,3,2);
-    add(b,"R2",2,5,2); add(b,"R3",2,17,1); add(b,"L1",2,7,1);
-    add(b,"J1",3,9,2,3,true); add(b,"OPP_U3",5,12,1,3,true);
-    add(b,"TP1",2,14,1,1,true); add(b,"C1",2,18,1);
-    net(b,"x",1,2,{{0,0},{2,0}}); net(b,"y",3,2,{{2,1},{3,0}});
-    net(b,"a",1,1,{{0,1},{4,0}}); net(b,"b",2,0.32,{{1,0},{4,1}});
-    net(b,"z",3,1,{{0,2},{5,0}}); net(b,"q",3,0.319,{{7,1},{5,1}});
-    net(b,"GND",1,50,{{9,1},{0,3}});
-    std::vector<Pin> giant(21,{0,4}); giant[0]={9,0};
-    net(b,"PLANE",1,50,std::move(giant));
-    auto web = peel_circuit_web(b,{});
-    check(web.all_nuclei == std::vector<int>{0,1,6,7},"ranked ICs, fixed and OPP_ anchors, not TP");
-    const double h = 0.44/(1-0.44*0.88);
-    check(std::abs(web.affinity[2][0]-h)<1e-10 && std::abs(web.affinity[3][0]-0.88*h)<1e-10,
-          "exact coupled harmonic solve (backtracking walk)");
-    check(web.owner1[4]==0 && web.owner2[4]==1 && web.is_bridge[4] && !web.is_bridge[5],
-          "bridge threshold 0.32 inclusive, not 0.319");
-    check(web.shell[0]==0 && web.shell[2]==1 && web.shell[4]==2 && web.shell[3]==3,
-          "all four shell depths");
-    check(web.owner1[9]==1 && web.shell[9]==3,"isolated nearest seed; ignore ground and giant nets");
-    check(web.onion_members[0]==std::vector<int>{0,2,3,4,5},"onion membership");
-    check(peel_circuit_web(b,{1,1,7,-1}).movable_nuclei==std::vector<int>{1},"explicit overrides");
-    BoardData few;
-    add(few,"C1",2,3,5);
-    check(peel_circuit_web(few,{}).owner1.at(0)==-1,"no eligible nucleus");
-    for (int i=0; i<10; ++i) {
-        add(few,"U"+std::to_string(i),5,4,6);
-        net(few,"test"+std::to_string(i),2,1+i,{{i+1,1},{0,1}});
-    }
-    check(peel_circuit_web(few,{}).movable_nuclei==std::vector<int>{10,9,8,7,6,5,4},
-          "seven highest-degree nuclei");
+    add(b, "J1", 4, 2, 12, 3, true);   // 0: fixed connector
+    add(b, "U1", 8, 12, 12, 4, false); // 1: movable IC
+    add(b, "U2", 8, 26, 12, 4, false); // 2: movable IC
+    add(b, "C1", 2, 10, 6, 1);         // 3: flying cap across U1.0/U1.1
+    add(b, "C2", 2, 10, 8, 1);         // 4: hot-loop cap U1.2 <-> GND
+    add(b, "D1", 3, 5, 12, 2);         // 5: ESD clamp on J1.0 <-> GND
+    add(b, "C3", 2, 25, 6, 1);         // 6: wide-rail V33 decoupling cap (SL02 hint -> U1.3!)
+    add(b, "C4", 2, 18, 18, 1);        // 7: RC snubber cap
+    add(b, "R1", 2, 19, 18, 1);        // 8: RC snubber resistor -> GND
+    add(b, "R2", 2, 19, 12, 1);        // 9: series inline U1.4(output) --[R2]--> U2.0(input)
+    add(b, "R3", 2, 28, 16, 1);        // 10: divider top
+    add(b, "R4", 2, 28, 18, 1);        // 11: divider bottom -> GND
+
+    net(b, "CPCA", 1, 14, {{1, 0}, {3, 0}});
+    net(b, "CPCB", 1, 14, {{1, 1}, {3, 1}});
+    net(b, "VMID", 1, 10, {{1, 2}, {4, 0}});
+    net(b, "PORT_SIG", 2, 8, {{0, 0}, {5, 0}, {1, 5}});
+    net(b, "V33", 2, 8, {{0, 1}, {1, 3}, {2, 3}, {6, 0}, {10, 0}});
+    net(b, "SNUB_MID", 3, 4, {{7, 1}, {8, 0}});
+    net(b, "OUT_A", 2, 8, {{1, 6}, {7, 0}, {2, 1}});
+    net(b, "TX_DRV", 2, 8, {{1, 4}, {9, 0}});
+    net(b, "RX_IN", 2, 8, {{9, 1}, {2, 0}});
+    net(b, "FB_TAP", 1, 10, {{2, 2}, {10, 1}, {11, 0}});
+    net(b, "GND", 1, 20, {{0, 3}, {1, 7}, {2, 7}, {4, 1}, {5, 2}, {6, 1}, {8, 1}, {11, 1}});
+
+    // SL02 hints: bind Cdec (near U2 at native coords!) explicitly to U1.3, mark U1.4 output & U2.0 input
+    b.decap_hints = {{6, 1, 3}};
+    b.pin_role_hints = {{1, 4, 4}, {2, 0, 5}};
+    b.esd_part_ids = {5};
+
+    auto plan = build_pin_relation_plan(b, {});
+    check(plan.movable_actives == std::vector<int>{1, 2}, "two movable active ICs");
+    check(plan.parts[3].kind == RelKind::FlyingCap && plan.parts[3].anchor_part == 1 && plan.parts[3].porosity_exempt, "flying cap");
+    check(plan.parts[4].kind == RelKind::HotLoop && plan.parts[4].anchor_part == 1, "hot loop cap");
+    check(plan.parts[5].kind == RelKind::EsdGuard && plan.parts[5].anchor_part == 0 && !plan.parts[5].dst_pins.empty(), "ESD guard ordered behind J1");
+    check(plan.parts[6].kind == RelKind::Decouples && plan.parts[6].decap_target.part == 1 && plan.parts[6].decap_target.pad == 3, "SL02 decap hint overrides native proximity");
+    check(plan.parts[7].kind == RelKind::RcSnubber && plan.parts[8].kind == RelKind::RcSnubber && plan.parts[8].motif_partner == 7, "RC snubber motif");
+    check(plan.parts[9].kind == RelKind::SeriesInline && std::abs(plan.parts[9].target_bias - 0.25) < 1e-9 && plan.is_bridge[9] == 1, "driver-biased series inline");
+    check(!plan.indirect_links[1].empty() && plan.indirect_links[1][0].peer_part == 2, "collapsed 1-hop indirect link");
+    check(plan.parts[10].kind == RelKind::ResistorLadder && plan.parts[11].kind == RelKind::ResistorLadder && plan.parts[11].motif_partner == 10, "resistor ladder motif");
+    check(plan.local_reserve_mm2[1] > 2.0, "per-IC local reserve area populated");
+    check(plan.exempt_porosity_pins[1][0] && plan.exempt_porosity_pins[1][3], "flying-cap & decap pins exempt from signal porosity");
+    check(!plan.exempt_porosity_pins[1][4], "signal output pin keeps escape porosity");
+
+    // Verify SL01 fallback (without decap_hints) still classifies Cdec cleanly
+    b.decap_hints.clear();
+    auto plan_sl01 = build_pin_relation_plan(b, {});
+    check(plan_sl01.parts[6].kind == RelKind::Decouples && plan_sl01.parts[6].decap_target.part == 2, "SL01 netlist decap fallback");
 }
 
-StaticEnv grid(int nx=160,int ny=120) {
+StaticEnv grid(int nx = 160, int ny = 120) {
     StaticEnv e;
-    e.sat_step=250000; e.sat_nx=nx; e.sat_ny=ny;
-    e.static_grid.resize(size_t(nx)*ny);
+    e.sat_step = 250000;
+    e.sat_nx = nx;
+    e.sat_ny = ny;
+    e.static_grid.resize(size_t(nx) * ny);
     return e;
 }
 
-struct BoardCase {
+void active_halos() {
     BoardData b;
-    StaticEnv e;
-    OnionWeb web;
-    std::vector<double> demand;
-};
+    add(b, "J1", 4, 2, 15, 3, true);
+    add(b, "J2", 4, 38, 15, 3, true);
+    add(b, "U1", 8, 20, 15, 4);
+    add(b, "U2", 8, 20, 15, 4);
+    add(b, "C1", 2, 20, 15, 2);
+    net(b, "IN", 2, 8, {{0, 0}, {2, 0}});
+    net(b, "BUS", 2, 6, {{2, 1}, {3, 0}});
+    net(b, "OUT", 2, 8, {{3, 1}, {1, 0}});
+    net(b, "LOC", 1, 10, {{2, 2}, {4, 0}});
+    net(b, "GND", 1, 10, {{4, 1}, {0, 3}});
 
-BoardCase fixture(int count, bool clustered) {
-    BoardCase f;
-    f.e=grid();
-    for (int y=0; y<f.e.sat_ny; ++y) for (int x=0; x<f.e.sat_nx; ++x)
-        if ((x>=52 && x<78 && y>64 && y<97) || (x<27 && y<23)) f.e.static_grid[y*f.e.sat_nx+x]=1;
-    std::vector<int> nuclei;
-    for (int i=0; i<count; ++i) {
-        const double s = 3+(i*3)%5;
-        const double x = clustered ? 20 : 5+((i*13)%31);
-        const double y = clustered ? 15 : 5+((i*7)%19);
-        nuclei.push_back(2*i);
-        add(f.b,"U"+std::to_string(i),8,x,y,s);
-        add(f.b,"C"+std::to_string(i),2,x+3,y,2);
-        net(f.b,"local"+std::to_string(i),1,7,{{2*i,0},{2*i+1,0}});
-        f.demand.push_back(s*s+4);
-    }
-    f.web=peel_circuit_web(f.b,nuclei);
-    return f;
-}
+    auto e = grid();
+    // Place an obstacle right in the center so projection must dodge it
+    for (int y = 52; y < 68; ++y)
+        for (int x = 72; x < 88; ++x)
+            e.static_grid[size_t(y) * e.sat_nx + x] = 1;
 
-// Reassign the returned power diagram independently. Optionally advance the
-// original fixed-step Python baseline with identical samples and area targets.
-double area_error(const BoardCase& f, PowerDiagramResult r, int lloyd_steps=0) {
-    const int n=f.demand.size();
-    const auto& e=f.e;
-    const double total=std::accumulate(f.demand.begin(),f.demand.end(),0.0);
-    for (int step=0;;++step) {
-        std::vector<double> count(n), sx(n), sy(n);
-        double samples=0;
-        for (int y=0; y<e.sat_ny; y+=2) for (int x=0; x<e.sat_nx; x+=2) {
-            if (e.static_grid[y*e.sat_nx+x]) continue;
-            const double px=e.sat_x0+(x+0.5)*e.sat_step, py=e.sat_y0+(y+0.5)*e.sat_step;
-            double best=1e100;
-            int winner=-1;
-            for (int i=0; i<n; ++i) {
-                double dx=(px-r.cx_nm.at(i))/NM, dy=(py-r.cy_nm.at(i))/NM;
-                double d=dx*dx+dy*dy-r.weight_mm2.at(i);
-                if (d<best) { best=d; winner=i; }
-            }
-            ++count.at(winner); sx[winner]+=px; sy[winner]+=py; ++samples;
-        }
-        double l1=0;
-        for (int i=0; i<n; ++i) {
-            double diff=samples*f.demand[i]/total-count[i];
-            l1+=std::abs(diff);
-            if (step==lloyd_steps) continue;
-            r.weight_mm2[i]+=0.35*0.25*diff;
-            if (count[i]) {
-                const auto& p=f.b.parts[f.web.movable_nuclei[i]];
-                const double alpha=step<18 ? 0.60 : 0.45;
-                r.cx_nm[i]=alpha*sx[i]/count[i]+(1-alpha)*p.x0_nm;
-                r.cy_nm[i]=alpha*sy[i]/count[i]+(1-alpha)*p.y0_nm;
-            }
-        }
-        if (step==lloyd_steps) return l1/samples;
-    }
-}
-
-void transport() {
-    for (auto [n,clustered] : {std::pair{2,false}, {5,false}, {7,true}}) {
-        auto f=fixture(n,clustered);
-        auto result=equilibrate_power_diagram_ot(f.b,f.e,f.web,42,12);
-        auto base=equilibrate_power_diagram_ot(f.b,f.e,f.web,42,0);
-        // Same deterministic perturbation on both arms, including coincident sites.
-        std::mt19937 rng(42);
-        std::uniform_real_distribution<double> jitter(-0.15,0.15);
-        for (int i=0; i<n; ++i) {
-            base.cx_nm[i]+=jitter(rng)*NM;
-            base.cy_nm[i]+=jitter(rng)*NM;
-        }
-        const double err=area_error(f,result), initial=area_error(f,base);
-        const double lloyd=area_error(f,base,12);
-        int at=1;
-        while (at<12 && area_error(f,equilibrate_power_diagram_ot(f.b,f.e,f.web,42,at))>=0.01) ++at;
-        std::printf("OT n=%d clustered=%d normalized L1 initial=%.6f%% Lloyd12=%.6f%% OT12=%.6f%% <1%% at=%d\n",
-                    n,int(clustered),initial*100,lloyd*100,err*100,at);
-        check(err<0.01 && err<lloyd,"OT error <1% and below fixed-step Lloyd");
-        check(std::abs(std::accumulate(result.weight_mm2.begin(),result.weight_mm2.end(),0.0))<1e-7,
-              "dual zero-mean gauge");
-        auto repeat=equilibrate_power_diagram_ot(f.b,f.e,f.web,42,12);
-        check(repeat.cx_nm==result.cx_nm && repeat.cy_nm==result.cy_nm &&
-              repeat.weight_mm2==result.weight_mm2,"seed repeatability");
-    }
-    // A vertical bisector can move an entire pixel column in one jump.
-    auto aligned=fixture(2,false);
-    aligned.e=grid(60,48);
-    aligned.b.parts[0].x0_nm=nm(3); aligned.b.parts[2].x0_nm=nm(12);
-    aligned.b.parts[0].y0_nm=aligned.b.parts[2].y0_nm=nm(6);
-    const double quantized=area_error(aligned,equilibrate_power_diagram_ot(aligned.b,aligned.e,aligned.web));
-    std::printf("OT aligned normalized L1 %.6f%%\n",100*quantized);
-    check(quantized<0.01,"aligned sites: split a sampled column");
-    BoardData b;
-    add(b,"U1",5,2,3); add(b,"J1",2,22,3,3,true);
-    net(b,"a",2,4,{{0,0},{1,0}});
-    auto web=peel_circuit_web(b,{});
-    StaticEnv e=grid(10,10);
-    std::fill(e.static_grid.begin(),e.static_grid.end(),1);
-    auto r=equilibrate_power_diagram_ot(b,e,web);
-    check(std::abs(r.cx_nm.at(0)/NM-(0.25*2+1.8*4*22)/(0.25+1.8*4))<1e-9 &&
-          r.weight_mm2.at(0)==0,"blocked grid returns electrical Dirichlet solution");
-    check(equilibrate_power_diagram_ot({},e,{}).cx_nm.empty(),"no movable sites");
+    auto plan = build_pin_relation_plan(b, {});
+    auto r1 = compute_active_halo_targets(b, e, plan, 42);
+    auto r2 = compute_active_halo_targets(b, e, plan, 42);
+    check(r1.cx_nm.size() == 2 && r1.cx_nm == r2.cx_nm && r1.cy_nm == r2.cy_nm, "halo determinism");
+    check(r1.cx_nm[0] < r1.cx_nm[1], "U1 pulled west toward J1, U2 pulled east toward J2");
+    const double sep_mm = std::hypot(r1.cx_nm[1] - r1.cx_nm[0], r1.cy_nm[1] - r1.cy_nm[0]) / NM;
+    check(sep_mm > 3.0, "coincident ICs spread apart by local-reserve halos");
+    check(r1.reserve_mm2[0] > 0.0, "U1 carries local reserve for C1");
+    check(compute_active_halo_targets({}, e, {}, 42).cx_nm.empty(), "empty board halo");
 }
 
 BoardData bus_board() {
     BoardData b;
-    add(b,"U1",8,15,12);
-    add(b,"J1",8,4,12,4,true);
-    for (int i=0; i<8; ++i) {
-        // Reversing a right-edge bus onto the left edge requires 180 degrees.
-        auto& u=b.parts[0].pads[i]; auto& j=b.parts[1].pads[i];
-        u.x0_nm=nm(16.8); j.x0_nm=nm(5.8);
-        u.y0_nm=nm(12+(i-3.5)*0.40); j.y0_nm=nm(12-(i-3.5)*0.40);
-        net(b,"D"+std::to_string(i),2,2,{{0,i},{1,i}});
+    add(b, "U1", 8, 15, 12);
+    add(b, "J1", 8, 4, 12, 4, true);
+    for (int i = 0; i < 8; ++i) {
+        auto& u = b.parts[0].pads[i];
+        auto& j = b.parts[1].pads[i];
+        u.x0_nm = nm(16.8);
+        j.x0_nm = nm(5.8);
+        u.y0_nm = nm(12 + (i - 3.5) * 0.40);
+        j.y0_nm = nm(12 - (i - 3.5) * 0.40);
+        net(b, "D" + std::to_string(i), 2, 2, {{0, i}, {1, i}});
     }
     return b;
 }
 
 void orientation() {
-    auto b=bus_board();
-    const auto web=peel_circuit_web(b,{0});
-    std::vector<Pose> q={{nm(15),nm(12),0},{nm(4),nm(12),0}};
-    std::array<double,4> scores;
-    for (int i=0; i<4; ++i) {
-        q[0].ang_deg=i*90;
-        scores[i]=score_nucleus_dps_pose(b,web,q,{0,1},{},0,q[0]);
+    auto b = bus_board();
+    SolverConfig cfg;
+    cfg.explicit_nuclei = {0};
+    const auto plan = build_pin_relation_plan(b, cfg);
+    std::vector<Pose> q = {{nm(15), nm(12), 0}, {nm(4), nm(12), 0}};
+    std::array<double, 4> scores;
+    for (int i = 0; i < 4; ++i) {
+        q[0].ang_deg = i * 90;
+        scores[i] = score_active_dps_pose(b, plan, q, {0, 1}, {}, 0, q[0]);
     }
     std::printf("DPS 0/90/180/270 scores %.6f %.6f %.6f %.6f\n",
-                scores[0],scores[1],scores[2],scores[3]);
-    check(scores[2]<scores[0] && scores[2]<scores[1] && scores[2]<scores[3],
+                scores[0], scores[1], scores[2], scores[3]);
+    check(scores[2] < scores[0] && scores[2] < scores[1] && scores[2] < scores[3],
           "untwisted orientation faces fixed connector");
-    // A planned peer uses the compact movable-nucleus order, not part IDs.
-    b.parts[1].fixed=false;
-    const auto planned=peel_circuit_web(b,{1,0});
-    const std::vector<std::pair<double,double>> vor={{nm(24),nm(12)},{nm(15),nm(12)}};
-    const auto score=[&](double ang, uint8_t placed){
-        return score_nucleus_dps_pose(b,planned,q,{0,placed},vor,0,{nm(15),nm(12),ang});
+    b.parts[1].fixed = false;
+    cfg.explicit_nuclei = {0, 1};
+    const auto planned = build_pin_relation_plan(b, cfg);
+    // movable_actives is ordered by part_id: {0, 1}
+    const std::vector<std::pair<double, double>> macro = {{nm(15), nm(12)}, {nm(24), nm(12)}};
+    const auto score = [&](double ang, uint8_t placed) {
+        return score_active_dps_pose(b, planned, q, {0, placed}, macro, 0, {nm(15), nm(12), ang});
     };
-    check(score(0,0)<score(180,0) && score(0,1)>score(180,1),"placed pads override planned center");
-    check(score_nucleus_dps_pose(b,planned,q,{0,0},{},0,q[0])==0,"no known targets");
+    check(score(0, 0) < score(180, 0) && score(0, 1) > score(180, 1), "placed pads override planned center");
+    check(score_active_dps_pose(b, planned, q, {0, 0}, {}, 0, q[0]) == 0.0, "no known targets");
 }
 
 void porosity() {
-    auto b=bus_board(); auto e=grid();
-    std::vector<Pose> q={{nm(15),nm(12),0},{nm(4),nm(12),0}};
-    auto a=compute_porosity_field(b,e,q,{1,0});
-    check(a.size()==e.static_grid.size() && *std::min_element(a.begin(),a.end())>=0 &&
-          *std::max_element(a.begin(),a.end())<=1,"flat bounded margin field");
-    const int east=48*e.sat_nx+68, north=39*e.sat_nx+60;
-    check(a[east]>a[east+1] && a[east+1]>0 && a[east+2]==0 && a[north]==0 && a[east-1]==0,
-          "two-cell falloff at populated edge only");
-    q[0].ang_deg=90;
-    a=compute_porosity_field(b,e,q,{1,0});
-    check(a[north]>0 && a[east]==0,"rotated KiCad escape edge");
-    const auto off=compute_porosity_field(b,e,q,{1,1},0);
-    check(std::all_of(off.begin(),off.end(),[](float x){return x==0;}) &&
-          compute_porosity_field(b,e,q,{0,0})==off,"disabled and unplaced");
+    auto b = bus_board();
+    auto e = grid();
+    const auto plan = build_pin_relation_plan(b, {});
+    std::vector<Pose> q = {{nm(15), nm(12), 0}, {nm(4), nm(12), 0}};
+    auto a = compute_signal_porosity_field(b, e, plan, q, {1, 0});
+    check(a.size() == e.static_grid.size() && *std::min_element(a.begin(), a.end()) >= 0 &&
+          *std::max_element(a.begin(), a.end()) <= 1.21f, "flat bounded signal porosity field");
+    const int east = 48 * e.sat_nx + 68, north = 39 * e.sat_nx + 60;
+    check(a[east] > a[east + 1] && a[east + 1] > 0 && a[north] == 0 && a[east - 1] == 0,
+          "falloff at populated signal edge only");
+    q[0].ang_deg = 90;
+    a = compute_signal_porosity_field(b, e, plan, q, {1, 0});
+    check(a[north] > 0 && a[east] == 0, "rotated KiCad escape edge");
+    const auto off = compute_signal_porosity_field(b, e, plan, q, {1, 1}, 0.0);
+    check(std::all_of(off.begin(), off.end(), [](float x) { return x == 0.0f; }) &&
+          compute_signal_porosity_field(b, e, plan, q, {0, 0}) == off, "disabled and unplaced");
+
+    // Verify power pins are exempted from signal porosity!
+    auto plan_pw = plan;
+    for (size_t j = 0; j < b.parts[0].pads.size(); ++j) plan_pw.pin_roles[0][j] = 2; // power_in
+    const auto pw_field = compute_signal_porosity_field(b, e, plan_pw, q, {1, 0});
+    check(std::all_of(pw_field.begin(), pw_field.end(), [](float x) { return x == 0.0f; }),
+          "power pins exempted from signal porosity");
 }
 
-void stress_transport() {
-    std::mt19937 rng(935);
-    std::uniform_real_distribution<double> u(0,1);
-    double worst=0, sum=0;
-    constexpr int trials=64;
-    for (int j=0; j<trials; ++j) {
-        auto f=fixture(2+j%6,false);
-        for (size_t i=0; i<f.demand.size(); ++i) {
-            auto& p=f.b.parts[2*i];
-            const double x=2+36*u(rng), y=2+26*u(rng), s=2+6*u(rng);
-            p.x0_nm=nm(x); p.y0_nm=nm(y);
-            p.court0=rect(x,y,s,s);
-            f.demand[i]=s*s+4;
-        }
-        if (j%3==0) {
-            for (int y=0; y<f.e.sat_ny; ++y)
-                for (int x=74; x<87; ++x) f.e.static_grid[y*f.e.sat_nx+x]=1;
-        }
-        const auto result=equilibrate_power_diagram_ot(f.b,f.e,f.web,j,12);
-        const double err=area_error(f,result);
-        if (err>=0.01) std::printf("OT stress outlier %d: %.6f%%\n",j,100*err);
-        worst=std::max(err,worst); sum+=err;
-    }
-    std::printf("OT stress %d cases: mean L1 %.6f%% max %.6f%%\n",trials,100*sum/trials,100*worst);
-    check(worst<0.01,"OT stress convergence");
-}
-
-template<class F>
-void benchmark(const char* label,int repeats,F f) {
-    using Clock=std::chrono::steady_clock;
-    double sum=f();
+template <class F>
+void benchmark(const char* label, int repeats, F f) {
+    using Clock = std::chrono::steady_clock;
+    double sum = f();
     std::vector<double> ms;
-    for (int batch=0; batch<9; ++batch) {
-        auto t=Clock::now();
-        for (int i=0; i<repeats; ++i) sum+=f();
-        ms.push_back(std::chrono::duration<double,std::milli>(Clock::now()-t).count()/repeats);
+    for (int batch = 0; batch < 9; ++batch) {
+        auto t = Clock::now();
+        for (int i = 0; i < repeats; ++i) sum += f();
+        ms.push_back(std::chrono::duration<double, std::milli>(Clock::now() - t).count() / repeats);
     }
-    std::sort(ms.begin(),ms.end());
-    check(std::isfinite(sum),"finite benchmark output");
-    std::printf("%-24s median %.6f ms/call  (9 batches x %d)\n",label,ms[4],repeats);
+    std::sort(ms.begin(), ms.end());
+    check(std::isfinite(sum), "finite benchmark output");
+    std::printf("%-24s median %.6f ms/call  (9 batches x %d)\n", label, ms[4], repeats);
 }
 
 void timings() {
-    auto f=fixture(7,true);
     BoardData b;
-    for (int i=0; i<7; ++i) add(b,"U"+std::to_string(i),20,5+4*i,10);
-    for (int i=7; i<128; ++i) {
-        add(b,"R"+std::to_string(i),2,1+i%28,1+i%21,1);
-        std::vector<Pin> pins={{i,0},{i%7,i/7}};
-        if (i>7) pins.emplace_back(i-1,1);
-        net(b,"N"+std::to_string(i),2,2,std::move(pins));
+    for (int i = 0; i < 10; ++i) add(b, "U" + std::to_string(i), 20, 5 + 3 * i, 10);
+    for (int i = 10; i < 128; ++i) {
+        add(b, "R" + std::to_string(i), 2, 1 + i % 28, 1 + i % 21, 1);
+        std::vector<Pin> pins = {{i, 0}, {i % 10, i / 10}};
+        if (i > 10) pins.emplace_back(i - 1, 1);
+        net(b, "N" + std::to_string(i), 2, 2, std::move(pins));
     }
     const SolverConfig cfg;
-    const auto bus=bus_board();
-    const auto web=peel_circuit_web(bus,{});
-    const std::vector<Pose> poses={{nm(15),nm(12),180},{nm(4),nm(12),0}};
-    const std::vector<uint8_t> placed={1,1};
-    benchmark("condition 128 parts",200,[&]{ return auto_condition_board(b,cfg).branches.size(); });
-    benchmark("peel 128 parts",200,[&]{ return peel_circuit_web(b,{}).affinity[80][0]; });
-    benchmark("OT 7 sites 160x120",25,[&]{ return equilibrate_power_diagram_ot(f.b,f.e,f.web).weight_mm2[0]; });
-    benchmark("DPS 8 wires 1 pose",2000,[&]{ return score_nucleus_dps_pose(bus,web,poses,placed,{},0,poses[0]); });
-    benchmark("porosity 160x120",500,[&]{ return compute_porosity_field(bus,f.e,poses,placed)[48*160+51]; });
+    const auto e = grid();
+    const auto plan = build_pin_relation_plan(b, cfg);
+    const auto bus = bus_board();
+    const auto bus_plan = build_pin_relation_plan(bus, cfg);
+    const std::vector<Pose> poses = {{nm(15), nm(12), 180}, {nm(4), nm(12), 0}};
+    const std::vector<uint8_t> placed = {1, 1};
+    benchmark("condition 128 parts", 200, [&] { return auto_condition_board(b, cfg).branches.size(); });
+    benchmark("relations 128 parts", 200, [&] { return build_pin_relation_plan(b, cfg).active_edges.size(); });
+    benchmark("halos 10 ICs 160x120", 100, [&] { return compute_active_halo_targets(b, e, plan, 42).cx_nm[0]; });
+    benchmark("DPS 8 wires 1 pose", 2000, [&] { return score_active_dps_pose(bus, bus_plan, poses, placed, {}, 0, poses[0]); });
+    benchmark("porosity 160x120", 500, [&] { return compute_signal_porosity_field(bus, e, bus_plan, poses, placed)[48 * 160 + 51]; });
 }
 } // namespace
 
 int main() {
     conditioning();
     passive_matching();
-    peeling();
-    transport();
+    pin_relations();
+    active_halos();
     orientation();
     porosity();
-    stress_transport();
     timings();
     std::puts("test_prep passed");
 }

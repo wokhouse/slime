@@ -2,10 +2,10 @@
 
 Root directory: `slime/cpp/`
 Shared headers (ABI-stable):
-- `slime_proto.h` — centralized `SL01`/`SLR1`/`PH01`/`PHR1`/`SLT1` magic constants, `SLIME_MAX_FRAME_BYTES`, `SLIME_WIRE_VERSION`, solver DoS bounds, and Physarum constants
-- `slime_types.hpp` — data structures, `is_ground_net()`, and C++ module function signatures
+- `slime_proto.h` — centralized `SL01`/`SL02`/`SLR1`/`PH01`/`PHR1`/`PH02`/`PHR2`/`SLT1` magic constants, `SLIME_MAX_FRAME_BYTES`, `SLIME_WIRE_VERSION`, solver DoS bounds, and Physarum constants
+- `slime_types.hpp` — data structures (`BoardData`, `DecapHint`, `PinRoleHint`, `PinRelationPlan`, `ActiveHaloResult`), `is_ground_net()`, and C++ module function signatures
 - `slime_capi.h` — C ABI (`slime_solve_binary`, `slime_physarum_solve_binary`, `slime_free_buffer`, `slime_version_string`, `slime_has_cuda`) and return-code contract
-- `slime_wire.hpp` — exact little-endian binary wire codec (`SL01` request / `SLR1` response) with pre-allocation bounds checking, mode validation, and EOF validation
+- `slime_wire.hpp` — exact little-endian binary wire codec (`SL01` / `SL02` request / `SLR1` response) with pre-allocation bounds checking, mode validation, and EOF validation; `SL02` appends optional schematic `RelationHints` (`decap_hints`, `pin_role_hints`, `esd_part_ids`) while staying 100% backward-compatible with `SL01`
 - `physarum_cuda.cu` — optional CUDA (`nvcc`, default `CUDA_ARCH=sm_89`) batched 2-layer multi-commodity *Physarum* solver (`PH01` / `PHR1`)
 
 ## Build Targets & Portability
@@ -20,14 +20,14 @@ Shared headers (ABI-stable):
 - Conservative `0.25 mm` SAT grid (`build_static_env`, `build_integral_image`, `query_free_sat`, `stamp_poly_grid`) and exact legality verification (`check_part_legal_exact`, `verify_hard_geometry_cpp`, including `allowed_angles` enforcement and rotated `moving_rules` when `keep_angle_fixed == false`).
 - `FastRouter`: HUM probe (`hum_probe`), flat-array 2-layer octilinear binary-heap A* (`route_branch`, blocking `"rule"`/`"service"` obstacles and diagonal corner-cutting in parity with `slime/detour.py`), and PathFinder-lite negotiated congestion routing (`negotiate_branches`).
 
-### 2. Circuit Conditioning, Web Peeling & Optimal Transport (`slime_prep.cpp`, `test_prep.cpp`)
+### 2. Circuit Conditioning, Typed Pin-Relation IR & Active Halos (`slime_prep.cpp`, `test_prep.cpp`)
 - `auto_condition_board`: rigid hot-loop micro-couples (exact alphabetic ref-prefix classification matching `slime/nets.py`) and prioritized critical branches.
-- `peel_circuit_web`: harmonic absorbing random-walk diffusion assigning `owner1`, `owner2`, `is_bridge`, and concentric shells `0..3`.
-- `equilibrate_power_diagram_ot`: Anderson-accelerated Semi-Discrete Optimal Transport Power Diagram equilibration.
-- `score_nucleus_dps_pose` (DPS cyclic boundary pin-order + airwire crossings, including indirect bus resolution through series passives/bridges) and `compute_porosity_field` (CRISP/CoPR pin-density escape field).
+- `build_pin_relation_plan`: lowers `BoardData` (plus optional `SL02` schematic `DecapHint`/`PinRoleHint`/`esd_part_ids` hints) into typed pin-to-pin relations (`FlyingCap`, `OscTank`, `EsdGuard`, `RcSnubber`, `ResistorLadder`, `HotLoop`, `Decouples`, `PinShunt`, `SeriesInline` with collapsed 1-hop `indirect_links`, `PullBias`), active-device edges (`bus_bundle`/`diff_pair`/`power_stage`/collapsed inline), and per-IC `local_reserve_mm2`.
+- `compute_active_halo_targets`: weighted active-device Laplacian anchored to fixed ports + free-space `O(A^2)` local-reserve circle-halo spreading (replaces Voronoi/OT).
+- `score_active_dps_pose` (DPS cyclic boundary pin-order + 1-hop indirect series links + airwire crossings) and `compute_signal_porosity_field` (signal-only escape field with `1.35×` fine-pitch QFN boost, exempting power, flying-cap, and hot-loop pins).
 
 ### 3. Portfolio & Incremental Solver (`slime_solver.cpp`, `slime_capi.cpp`, `test_solver.cpp`)
-- `solve_single_seed`: Stage 0 prep → Stage 1 OT + `Shell 0` nuclei → Stage 2 concentric `Shell 1..3` SAT growth (Tier-1 local bypass-loop weighting, bbox-pruned two-phase fallback, Euclidean 2-pin polarity flip) → Stage 3 bounded CG-ALNS coupled-cluster rip-up (multi-angle `+90/+180/+270` nucleus rotation, sibling swap, and stall shuffling) → final PathFinder-lite & geometry audit (reusing exact `incumbent` audit without redundant re-audit).
+- `solve_single_seed`: Stage 0 `build_pin_relation_plan` → Stage 1 active halo targets + `Shell 0` IC placement (soft IC-to-IC reserve halo separation + bus-corridor clearance + 2nd-pass IC re-orientation) → Stage 2 signal-only QFN porosity field + relation-priority SAT micro-cell growth (`FlyingCap/HotLoop` → `EsdGuard` → `Decouples` with exact rail-pad distance, outward-GND polarity, and fine-pitch standoff → `RcSnubber/ResistorLadder` motifs → `SeriesInline` → `PullBias`) → Stage 3 bounded CG-ALNS coupled-cluster rip-up with decoupling pull in `harmonic()`/`polish()` and anti-bloat acceptance guard → final PathFinder-lite & geometry audit.
 - `solve_portfolio`: OpenMP parallel multi-seed solve ranked lexicographically by `(!hard_ok, unroutable_count, overlap_cells, detour_band, total_vias, crossings, total_wl_mm, worst_detour_ratio)`.
 - `solve_incremental`: warm-started partial rip-up over `dirty_parts` and rigid-couple closures.
 
