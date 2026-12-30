@@ -388,6 +388,7 @@ def audit_board(
 
         # Ground-plane continuity per copper layer (unpacking MultiPolygons, preserving holes!)
         ground_plane_continuity: dict[str, dict[str, Any]] = {}
+        gnd_merged_by_lid: dict[int, sh.Geometry] = {}
         for lid, lname in cu_layers:
             raw_polys: list[sh.Polygon] = []
             for z in board.Zones():
@@ -402,6 +403,7 @@ def audit_board(
                 raw_polys.extend(_unpack_polygons(geom))
             if raw_polys:
                 merged = sh.unary_union(raw_polys)
+                gnd_merged_by_lid[lid] = merged
                 islands = _unpack_polygons(merged)
                 areas = [p.area for p in islands]
                 total_area = sum(areas)
@@ -426,7 +428,47 @@ def audit_board(
     finally:
         del board
 
+    from slime.nets import is_rf_or_clock_net
+    from slime.physics.return_path import audit_return_paths
+
+    ref_by_idx: dict[int, sh.Geometry] = {}
+    for idx, (lid, _ln) in enumerate(cu_layers):
+        adj = [
+            gnd_merged_by_lid[o_lid]
+            for o_idx, (o_lid, _oln) in enumerate(cu_layers)
+            if o_idx != idx and o_lid in gnd_merged_by_lid
+        ]
+        if adj:
+            ref_by_idx[idx] = sh.unary_union(adj)
+    fast_net_names = {nn for nn in net_seg_widths_lens if is_rf_or_clock_net(nn)}
+    sig_vias_flat = [
+        (nn, xy[0], xy[1])
+        for nn, pts in vias_by_net.items()
+        if not is_ground_net(nn)
+        for xy in pts
+    ]
+    gnd_vias_flat = [xy for nn, pts in vias_by_net.items() if is_ground_net(nn) for xy in pts]
+    return_path_audit = audit_return_paths(
+        tracks_for_oct,
+        sig_vias_flat,
+        ref_by_idx,
+        fast_net_names,
+        return_via_coords=gnd_vias_flat,
+    )
+
     dfm_advisories: list[dict[str, Any]] = []
+    if return_path_audit["split_crossings"]:
+        dfm_advisories.append(
+            {
+                "code": "return_path_split_crossing",
+                "severity": "warning",
+                "value": len(return_path_audit["split_crossings"]),
+                "message": (
+                    f"{len(return_path_audit['split_crossings'])} fast/RF/clock trace segment(s) "
+                    "cross a ground-plane split or void (>0.05 mm)."
+                ),
+            }
+        )
     if copper_layers <= 2 and min_via_drill_mm is not None and min_via_drill_mm <= 0.2001:
         dfm_advisories.append(
             {
@@ -535,6 +577,7 @@ def audit_board(
         "outliers_over_2mm": outliers_over_2mm,
         "power_rails": power_rails,
         "ground_plane_continuity": ground_plane_continuity,
+        "return_path_audit": return_path_audit,
         "dfm": {
             "min_track_width": round(min_routed_track_w, 4) if min_routed_track_w is not None else None,
             "rule_min_track_width": round(rule_min_track_mm, 4) if rule_min_track_mm > 0 else None,

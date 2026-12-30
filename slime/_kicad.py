@@ -108,11 +108,14 @@ def run_kicad_drc(
     all_track_errors: bool = True,
     timeout_s: float = 120.0,
     readonly_verify: bool = False,
+    fast_connectivity_only: bool = False,
 ) -> dict[str, Any]:
     """Run `kicad-cli pcb drc` with isolated config/temp dirs and return parsed JSON.
 
     When `readonly_verify=True` (requires `save_board=False`), hashes `pcb_path` before and
     after invoking `kicad-cli` and raises `RuntimeError` if the board file was modified.
+    When `fast_connectivity_only=True` (requires `save_board=False`), strips non-connectivity
+    rule severities in a temp `.kicad_pro` copy to speed up intermediate pour-repair checks.
     """
     pcb = Path(pcb_path)
     if not pcb.is_file():
@@ -121,6 +124,8 @@ def run_kicad_drc(
         raise ValueError(f"timeout_s must be positive, got {timeout_s!r}")
     if readonly_verify and save_board:
         raise ValueError("readonly_verify=True cannot be combined with save_board=True")
+    if fast_connectivity_only and save_board:
+        raise ValueError("fast_connectivity_only=True cannot be combined with save_board=True")
 
     out = Path(out_json)
     _assert_no_symlink_components(out)
@@ -148,6 +153,27 @@ def run_kicad_drc(
         report_dir.mkdir(mode=0o700)
         tmp_report = report_dir / "drc-report.json"
 
+        target_pcb = pcb
+        if fast_connectivity_only:
+            import shutil
+
+            work_pcb = tmp_path / pcb.name
+            shutil.copy2(pcb, work_pcb)
+            for sfx in (".kicad_pro", ".kicad_dru"):
+                sidecar = pcb.with_suffix(sfx)
+                if sidecar.is_file():
+                    shutil.copy2(sidecar, work_pcb.with_suffix(sfx))
+            pro_file = work_pcb.with_suffix(".kicad_pro")
+            if pro_file.is_file():
+                pro_data = json.loads(pro_file.read_text(encoding="utf-8"))
+                sev = pro_data.setdefault("board", {}).setdefault("design_settings", {}).setdefault("rule_severities", {})
+                for key_s in list(sev.keys()):
+                    if key_s != "unconnected_items":
+                        sev[key_s] = "ignore"
+                sev["unconnected_items"] = "error"
+                pro_file.write_text(json.dumps(pro_data, indent=2), encoding="utf-8")
+            target_pcb = work_pcb
+
         cmd = [
             str(cli),
             "pcb",
@@ -166,7 +192,7 @@ def run_kicad_drc(
             cmd.append("--refill-zones")
         if save_board:
             cmd.append("--save-board")
-        cmd.append(str(pcb))
+        cmd.append(str(target_pcb))
 
         env = dict(os.environ)
         env["KICAD_CONFIG_HOME"] = str(tmp_path)

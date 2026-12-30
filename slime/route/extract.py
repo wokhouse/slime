@@ -652,16 +652,16 @@ def extract_board(
     hole_to_hole_um = max(220, math.ceil(ds.m_HoleToHoleMin / 1000.0 - 1e-9))
     edge_clr_um = max(250, math.ceil(ds.m_CopperEdgeClearance / 1000.0 - 1e-9))
 
-    # Parse optional .kicad_dru custom hole clearance floors respecting actual rule conditions
-    dru_path = pcb_path.with_suffix(".kicad_dru")
-    dru_hole_um = hole_clr_um
-    dru_slot_hole_um = hole_clr_um
-    if dru_path.is_file():
-        dru_hole_um, dru_slot_hole_um = _parse_dru_hole_clearances(
-            dru_path.read_text(encoding="utf-8", errors="replace"),
-            hole_clr_um,
-        )
-    hole_clr_um = max(hole_clr_um, dru_hole_um)
+    # Parse optional .kicad_dru custom rule floors with full S-expr parser
+    from slime.sexpr_io import parse_kicad_dru
+
+    dru = parse_kicad_dru(pcb_path.with_suffix(".kicad_dru"))
+    dru_slot_hole_um = max(hole_clr_um, dru.slot_hole_clearance_um)
+    hole_clr_um = max(hole_clr_um, dru.hole_clearance_um)
+    clearance_um = max(clearance_um, dru.clearance_um)
+    min_track_um = max(min_track_um, dru.track_width_um)
+    hole_to_hole_um = max(hole_to_hole_um, dru.hole_to_hole_um)
+    edge_clr_um = max(edge_clr_um, dru.edge_clearance_um)
 
     if width_um is None:
         base_ladder = [160, 180, 210, 280, 450] if copper_count <= 2 else [120, 210, 300, 450, 700]
@@ -851,14 +851,20 @@ def extract_board(
                         slot_holes.append(drill_poly)
                 holes.append(drill_poly)
 
-            # Exclude vias from solder paste openings (prevents via-in-pad paste wicking)
-            for p_lid in (k.F_Paste, k.B_Paste):
-                if p_lid in lset:
-                    ps = k.SHAPE_POLY_SET()
-                    pd.TransformShapeToPolygon(ps, p_lid, 0, 15_000, k.ERROR_OUTSIDE)
-                    pg = _poly_set_to_shapely(ps)
-                    if not pg.is_empty:
-                        via_exclude_paste.append(pg)
+            # Exclude vias from solder paste openings (prevents via-in-pad paste wicking),
+            # EXCEPT large exposed thermal pads (area >= 2.0 mm^2 on GND/plane nets).
+            is_exposed_thermal = (
+                (nn == "GND" or nn in plane_nets)
+                and any(pg.area >= 2.0 for pg in cu_polys.values())
+            )
+            if not is_exposed_thermal:
+                for p_lid in (k.F_Paste, k.B_Paste):
+                    if p_lid in lset:
+                        ps = k.SHAPE_POLY_SET()
+                        pd.TransformShapeToPolygon(ps, p_lid, 0, 15_000, k.ERROR_OUTSIDE)
+                        pg = _poly_set_to_shapely(ps)
+                        if not pg.is_empty:
+                            via_exclude_paste.append(pg)
 
             pd_clr = pd.GetLocalClearance() or 0
             local_clr = max(clearance_um / 1000.0, fp_clr / NM, pd_clr / NM)

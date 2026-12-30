@@ -1663,6 +1663,25 @@ def route_inmem(
 
     phys_cache: "OrderedDict[str, np.ndarray]" = OrderedDict()
     _PHYS_CACHE_MAX = 8
+    from slime.nets import is_rf_or_clock_net
+    from slime.physics.return_path import build_return_path_cost_bias
+
+    n_rl = len(eb.route_layers)
+    ref_plane_polys: Dict[int, sh.Geometry] = {}
+    if "GND" in eb.pour_nets and "GND" not in eb.plane_nets and not eb.board_poly.is_empty:
+        ref_geom = eb.board_poly.buffer(-max(0.2, eb.edge_clr_um / 1000.0))
+        if not ref_geom.is_empty and eb.holes:
+            ref_geom = ref_geom.difference(sh.union_all([h.buffer(0.15) for h in eb.holes]))
+        if not ref_geom.is_empty:
+            for li in range(n_rl):
+                ref_plane_polys[li] = ref_geom
+    return_bias = (
+        build_return_path_cost_bias(
+            eb.W, eb.H, n_rl, eb.x0_mm, eb.y0_mm, eb.step_um / 1000.0, ref_plane_polys
+        )
+        if ref_plane_polys
+        else None
+    )
 
     def get_phys_cost(net_name: str) -> Optional[np.ndarray]:
         if phys_guide is None or net_name not in phys_guide.net_flow:
@@ -1672,6 +1691,8 @@ def route_inmem(
             phys_cache.move_to_end(net_name)
             return cached
         arr = phys_guide.build_net_cost_bias(eb, net_name)
+        if return_bias is not None and is_rf_or_clock_net(net_name):
+            arr = np.clip(arr * return_bias, 0.5, 2.5).astype(np.float32)
         phys_cache[net_name] = arr
         while len(phys_cache) > _PHYS_CACHE_MAX:
             phys_cache.popitem(last=False)
@@ -2627,6 +2648,23 @@ def route_board(
             auto_step, min_pitch_um = infer_step_and_pitch_from_pcb(pcb_path, default_step_um=DEFAULT_STEP_UM)
             if min_pitch_um > 0 and (min_pitch_um % step_um_eff != 0):
                 step_um_eff = auto_step
+
+        from dataclasses import replace as _dc_replace
+        from slime.physics.ampacity import ipc2221_min_width_mm, load_physics_spec
+
+        phys_spec = load_physics_spec(pcb_path)
+        merged_min_widths = dict(raw_cfg.min_widths_mm)
+        for pnet, pamps in phys_spec.net_currents_a.items():
+            if pnet not in merged_min_widths and pamps > 0.0:
+                w_ipc = ipc2221_min_width_mm(
+                    pamps,
+                    delta_t_c=phys_spec.max_dt_c,
+                    copper_oz=phys_spec.copper_oz,
+                )
+                if w_ipc > 0.0:
+                    merged_min_widths[pnet] = w_ipc
+        if merged_min_widths != dict(raw_cfg.min_widths_mm):
+            raw_cfg = _dc_replace(raw_cfg, min_widths_mm=merged_min_widths)
 
         extra_min_widths = [
             math.ceil(w * 1000.0 - 1e-6)
