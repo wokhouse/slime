@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 from pathlib import Path
 import re
-from typing import List, Optional, Tuple, Union
+from typing import Dict, List, Mapping, Optional, Set, Tuple, Union
 
 
 SExprAtom = str
@@ -177,7 +178,81 @@ class DruRulesSummary:
     hole_to_hole_um: int = 0
     edge_clearance_um: int = 0
     conditional_rules: Tuple[str, ...] = ()
-    netclass_min_widths_um: Tuple[Tuple[str, str, int], ...] = ()
+    netclass_width_rules_um: Tuple[Tuple[str, str, int, int], ...] = ()
+
+    @property
+    def netclass_min_widths_um(self) -> Tuple[Tuple[str, str, int], ...]:
+        """Back-compatible view of `(netclass, layer_scope, min_um)`."""
+        return tuple((nc, ls, mn) for nc, ls, mn, _mx in self.netclass_width_rules_um if mn > 0)
+
+
+def load_kicad_pro_netclasses(pro_path: str | Path) -> Tuple[Dict[str, Dict[str, float]], Dict[str, List[str]], List[Tuple[str, str]]]:
+    """Read `.kicad_pro` `net_settings` once -> `(class_specs_mm, netclass_assignments, netclass_patterns)`.
+
+    `class_specs_mm[class_name]` holds finite positive numeric entries (e.g. `clearance`, `track_width`).
+    """
+    p = Path(pro_path)
+    if not p.is_file():
+        return {}, {}, []
+    try:
+        data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return {}, {}, []
+    ns = data.get("net_settings") if isinstance(data, dict) else None
+    if not isinstance(ns, dict):
+        return {}, {}, []
+    class_specs: Dict[str, Dict[str, float]] = {}
+    for ce in ns.get("classes") or ():
+        if not isinstance(ce, dict) or not isinstance(ce.get("name"), str):
+            continue
+        cname = ce["name"].strip()
+        if not cname:
+            continue
+        spec: Dict[str, float] = {}
+        for field in ("clearance", "track_width", "via_diameter", "via_drill"):
+            val = ce.get(field)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+                spec[field] = float(val)
+        class_specs[cname] = spec
+    assignments: Dict[str, List[str]] = {}
+    raw_assign = ns.get("netclass_assignments")
+    if isinstance(raw_assign, dict):
+        for nn, cls_vals in raw_assign.items():
+            if isinstance(nn, str) and isinstance(cls_vals, list):
+                cleaned = [str(c).strip() for c in cls_vals if isinstance(c, str) and c.strip()]
+                if cleaned:
+                    assignments[nn] = cleaned
+    patterns: List[Tuple[str, str]] = []
+    raw_pats = ns.get("netclass_patterns")
+    if isinstance(raw_pats, list):
+        for pe in raw_pats:
+            if not isinstance(pe, dict):
+                continue
+            ps, cn = pe.get("pattern"), pe.get("netclass")
+            if isinstance(ps, str) and ps and isinstance(cn, str) and cn.strip():
+                patterns.append((ps, cn.strip()))
+    return class_specs, assignments, patterns
+
+
+def resolve_scoped_layer_width_bounds(
+    dru: DruRulesSummary,
+    net_classes: Mapping[str, Set[str]],
+) -> Dict[Tuple[str, bool], Tuple[int, int]]:
+    """Map `(net_name, is_inner_layer)` -> `(min_um, max_um)` from layer-scoped `.kicad_dru` netclass rules."""
+    bounds: Dict[Tuple[str, bool], Tuple[int, int]] = {}
+    for nc_nm, lscope, min_um, max_um in dru.netclass_width_rules_um:
+        ls_low = lscope.lower()
+        if ls_low not in ("inner", "outer") or (min_um <= 0 and max_um <= 0):
+            continue
+        is_inner = ls_low == "inner"
+        for nn, cset in net_classes.items():
+            if nc_nm not in cset:
+                continue
+            cur_min, cur_max = bounds.get((nn, is_inner), (0, 0))
+            next_min = max(cur_min, min_um) if min_um > 0 else cur_min
+            next_max = (min(cur_max, max_um) if cur_max > 0 else max_um) if max_um > 0 else cur_max
+            bounds[(nn, is_inner)] = (next_min, next_max)
+    return bounds
 
 
 def parse_kicad_dru(dru_path: str | Path) -> DruRulesSummary:
@@ -195,7 +270,7 @@ def parse_kicad_dru(dru_path: str | Path) -> DruRulesSummary:
     h2h = 0
     edge_clr = 0
     cond_names: List[str] = []
-    nc_min_widths: List[Tuple[str, str, int]] = []
+    nc_width_rules: List[Tuple[str, str, int, int]] = []
 
     for node in forest:
         if not isinstance(node, list) or not node or node[0] != "rule":
@@ -204,7 +279,7 @@ def parse_kicad_dru(dru_path: str | Path) -> DruRulesSummary:
         severity = "error"
         cond_str = ""
         layer_scope = ""
-        constraints: List[Tuple[str, Optional[int]]] = []
+        constraints: List[Tuple[str, Optional[int], Optional[int]]] = []
         for sub in node[1:]:
             if not isinstance(sub, list) or not sub:
                 continue
@@ -218,17 +293,24 @@ def parse_kicad_dru(dru_path: str | Path) -> DruRulesSummary:
             elif head == "constraint" and len(sub) >= 2:
                 ctype = str(sub[1])
                 min_um: Optional[int] = None
+                max_um: Optional[int] = None
                 for arg in sub[2:]:
-                    if isinstance(arg, list) and arg and str(arg[0]) == "min" and len(arg) >= 2:
-                        min_um = parse_length_um(str(arg[1]))
-                constraints.append((ctype, min_um))
+                    if isinstance(arg, list) and len(arg) >= 2:
+                        if str(arg[0]) == "min":
+                            min_um = parse_length_um(str(arg[1]))
+                        elif str(arg[0]) == "max":
+                            max_um = parse_length_um(str(arg[1]))
+                constraints.append((ctype, min_um, max_um))
         if severity == "ignore":
             continue
         if cond_str:
             cond_names.append(rule_name or cond_str)
         is_slot_cond = "slot" in cond_str.lower() or "oval" in cond_str.lower() or "slot" in rule_name.lower()
         nc_match = re.match(r"^\s*A\.NetClass\s*==\s*['\"]([^'\"]+)['\"]\s*$", cond_str)
-        for ctype, min_um in constraints:
+        for ctype, min_um, max_um in constraints:
+            if ctype == "track_width" and nc_match and (min_um is not None or max_um is not None):
+                nc_width_rules.append((nc_match.group(1), layer_scope, min_um or 0, max_um or 0))
+                continue
             if min_um is None:
                 continue
             if ctype in ("hole_clearance", "physical_hole_clearance"):
@@ -240,11 +322,8 @@ def parse_kicad_dru(dru_path: str | Path) -> DruRulesSummary:
                     slot_clr = max(slot_clr, min_um)
             elif ctype == "clearance" and not cond_str:
                 clr = max(clr, min_um)
-            elif ctype == "track_width":
-                if not cond_str:
-                    trk = max(trk, min_um)
-                elif nc_match:
-                    nc_min_widths.append((nc_match.group(1), layer_scope, min_um))
+            elif ctype == "track_width" and not cond_str:
+                trk = max(trk, min_um)
             elif ctype == "via_diameter" and not cond_str:
                 via_od = max(via_od, min_um)
             elif ctype == "via_drill" and not cond_str:
@@ -264,7 +343,7 @@ def parse_kicad_dru(dru_path: str | Path) -> DruRulesSummary:
         hole_to_hole_um=h2h,
         edge_clearance_um=edge_clr,
         conditional_rules=tuple(cond_names),
-        netclass_min_widths_um=tuple(nc_min_widths),
+        netclass_width_rules_um=tuple(nc_width_rules),
     )
 
 

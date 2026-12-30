@@ -8,7 +8,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple, TypeVar
 import shapely as sh
 
 from slime.config import DEFAULT_MARGINS
-from slime.route.extract import ExtractedBoard
+from slime.route.extract import ExtractedBoard, effective_via_clearance_mm
 
 TrackSeg = Tuple[str, int, float, Tuple[float, float], Tuple[float, float]]
 ViaPt = Tuple[str, float, float]
@@ -90,8 +90,7 @@ def widen_tracks_continuous(
         for net, g_li, geom in extra_cu_geoms:
             if g_li == li and geom is not None and not geom.is_empty:
                 items.append((net, geom, 0.0, clr, None))
-        v_drill_r = eb.via_drill_um / 2000.0
-        v_clr_eff = max(clr, hclr + v_drill_r - vrad)
+        v_clr_eff = effective_via_clearance_mm(eb, clr_mm=clr, hole_clr_mm=hclr)
         for net, vx, vy in vias:
             items.append((net, sh.Point(vx, vy), vrad, v_clr_eff, None))
         for net, vx, vy in extra_vias:
@@ -99,7 +98,7 @@ def widen_tracks_continuous(
         for net, vx, vy, v_od, v_drill, v_lays in extra_via_specs:
             if v_lays is None or li in v_lays:
                 vr_i = max(vrad, 0.5 * v_od)
-                vclr_i = max(clr, hclr + 0.5 * v_drill - vr_i)
+                vclr_i = effective_via_clearance_mm(eb, 2.0 * vr_i, v_drill, clr_mm=clr, hole_clr_mm=hclr)
                 items.append((net, sh.Point(vx, vy), vr_i, vclr_i, None))
         for pinfo in eb.pads.values():
             if li in pinfo.cu_polys:

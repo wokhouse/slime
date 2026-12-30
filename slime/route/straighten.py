@@ -10,7 +10,7 @@ import shapely as sh
 
 from slime.config import DEFAULT_MARGINS
 from slime.nets import is_ground_net
-from slime.route.extract import ExtractedBoard
+from slime.route.extract import ExtractedBoard, effective_via_clearance_mm
 
 
 TrackSeg = Tuple[str, int, float, Tuple[float, float], Tuple[float, float]]
@@ -95,8 +95,7 @@ def enforce_octilinear_tracks(
     hole_clr_mm = max(eb.hole_clr_um, eb.clearance_um) / 1000.0
     edge_clr_mm = eb.edge_clr_um / 1000.0
     via_r_mm = eb.via_od_um / 2000.0
-    via_drill_r_mm = eb.via_drill_um / 2000.0
-    via_eff_clr_mm = max(clr_mm, hole_clr_mm + via_drill_r_mm - via_r_mm)
+    via_eff_clr_mm = effective_via_clearance_mm(eb, clr_mm=clr_mm, hole_clr_mm=hole_clr_mm)
 
     # Per-layer spatial obstacle list: (owner_net_or_empty, required_clr_mm, half_width_mm, geom)
     obs_by_layer: Dict[int, List[Tuple[str, float, float, sh.Geometry]]] = {li: [] for li in range(n_layers)}
@@ -300,8 +299,7 @@ def straighten_octilinear_chains(
                     max_pad_clr_by_lay[li] = p_clr
 
     pad_trees = {li: sh.STRtree([g for _, _, g in lst]) if lst else None for li, lst in pads_by_lay.items()}
-    via_drill_r_mm = eb.via_drill_um / 2000.0
-    via_eff_r_mm = max(via_r_mm, via_drill_r_mm + max(0.0, hole_clr_mm - clr_mm))
+    via_eff_r_mm = via_r_mm + max(0.0, effective_via_clearance_mm(eb, clr_mm=clr_mm, hole_clr_mm=hole_clr_mm) - clr_mm)
     via_geoms = [
         (nn, sh.Point(vx, vy).buffer(via_eff_r_mm, quad_segs=8), _pt_key((vx, vy)))
         for nn, vx, vy in vias
@@ -310,8 +308,8 @@ def straighten_octilinear_chains(
         via_geoms.append((nn, sh.Point(vx, vy).buffer(via_eff_r_mm, quad_segs=8), _pt_key((vx, vy))))
     for nn, vx, vy, v_od, v_drill, _v_lays in extra_via_specs:
         vr_i = max(via_r_mm, 0.5 * v_od)
-        vd_r = max(via_drill_r_mm, 0.5 * (v_drill or 0.0))
-        veff_i = max(vr_i, vd_r + max(0.0, hole_clr_mm - clr_mm))
+        v_eff_clr_i = effective_via_clearance_mm(eb, 2.0 * vr_i, v_drill, clr_mm=clr_mm, hole_clr_mm=hole_clr_mm)
+        veff_i = vr_i + max(0.0, v_eff_clr_i - clr_mm)
         via_geoms.append((nn, sh.Point(vx, vy).buffer(veff_i, quad_segs=8), _pt_key((vx, vy))))
     via_tree = sh.STRtree([g for _, g, _ in via_geoms]) if via_geoms else None
     via_pts_by_net: Dict[str, Set[Tuple[int, int]]] = defaultdict(set)

@@ -4,7 +4,6 @@ from __future__ import annotations
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 import fnmatch
-import json
 import logging
 import math
 from pathlib import Path
@@ -28,6 +27,34 @@ from slime.route.config import DEFAULT_MAX_GRID_CELLS
 log = logging.getLogger(__name__)
 
 _INT16_MAX = 32767
+_MAX_NETCLASS_CLR_BUMP_UM = 60
+
+
+def effective_via_clearance_um(
+    eb: ExtractedBoard,
+    via_od_um: Optional[int] = None,
+    via_drill_um: Optional[int] = None,
+) -> int:
+    """Single source of truth for via-to-copper clearance accounting for KiCad hole_clearance."""
+    od = eb.via_od_um if via_od_um is None else via_od_um
+    drl = eb.via_drill_um if via_drill_um is None else via_drill_um
+    return max(eb.clearance_um, eb.hole_clr_um - (od - drl) // 2)
+
+
+def effective_via_clearance_mm(
+    eb: ExtractedBoard,
+    via_od_mm: Optional[float] = None,
+    via_drill_mm: Optional[float] = None,
+    *,
+    clr_mm: Optional[float] = None,
+    hole_clr_mm: Optional[float] = None,
+) -> float:
+    """Float-mm counterpart of `effective_via_clearance_um` for Shapely geometry checks."""
+    clr = (eb.clearance_um / 1000.0) if clr_mm is None else clr_mm
+    hclr = (eb.hole_clr_um / 1000.0) if hole_clr_mm is None else hole_clr_mm
+    vrad = (eb.via_od_um / 2000.0) if via_od_mm is None else (0.5 * via_od_mm)
+    drad = (eb.via_drill_um / 2000.0) if via_drill_mm is None else (0.5 * via_drill_mm)
+    return max(clr, hclr + drad - vrad)
 _DRU_HOLE_CLR_RE = re.compile(r"hole_clearance\s*\(\s*min\s+([0-9]+(?:\.[0-9]+)?)\s*(mm|um)\b", re.IGNORECASE)
 _DRU_SLOT_OR_INNER_RE = re.compile(r"\b(?:slot|oval|inner)\b|in\d+\.cu", re.IGNORECASE)
 
@@ -685,34 +712,29 @@ def extract_board(
 
     # Honor slightly stricter active netclass clearances (e.g. POWER 0.28 mm vs Default 0.25 mm)
     # when the class actually carries nets on this board, without letting HV mains classes blow up the grid.
-    pro_early = pcb_path.with_suffix(".kicad_pro")
-    if pro_early.is_file():
-        try:
-            _pro_d = json.loads(pro_early.read_text(encoding="utf-8", errors="replace"))
-            _ns = _pro_d.get("net_settings") if isinstance(_pro_d, dict) else None
-            _classes = _ns.get("classes") if isinstance(_ns, dict) else None
-            if isinstance(_classes, list):
-                _cls_clr: Dict[str, int] = {}
-                for _ce in _classes:
-                    if isinstance(_ce, dict) and isinstance(_ce.get("name"), str) and _ce.get("clearance") is not None:
-                        _cls_clr[_ce["name"].strip()] = math.ceil(float(_ce["clearance"]) * 1000.0 - 1e-9)
-                _used_cls: Set[str] = set()
-                _ni_early = b.GetNetInfo() if hasattr(b, "GetNetInfo") else None
-                if _ni_early is not None and hasattr(_ni_early, "NetsByName"):
-                    for _rn, _no in _ni_early.NetsByName().items():
-                        if str(_rn) and _no is not None and hasattr(_no, "GetNetClassName"):
-                            _used_cls.update(_parse_kicad_netclass_tokens(_no.GetNetClassName()))
-                _base_clr = clearance_um
-                for _cn in _used_cls:
-                    _cv = _cls_clr.get(_cn, 0)
-                    if _cv > clearance_um and (_cv - _base_clr) <= 60:
-                        clearance_um = _cv
-        except (OSError, json.JSONDecodeError, ValueError, TypeError):
-            pass
+    from slime.sexpr_io import load_kicad_pro_netclasses, parse_kicad_dru
+
+    pro_class_specs, pro_nc_assign, pro_nc_pats = load_kicad_pro_netclasses(pcb_path.with_suffix(".kicad_pro"))
+    if pro_class_specs:
+        _used_cls: Set[str] = set()
+        _ni_early = b.GetNetInfo() if hasattr(b, "GetNetInfo") else None
+        if _ni_early is not None and hasattr(_ni_early, "NetsByName"):
+            for _rn, _no in _ni_early.NetsByName().items():
+                if str(_rn) and _no is not None and hasattr(_no, "GetNetClassName"):
+                    _used_cls.update(_parse_kicad_netclass_tokens(_no.GetNetClassName()))
+        for _cls_vals in pro_nc_assign.values():
+            _used_cls.update(_cls_vals)
+        for _ps, _cn in pro_nc_pats:
+            _used_cls.add(_cn)
+        _base_clr = clearance_um
+        for _cn in _used_cls:
+            _clr_mm = pro_class_specs.get(_cn, {}).get("clearance")
+            if _clr_mm is not None:
+                _cv = math.ceil(_clr_mm * 1000.0 - 1e-9)
+                if _cv > clearance_um and (_cv - _base_clr) <= _MAX_NETCLASS_CLR_BUMP_UM:
+                    clearance_um = _cv
 
     # Parse optional .kicad_dru custom rule floors with full S-expr parser
-    from slime.sexpr_io import parse_kicad_dru
-
     dru = parse_kicad_dru(pcb_path.with_suffix(".kicad_dru"))
     dru_slot_hole_um = max(hole_clr_um, dru.slot_hole_clearance_um)
     hole_clr_um = max(hole_clr_um, dru.hole_clearance_um)
@@ -979,36 +1001,17 @@ def extract_board(
             nn = pd.GetNetname()
             if nn in net_ids and nn not in net_classes and hasattr(pd, "GetNetClassName"):
                 net_classes[nn] = _parse_kicad_netclass_tokens(pd.GetNetClassName())
-    pro_path = pcb_path.with_suffix(".kicad_pro")
-    if pro_path.is_file():
-        try:
-            pro_data = json.loads(pro_path.read_text(encoding="utf-8", errors="replace"))
-        except (OSError, json.JSONDecodeError):
-            pro_data = {}
-        net_settings = pro_data.get("net_settings") if isinstance(pro_data, dict) else None
-        if isinstance(net_settings, dict):
-            nc_assign = net_settings.get("netclass_assignments")
-            if isinstance(nc_assign, dict):
-                for nn, cls_vals in nc_assign.items():
-                    if nn in net_ids and isinstance(cls_vals, list):
-                        explicit_c = {str(c).strip() for c in cls_vals if isinstance(c, str) and c.strip()}
-                        if explicit_c:
-                            cur = net_classes.get(nn, set())
-                            merged_c = (cur - {"Default"}) | explicit_c
-                            net_classes[nn] = merged_c or {"Default"}
-            nc_pats = net_settings.get("netclass_patterns")
-            if isinstance(nc_pats, list):
-                for pat_entry in nc_pats:
-                    if not isinstance(pat_entry, dict):
-                        continue
-                    pat_str = pat_entry.get("pattern")
-                    cls_nm = pat_entry.get("netclass")
-                    if isinstance(pat_str, str) and pat_str and isinstance(cls_nm, str) and cls_nm.strip():
-                        for nn in net_ids:
-                            if fnmatch.fnmatchcase(nn, pat_str):
-                                cur = net_classes.get(nn, set())
-                                merged_c = (cur - {"Default"}) | {cls_nm.strip()}
-                                net_classes[nn] = merged_c or {"Default"}
+    for nn, cls_vals in pro_nc_assign.items():
+        if nn in net_ids:
+            cur = net_classes.get(nn, set())
+            merged_c = (cur - {"Default"}) | set(cls_vals)
+            net_classes[nn] = merged_c or {"Default"}
+    for pat_str, cls_nm in pro_nc_pats:
+        for nn in net_ids:
+            if fnmatch.fnmatchcase(nn, pat_str):
+                cur = net_classes.get(nn, set())
+                merged_c = (cur - {"Default"}) | {cls_nm}
+                net_classes[nn] = merged_c or {"Default"}
     for nn in net_ids:
         net_classes.setdefault(nn, {"Default"})
 

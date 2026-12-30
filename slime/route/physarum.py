@@ -541,6 +541,29 @@ def _validate_ph_dims(
         )
 
 
+def _coarsen_physarum_pitch(
+    bx0: float,
+    by0: float,
+    bx1: float,
+    by1: float,
+    pitch_mm: float,
+    n_layers: int,
+    K: int,
+) -> Tuple[float, int, int]:
+    """Scale `pitch_mm` upward cleanly until grid dims and `K * n_layers * nx * ny` fit wire/GPU bounds."""
+    nx = max(6, int(math.ceil((bx1 - bx0) / pitch_mm)))
+    ny = max(6, int(math.ceil((by1 - by0) / pitch_mm)))
+    while (
+        (K > 0 and K * n_layers * ny * nx > MAX_PHYSARUM_ELEMENTS)
+        or nx > PHYSARUM.max_grid_dim
+        or ny > PHYSARUM.max_grid_dim
+    ):
+        pitch_mm *= 1.25
+        nx = max(6, int(math.ceil((bx1 - bx0) / pitch_mm)))
+        ny = max(6, int(math.ceil((by1 - by0) / pitch_mm)))
+    return pitch_mm, nx, ny
+
+
 def _validate_ph_scalars(
     pitch_mm: float,
     n_iters: int,
@@ -835,17 +858,8 @@ def solve_physarum_2layer(
     net_names = sorted(k for k, v in currents.items() if len(v) >= 2)
     K = len(net_names)
     bx0, by0, bx1, by1 = eb.board_poly.bounds
-    nx = max(6, int(math.ceil((bx1 - bx0) / pitch_mm)))
-    ny = max(6, int(math.ceil((by1 - by0) / pitch_mm)))
     n_layers = 2
-    while (
-        (K > 0 and K * n_layers * ny * nx > MAX_PHYSARUM_ELEMENTS)
-        or nx > PHYSARUM.max_grid_dim
-        or ny > PHYSARUM.max_grid_dim
-    ):
-        pitch_mm *= 1.25
-        nx = max(6, int(math.ceil((bx1 - bx0) / pitch_mm)))
-        ny = max(6, int(math.ceil((by1 - by0) / pitch_mm)))
+    pitch_mm, nx, ny = _coarsen_physarum_pitch(bx0, by0, bx1, by1, pitch_mm, n_layers, K)
     _validate_ph_dims(nx, ny, n_layers, K, require_commodities=False)
     xs = bx0 + (np.arange(nx) + 0.5) * pitch_mm
     ys = by0 + (np.arange(ny) + 0.5) * pitch_mm
@@ -1967,16 +1981,7 @@ def solve_physarum_nlayer(
     net_names = sorted(k for k, v in currents.items() if len(v) >= 2)
     K = len(net_names)
     bx0, by0, bx1, by1 = eb.board_poly.bounds
-    nx = max(6, int(math.ceil((bx1 - bx0) / pitch_mm)))
-    ny = max(6, int(math.ceil((by1 - by0) / pitch_mm)))
-    while (
-        (K > 0 and K * n_layers * ny * nx > MAX_PHYSARUM_ELEMENTS)
-        or nx > PHYSARUM.max_grid_dim
-        or ny > PHYSARUM.max_grid_dim
-    ):
-        pitch_mm *= 1.25
-        nx = max(6, int(math.ceil((bx1 - bx0) / pitch_mm)))
-        ny = max(6, int(math.ceil((by1 - by0) / pitch_mm)))
+    pitch_mm, nx, ny = _coarsen_physarum_pitch(bx0, by0, bx1, by1, pitch_mm, n_layers, K)
     _validate_ph2_dims(nx, ny, n_layers, K, len(vs_list), require_commodities=False)
     _validate_ph2_specs(ls_list, vs_list, n_layers, pitch_mm, n_iters, gamma, dt, plane_cut_alpha)
 

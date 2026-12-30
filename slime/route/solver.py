@@ -171,24 +171,18 @@ def auto_configure_board(eb: ExtractedBoard, cfg: RouteConfig) -> RouteConfig:
     added_targets = False
     # Seed target widths from .kicad_pro netclass track_width for non-Default classes (e.g. POWER 0.5-0.8 mm).
     # Only sets target_widths_mm (for continuous open-space widening), never hard min_widths_mm at tight escapes.
+    from slime.sexpr_io import load_kicad_pro_netclasses
+
     pro_nc_widths: Dict[str, float] = {}
     pro_path = eb.pcb_path.with_suffix(".kicad_pro") if getattr(eb, "pcb_path", None) else None
-    if pro_path is not None and pro_path.is_file():
-        try:
-            _pro_d = json.loads(pro_path.read_text(encoding="utf-8", errors="replace"))
-            _classes = ((_pro_d.get("net_settings") or {}).get("classes") or []) if isinstance(_pro_d, dict) else []
-            for _ce in _classes:
-                if (
-                    isinstance(_ce, dict)
-                    and isinstance(_ce.get("name"), str)
-                    and _ce["name"].strip() not in ("", "Default")
-                    and _ce.get("track_width") is not None
-                ):
-                    tw_mm = float(_ce["track_width"])
-                    if math.isfinite(tw_mm) and tw_mm > min_w_mm:
-                        pro_nc_widths[_ce["name"].strip()] = round(tw_mm, 3)
-        except (OSError, json.JSONDecodeError, ValueError, TypeError):
-            pass
+    if pro_path is not None:
+        cls_specs, _, _ = load_kicad_pro_netclasses(pro_path)
+        for cname, cspec in cls_specs.items():
+            if cname == "Default":
+                continue
+            tw_mm = cspec.get("track_width", 0.0)
+            if math.isfinite(tw_mm) and tw_mm > min_w_mm:
+                pro_nc_widths[cname] = round(tw_mm, 3)
 
     net_classes_map = getattr(eb, "net_classes", None) or {}
     for nn, pks in eb.net_pads.items():
@@ -2031,10 +2025,11 @@ def route_inmem(
         )
     multi_via_active = bool(route_via_types and len(route_via_types) > 1)
 
-    via_clr_um = max(eb.clearance_um, eb.hole_clr_um - (eb.via_od_um - eb.via_drill_um) // 2)
+    from slime.route.extract import effective_via_clearance_um
+
     with KernelHandle(
         eb.W, eb.H, L, eb.step_um, eb.clearance_um, eb.width_um,
-        eb.via_od_um, via_clr_um, eb.static,
+        eb.via_od_um, effective_via_clearance_um(eb), eb.static,
         via_drill_um=eb.via_drill_um, hole_to_hole_um=eb.hole_to_hole_um,
         via_types=route_via_types,
     ) as kh:

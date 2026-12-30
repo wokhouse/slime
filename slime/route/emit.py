@@ -202,21 +202,16 @@ def emit_and_refill_kicad(
 
     net_by_name = _nets_by_name(b)
 
-    # Apply layer-scoped .kicad_dru netclass track_width constraints (e.g. outer 0.18 mm / inner 0.102 mm)
-    scoped_layer_widths: Dict[Tuple[str, bool], float] = {}
+    # Apply layer-scoped .kicad_dru netclass track_width bounds (clamping min & max without shrinking wider power nets)
+    scoped_layer_bounds: Dict[Tuple[str, bool], Tuple[int, int]] = {}
     dru_path = eb.pcb_path.with_suffix(".kicad_dru") if getattr(eb, "pcb_path", None) else None
     if dru_path is not None and dru_path.is_file():
-        from slime.sexpr_io import parse_kicad_dru
-        _dru = parse_kicad_dru(dru_path)
-        _nc_map = getattr(eb, "net_classes", None) or {}
-        for _nc_nm, _lscope, _min_um in _dru.netclass_min_widths_um:
-            ls_low = _lscope.lower()
-            if _min_um <= 0 or ls_low not in ("inner", "outer"):
-                continue
-            is_inner = (ls_low == "inner")
-            for _nn, _cset in _nc_map.items():
-                if _nc_nm in _cset:
-                    scoped_layer_widths[(_nn, is_inner)] = _min_um / 1000.0
+        from slime.sexpr_io import parse_kicad_dru, resolve_scoped_layer_width_bounds
+
+        scoped_layer_bounds = resolve_scoped_layer_width_bounds(
+            parse_kicad_dru(dru_path),
+            getattr(eb, "net_classes", None) or {},
+        )
 
     emitted_tracks = 0
     for net, lay_idx, w_mm, u, v in tracks:
@@ -224,12 +219,15 @@ def emit_and_refill_kicad(
             continue
         if net and net not in net_by_name:
             raise ValueError(f"Cannot emit track on unknown board net {net!r}")
-        if scoped_layer_widths:
-            ln_s = eb.route_layers[lay_idx]
-            is_in = ln_s.startswith("In")
-            sw = scoped_layer_widths.get((net, is_in))
-            if sw is not None:
-                w_mm = sw
+        if scoped_layer_bounds:
+            is_in = eb.route_layers[lay_idx].startswith("In")
+            bounds_um = scoped_layer_bounds.get((net, is_in))
+            if bounds_um is not None:
+                lo_um, hi_um = bounds_um
+                if lo_um > 0:
+                    w_mm = max(w_mm, lo_um / 1000.0)
+                if hi_um > 0:
+                    w_mm = min(w_mm, hi_um / 1000.0)
         seg = k.PCB_TRACK(b)
         seg.SetStart(k.VECTOR2I(round(u[0] * NM), round(u[1] * NM)))
         seg.SetEnd(k.VECTOR2I(round(v[0] * NM), round(v[1] * NM)))
@@ -453,6 +451,10 @@ def place_local_gnd_return_vias(
     return added
 
 
+_DEFAULT_MAX_STITCH_2L = 160
+_DEFAULT_MAX_STITCH_MULTI = 180
+
+
 def place_gnd_stitching_vias(
     eb: ExtractedBoard,
     kh: KernelHandle,
@@ -480,7 +482,7 @@ def place_gnd_stitching_vias(
         pour_poly = None
     avail = kh.available(gnd_net_id, kh.K).reshape(eb.H, eb.W)
     step_mm = eb.step_um / 1000.0
-    max_stitch = 160 if len(eb.route_layers) <= 2 else 180
+    max_stitch = _DEFAULT_MAX_STITCH_2L if len(eb.route_layers) <= 2 else _DEFAULT_MAX_STITCH_MULTI
     pour_area_mm2 = float(pour_poly.area) if pour_poly is not None else float(eb.board_poly.area)
     if pour_area_mm2 > 0 and (pour_area_mm2 / max(0.25, pitch_mm * pitch_mm)) > max_stitch:
         pitch_mm = max(pitch_mm, math.sqrt(pour_area_mm2 / max_stitch))

@@ -84,6 +84,23 @@ class TestBenchFixes(unittest.TestCase):
             s.netclass_min_widths_um,
             (("55Ohm-se_ADDR", "outer", 180), ("55Ohm-se_ADDR", "inner", 102)),
         )
+        from slime.sexpr_io import resolve_scoped_layer_width_bounds
+        bounds = resolve_scoped_layer_width_bounds(s, {"/WE": {"55Ohm-se_ADDR"}})
+        self.assertEqual(bounds[("/WE", False)], (180, 180))
+        self.assertEqual(bounds[("/WE", True)], (102, 102))
+
+    def test_resolve_scoped_layer_width_bounds_min_only_does_not_cap_max(self) -> None:
+        from slime.sexpr_io import DruRulesSummary, resolve_scoped_layer_width_bounds
+        dru = DruRulesSummary(netclass_width_rules_um=(("PWR", "outer", 250, 0),))
+        bounds = resolve_scoped_layer_width_bounds(dru, {"VBUS": {"PWR"}})
+        self.assertEqual(bounds[("VBUS", False)], (250, 0))
+
+    def test_effective_via_clearance_single_source_parity(self) -> None:
+        from slime.route.extract import effective_via_clearance_mm, effective_via_clearance_um
+        with tempfile.TemporaryDirectory() as td:
+            eb = _make_eb(Path(td), clearance_um=125, hole_clr_um=250, via_od_um=400, via_drill_um=200)
+            self.assertEqual(effective_via_clearance_um(eb), 150)
+            self.assertAlmostEqual(effective_via_clearance_mm(eb), 0.150, places=6)
 
     def test_auto_configure_widens_poured_and_split_plane_power_skips_ctrl(self) -> None:
         with tempfile.TemporaryDirectory() as td:
