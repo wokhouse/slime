@@ -868,6 +868,123 @@ def _connect_direct_pad_stubs(
     return segs
 
 
+def _trim_seg_end(u: Tuple[float, float], v: Tuple[float, float], trim_mm: float, at_end: bool) -> Optional[Tuple[Tuple[float, float], Tuple[float, float]]]:
+    dl = math.hypot(v[0] - u[0], v[1] - u[1])
+    if dl <= trim_mm + 0.05:
+        return None
+    f = trim_mm / dl
+    if at_end:
+        return (u, (round(v[0] - f * (v[0] - u[0]), 6), round(v[1] - f * (v[1] - u[1]), 6)))
+    return ((round(u[0] + f * (v[0] - u[0]), 6), round(u[1] + f * (v[1] - u[1]), 6)), v)
+
+
+def _trim_mid_for_hybrid_stamp(
+    mid_tracks: Sequence[TrackSeg],
+    p_tip: Tuple[float, float],
+    n_tip: Tuple[float, float],
+    trim_mm: float = 0.45,
+) -> List[TrackSeg]:
+    """Shorten segments touching `(p_tip, n_tip)` before stamping into `static_mid` so hybrid leg arrival isn't blocked."""
+    out: List[TrackSeg] = []
+    tips = (p_tip, n_tip)
+    for nn, li, w, u, v in mid_tracks:
+        tu, tv = u, v
+        for tp in tips:
+            if math.hypot(tu[0] - tp[0], tu[1] - tp[1]) < 0.05:
+                r = _trim_seg_end(tu, tv, trim_mm, at_end=False)
+                if r is None:
+                    tu = tv
+                    break
+                tu, tv = r
+            if math.hypot(tv[0] - tp[0], tv[1] - tp[1]) < 0.05:
+                r = _trim_seg_end(tu, tv, trim_mm, at_end=True)
+                if r is None:
+                    tu = tv
+                    break
+                tu, tv = r
+        if math.hypot(tv[0] - tu[0], tv[1] - tu[1]) > 0.02:
+            out.append((nn, li, w, tu, tv))
+    return out
+
+
+def _build_capsule_masks(
+    eb: ExtractedBoard,
+) -> List[Tuple[str, bool, Tuple[int, int, int, int], np.ndarray]]:
+    """Pre-rasterize IC/BGA organ capsules (`area >= 4 mm^2`) onto the fine routing grid once per board."""
+    caps = getattr(eb, "fp_capsules", ())
+    if not caps:
+        return []
+    step_mm = eb.step_um / 1000.0
+    out: List[Tuple[str, bool, Tuple[int, int, int, int], np.ndarray]] = []
+    for ref, is_back, hull in caps:
+        if hull is None or hull.is_empty or hull.area < 4.0:
+            continue
+        gx0, gy0, gx1, gy1 = hull.bounds
+        ix0 = max(0, int(math.floor((gx0 - eb.x0_mm) / step_mm)))
+        iy0 = max(0, int(math.floor((gy0 - eb.y0_mm) / step_mm)))
+        ix1 = min(eb.W, int(math.ceil((gx1 - eb.x0_mm) / step_mm)) + 1)
+        iy1 = min(eb.H, int(math.ceil((gy1 - eb.y0_mm) / step_mm)) + 1)
+        if ix0 >= ix1 or iy0 >= iy1:
+            continue
+        xs = eb.x0_mm + np.arange(ix0, ix1, dtype=np.float64) * step_mm
+        ys = eb.y0_mm + np.arange(iy0, iy1, dtype=np.float64) * step_mm
+        gx_m, gy_m = np.meshgrid(xs, ys)
+        mask = sh.contains_xy(hull, gx_m, gy_m)
+        if np.any(mask):
+            out.append((ref, is_back, (ix0, iy0, ix1, iy1), mask))
+    return out
+
+
+def _apply_hop_capsule_cost(
+    eb: ExtractedBoard,
+    hop: PairHop,
+    guide_arr: Optional[np.ndarray],
+    cap_masks: Sequence[Tuple[str, bool, Tuple[int, int, int, int], np.ndarray]],
+) -> Optional[np.ndarray]:
+    """Multiply `guide_arr` by a biomimetic organ-capsule perimeter-approach penalty (zero C ABI change!).
+
+    - Foreign IC/BGA packages: strong soft penalty on ALL layers (`3.2x` inner, `4.5x` mounting face).
+    - Own endpoint IC/BGA package: penalizes core cells `> 1.4 mm` from the hop's own pads (`2.2x`) so
+      pairs enter radially from outside the perimeter instead of tunneling across the die shadow.
+    """
+    if not cap_masks:
+        return guide_arr
+    L = len(eb.route_layers)
+    step_mm = eb.step_um / 1000.0
+    pa, na = eb.pads[hop.p_pad_a], eb.pads[hop.n_pad_a]
+    pb, nb = eb.pads[hop.p_pad_b], eb.pads[hop.n_pad_b]
+    own_refs = {pa.ref, pb.ref}
+    own_xys = (pa.xy_mm, na.xy_mm, pb.xy_mm, nb.xy_mm)
+    exempt_r2 = 1.45 * 1.45
+
+    mod = (
+        guide_arr.reshape(L, eb.H, eb.W).copy()
+        if guide_arr is not None
+        else np.ones((L, eb.H, eb.W), dtype=np.float32)
+    )
+    for ref, is_back, (ix0, iy0, ix1, iy1), mask in cap_masks:
+        mount_li = (L - 1) if (is_back and L > 1) else 0
+        if ref not in own_refs:
+            for li in range(L):
+                mult = 4.5 if li == mount_li else 3.2
+                sl = mod[li, iy0:iy1, ix0:ix1]
+                sl[mask] = np.minimum(sl[mask] * mult, 8.0)
+        else:
+            # Exempt local radial-escape zone around hop's own pads; penalize deep package core
+            xs = eb.x0_mm + np.arange(ix0, ix1, dtype=np.float64) * step_mm
+            ys = eb.y0_mm + np.arange(iy0, iy1, dtype=np.float64) * step_mm
+            gx_m, gy_m = np.meshgrid(xs, ys)
+            pen_mask = mask.copy()
+            for px, py in own_xys:
+                pen_mask &= ((gx_m - px) ** 2 + (gy_m - py) ** 2) > exempt_r2
+            if np.any(pen_mask):
+                for li in range(L):
+                    mult = 2.8 if li == mount_li else 2.2
+                    sl = mod[li, iy0:iy1, ix0:ix1]
+                    sl[pen_mask] = np.minimum(sl[pen_mask] * mult, 6.0)
+    return np.ascontiguousarray(mod.ravel())
+
+
 def _route_hybrid_breakout_pair(
     eb: ExtractedBoard,
     static_with_mid: np.ndarray,
@@ -960,9 +1077,15 @@ def _route_hybrid_breakout_pair(
         for k in range(len(sp) - 1):
             tr_l.append((net_nm, cur_li, leg_w_mm, sp[k], sp[k + 1]))
 
-        # Clean octilinear micro-snap to exact continuous tip_pt and bare pad center
+        # Clean octilinear micro-snap checking BOTH elbows of _octilinear_2seg!
         if cur_pts and math.hypot(tip_pt[0] - cur_pts[-1][0], tip_pt[1] - cur_pts[-1][1]) > 1e-5:
-            snap_c = _octilinear_2seg(cur_pts[-1], tip_pt)[0]
+            cands_t = _octilinear_2seg(cur_pts[-1], tip_pt)
+            snap_c = cands_t[0]
+            if exact_checker is not None:
+                for cand in cands_t:
+                    if all(exact_checker.segment_ok(net_nm, cur_li, cand[k], cand[k + 1], leg_w_mm, tol_mm=0.008) for k in range(len(cand) - 1)):
+                        snap_c = cand
+                        break
             for k in range(len(snap_c) - 1):
                 tr_l.append((net_nm, cur_li, leg_w_mm, snap_c[k], snap_c[k + 1]))
         if not esc_pts:
@@ -970,7 +1093,14 @@ def _route_hybrid_breakout_pair(
             rs = seq[0] % N
             ps = (round(eb.x0_mm + (rs % eb.W) * step_mm, 6), round(eb.y0_mm + (rs // eb.W) * step_mm, 6))
             if math.hypot(pad_obj.xy_mm[0] - ps[0], pad_obj.xy_mm[1] - ps[1]) > 1e-5:
-                snap_p = _octilinear_2seg(pad_obj.xy_mm, ps)[0]
+                cands_p = _octilinear_2seg(pad_obj.xy_mm, ps)
+                snap_p = cands_p[0]
+                pp_s = pad_obj.cu_polys.get(st_li)
+                if exact_checker is not None:
+                    for cand in cands_p:
+                        if all(_stub_clears(exact_checker, net_nm, st_li, cand[k], cand[k + 1], leg_w_mm, pp_s if k == 0 else None) for k in range(len(cand) - 1)):
+                            snap_p = cand
+                            break
                 for k in range(len(snap_p) - 1):
                     tr_l.append((net_nm, st_li, leg_w_mm, snap_p[k], snap_p[k + 1]))
         return tr_l, vi_l
@@ -1023,7 +1153,7 @@ def _route_hybrid_breakout_pair(
 
             b_res = kh_leg.route_branch(
                 b_nid, np.array([b_st], dtype=np.int32), b_tg,
-                leg_w_idx, leg_w_idx, all_mask, 500.0, list(lcosts), 1.15, via_cost, np.empty(0, dtype=np.int32),
+                leg_w_idx, leg_w_idx, all_mask, 1e5, list(lcosts), 1.15, via_cost, np.empty(0, dtype=np.int32),
                 phys_cost=attract,
             )
             kh_leg.paint(a_paint_n, a_paint_w, -1)
@@ -1040,12 +1170,29 @@ def _route_hybrid_breakout_pair(
     return None
 
 
+def _build_pad_via_index(eb: ExtractedBoard) -> Tuple[List[Tuple[str, sh.Geometry, float]], Optional[sh.STRtree], float]:
+    """Build board pad STRtree ONCE per `route_diff_pair_poses` call (avoids rebuilding per candidate)."""
+    clr_mm = eb.clearance_um / 1000.0
+    hclr_mm = max(eb.hole_clr_um, eb.clearance_um) / 1000.0
+    via_to_cu = max(eb.via_od_um / 2000.0 + clr_mm, eb.via_drill_um / 2000.0 + hclr_mm)
+    pad_items = [
+        (p.net, pg, max(via_to_cu, eb.via_od_um / 2000.0 + max(clr_mm, p.clearance_mm) + 0.06))
+        for p in eb.pads.values()
+        for pg in p.cu_polys.values()
+        if not pg.is_empty
+    ]
+    pad_tree = sh.STRtree([x[1] for x in pad_items]) if pad_items else None
+    max_p_lim = max((x[2] for x in pad_items), default=via_to_cu + 0.08)
+    return pad_items, pad_tree, max_p_lim
+
+
 def _verify_pair_copper_clean(
     eb: ExtractedBoard,
     hop: PairHop,
     tracks: Sequence[TrackSeg],
     vias: Sequence[ViaPt],
     checker: Optional[ExactViaChecker],
+    pad_via_index: Optional[Tuple[List[Tuple[str, sh.Geometry, float]], Optional[sh.STRtree], float]] = None,
 ) -> bool:
     """Strict DRC gate across BOTH foreign obstacles AND intra-pair (track-track, via-via, via-partner-track)."""
     pa, na = eb.pads[hop.p_pad_a], eb.pads[hop.n_pad_a]
@@ -1077,15 +1224,7 @@ def _verify_pair_copper_clean(
                 if ps.distance(ns) < 0.5 * (wp + wn) + clr_mm - 0.004:
                     return False
 
-    # Fast bbox check for foreign SMD pads (avoids O(n_pads) Shapely loop on 600+ pad BGA boards)
-    pad_items = [
-        (p.net, pg, max(via_to_cu, eb.via_od_um / 2000.0 + max(clr_mm, p.clearance_mm) + 0.06))
-        for p in eb.pads.values()
-        for pg in p.cu_polys.values()
-        if not pg.is_empty
-    ]
-    pad_tree = sh.STRtree([x[1] for x in pad_items]) if pad_items else None
-    max_p_lim = max((x[2] for x in pad_items), default=via_to_cu + 0.08)
+    pad_items, pad_tree, max_p_lim = pad_via_index if pad_via_index is not None else _build_pad_via_index(eb)
 
     for i_v, (vn1, x1, y1) in enumerate(vias):
         pt1 = sh.Point(x1, y1)
@@ -1217,7 +1356,9 @@ def route_diff_pair_poses(
     pad_r1 = max(35, min(65, int(round(5.5 / step_mm))))
     pad_r2 = max(45, min(80, int(round(8.0 / step_mm))))
     t_pair_start = time.perf_counter()
-    pair_time_budget_s = 22.0
+    pair_time_budget_s = 18.0
+    pad_via_index = _build_pad_via_index(eb)
+    cap_masks = _build_capsule_masks(eb)
 
     # Allocate ONE KernelHandle for all hops; stamp_copper_into_static mutates `work_static` in-place
     with KernelHandle(
@@ -1246,8 +1387,9 @@ def route_diff_pair_poses(
             mid_a = (0.5 * (pa.xy_mm[0] + na.xy_mm[0]), 0.5 * (pa.xy_mm[1] + na.xy_mm[1]))
             mid_b = (0.5 * (pb.xy_mm[0] + nb.xy_mm[0]), 0.5 * (pb.xy_mm[1] + nb.xy_mm[1]))
 
+            # Round UP to smallest width class >= hop.width_mm so C pose clearance never under-reserves!
             w_um_tgt = int(round(hop.width_mm * 1000.0))
-            w_idx = min(range(len(eb.width_um)), key=lambda i: abs(eb.width_um[i] - w_um_tgt))
+            w_idx = next((i for i, w in enumerate(eb.width_um) if w >= w_um_tgt), len(eb.width_um) - 1)
             half_off_um = int(round(hop.offset_mm * 1000.0))
             via_half_sep_mm = _compute_via_half_sep_mm(eb, hop)
             via_half_sep_um = int(round(via_half_sep_mm * 1000.0))
@@ -1280,6 +1422,8 @@ def route_diff_pair_poses(
                     )
                     if pkey is not None:
                         guide_arr = phys_guide.build_net_cost_bias(eb, pkey)
+            # Biomimetic organ-capsule perimeter approach: deflect around IC/BGA cores!
+            guide_arr = _apply_hop_capsule_cost(eb, hop, guide_arr, cap_masks)
 
             committed = False
             fail_reason = "no_pose_path"
@@ -1302,7 +1446,7 @@ def route_diff_pair_poses(
                     if st_a is not None and st_b is not None:
                         cand_tr = tr_mid + st_a + st_b
                         cand_vi = vi_mid
-                        if _verify_pair_copper_clean(eb, hop, cand_tr, cand_vi, checker):
+                        if _verify_pair_copper_clean(eb, hop, cand_tr, cand_vi, checker, pad_via_index):
                             tmp_static = work_static.copy()
                             stamp_copper_into_static(eb, tmp_static, cand_tr, cand_vi, cushion_mm=0.004)
                             if _check_enclosed_pins(eb, tmp_static, hop, cand_tr, cand_vi):
@@ -1347,7 +1491,10 @@ def route_diff_pair_poses(
                         span_ab = math.hypot(mid_b[0] - mid_a[0], mid_b[1] - mid_a[1])
                         if mid_len_p >= max(2.0, 0.45 * span_ab):
                             static_mid = work_static.copy()
-                            stamp_copper_into_static(eb, static_mid, tr_mid, vi_mid, cushion_mm=0.004)
+                            # Trim 0.45 mm back from tips before stamping so hybrid breakouts land cleanly!
+                            tr_mid_stamp = _trim_mid_for_hybrid_stamp(tr_mid, ps_tip, ns_tip, trim_mm=0.45)
+                            tr_mid_stamp = _trim_mid_for_hybrid_stamp(tr_mid_stamp, pe_tip, ne_tip, trim_mm=0.45)
+                            stamp_copper_into_static(eb, static_mid, tr_mid_stamp, vi_mid, cushion_mm=0.004)
                             tr_a: Optional[List[TrackSeg]] = _connect_direct_pad_stubs(eb, hop, pa, na, s_li, ps_tip, ns_tip, 0, checker)
                             vi_a: List[ViaPt] = []
                             if tr_a is None:
@@ -1374,7 +1521,7 @@ def route_diff_pair_poses(
                             if tr_a is not None and tr_b is not None:
                                 cand_tr = tr_mid + tr_a + tr_b
                                 cand_vi = vi_mid + vi_a + vi_b
-                                if len(cand_vi) <= 6 and _verify_pair_copper_clean(eb, hop, cand_tr, cand_vi, checker):
+                                if len(cand_vi) <= 6 and _verify_pair_copper_clean(eb, hop, cand_tr, cand_vi, checker, pad_via_index):
                                     tmp_static = work_static.copy()
                                     stamp_copper_into_static(eb, tmp_static, cand_tr, cand_vi, cushion_mm=0.004)
                                     if _check_enclosed_pins(eb, tmp_static, hop, cand_tr, cand_vi):
@@ -1428,13 +1575,16 @@ def tune_diff_pair_skew(
     tracks: List[TrackSeg],
     vias: List[ViaPt],
     *,
+    arcs: Sequence[Any] = (),
     exact_checker: Optional[ExactViaChecker] = None,
     delay_efficiency: float = 0.85,
     max_bumps_per_hop: int = 6,
 ) -> Tuple[List[TrackSeg], Dict[str, Any]]:
-    """Post-cleanup coupling-derated, skew-local 45°-trapezoidal phase tuning."""
+    """Post-cleanup coupling-derated, skew-local 45°-trapezoidal phase tuning (arc-length aware!)."""
     if not hops:
         return tracks, {"hops_tuned": 0, "bumps_added": 0}
+
+    from slime.route.elastic import arc_length_mm
 
     cur_tracks = list(tracks)
     clr_mm = eb.clearance_um / 1000.0
@@ -1445,6 +1595,10 @@ def tune_diff_pair_skew(
     via_to_cu = max(vrad_mm + clr_mm, vdrl_mm + hclr_mm)
     board_inset = eb.board_poly.buffer(-(edge_clr_mm + 0.02))
 
+    arc_len_by_net: Dict[str, float] = defaultdict(float)
+    for an, _ali, _aw, au, am, av in arcs:
+        arc_len_by_net[an] += arc_length_mm(au, am, av)
+
     hops_tuned = 0
     bumps_added = 0
 
@@ -1453,8 +1607,8 @@ def tune_diff_pair_skew(
             continue
         hop_bumps = 0
         for _bump_it in range(max_bumps_per_hop):
-            len_p = sum(math.hypot(v[0] - u[0], v[1] - u[1]) for nn, _li, _w, u, v in cur_tracks if nn == hop.p_net)
-            len_n = sum(math.hypot(v[0] - u[0], v[1] - u[1]) for nn, _li, _w, u, v in cur_tracks if nn == hop.n_net)
+            len_p = sum(math.hypot(v[0] - u[0], v[1] - u[1]) for nn, _li, _w, u, v in cur_tracks if nn == hop.p_net) + arc_len_by_net.get(hop.p_net, 0.0)
+            len_n = sum(math.hypot(v[0] - u[0], v[1] - u[1]) for nn, _li, _w, u, v in cur_tracks if nn == hop.n_net) + arc_len_by_net.get(hop.n_net, 0.0)
             diff = abs(len_p - len_n)
             if diff <= hop.skew_max_mm * 0.5:
                 break

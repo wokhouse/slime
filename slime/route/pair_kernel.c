@@ -217,7 +217,38 @@ static inline int dir_diff(int a, int b) {
     return d <= 4 ? d : (8 - d);
 }
 
-// Exported coupled-pose differential pair router.
+static int dp_ensure_workspace(Router *rt, int S) {
+    if (S <= rt->dp_cap) return 1;
+    int ncap = rt->dp_cap ? rt->dp_cap : 65536;
+    while (ncap < S) {
+        if (ncap > DP_MAX_STATES / 2) {
+            ncap = S;
+            break;
+        }
+        ncap *= 2;
+    }
+    if (ncap > DP_MAX_STATES) ncap = S;
+    float *ng = (float *)malloc((size_t)ncap * sizeof(float));
+    int32_t *np = (int32_t *)malloc((size_t)ncap * sizeof(int32_t));
+    int32_t *ns = (int32_t *)calloc((size_t)ncap, sizeof(int32_t));
+    int32_t *nc = (int32_t *)calloc((size_t)ncap, sizeof(int32_t));
+    uint8_t *nm = (uint8_t *)malloc((size_t)ncap * sizeof(uint8_t));
+    if (!ng || !np || !ns || !nc || !nm) {
+        free(ng); free(np); free(ns); free(nc); free(nm);
+        return 0;
+    }
+    free(rt->dp_g); free(rt->dp_parent); free(rt->dp_seen); free(rt->dp_closed); free(rt->dp_mv);
+    rt->dp_g = ng;
+    rt->dp_parent = np;
+    rt->dp_seen = ns;
+    rt->dp_closed = nc;
+    rt->dp_mv = nm;
+    rt->dp_cap = ncap;
+    rt->dp_stamp = 1;
+    return 1;
+}
+
+// Exported coupled-pose differential pair router (stamp-reused workspace, O(1) target heuristic).
 // starts: n_starts * 5 int32s: [li, x, y, dir, hand]
 // targets: n_targets * 5 int32s: [li, x, y, dir, hand] (dir < 0 => any dir; hand < 0 => any hand)
 // out_poses: max_out * 6 int32s: [li, x, y, dir, hand, move_kind] ordered start -> goal.
@@ -233,7 +264,7 @@ int rt_route_pair_pose(
     int n_starts,
     const int32_t *targets,
     int n_targets,
-    int layer_mask,
+    uint32_t layer_mask,
     float present_fac,
     const float *layer_costs,
     float via_cost,
@@ -320,31 +351,54 @@ int rt_route_pair_pose(
     const int plane_stride = bH * bW * 16;
     const int row_stride = bW * 16;
 
-    float *g_cost = (float *)malloc((size_t)S * sizeof(float));
-    int32_t *parent = (int32_t *)malloc((size_t)S * sizeof(int32_t));
-    uint8_t *mv_kind = (uint8_t *)malloc((size_t)S * sizeof(uint8_t));
-    uint8_t *closed = (uint8_t *)calloc((size_t)S, sizeof(uint8_t));
-    PairHeap heap = { NULL, 0, 0 };
-
-    if (!g_cost || !parent || !mv_kind || !closed) {
-        free(g_cost); free(parent); free(mv_kind); free(closed);
-        return -1;
+    if (!dp_ensure_workspace(rt, S)) return -1;
+    if (rt->dp_stamp >= INT32_MAX - 2) {
+        memset(rt->dp_seen, 0, (size_t)rt->dp_cap * sizeof(int32_t));
+        memset(rt->dp_closed, 0, (size_t)rt->dp_cap * sizeof(int32_t));
+        rt->dp_stamp = 1;
     }
-    for (int i = 0; i < S; i++) {
-        g_cost[i] = 1e30f;
-        parent[i] = -1;
-        mv_kind[i] = DP_MOVE_START;
+    const int32_t stamp = ++rt->dp_stamp;
+    float *restrict g_cost = rt->dp_g;
+    int32_t *restrict parent = rt->dp_parent;
+    int32_t *restrict seen = rt->dp_seen;
+    int32_t *restrict closed = rt->dp_closed;
+    uint8_t *restrict mv_kind = rt->dp_mv;
+    PairHeap heap = { (PairHeapEntry *)rt->dp_heap, 0, rt->dp_heap_cap };
+
+    // Precompute O(1) admissible target bbox + layer/hand masks (avoids 72x inner-loop scan!)
+    int t_xmin = W - 1, t_xmax = 0, t_ymin = H - 1, t_ymax = 0;
+    uint32_t t_lmask = 0u;
+    int t_hmask = 0;
+    for (int t = 0; t < n_targets; t++) {
+        int tli = targets[t * 5 + 0];
+        int tx  = targets[t * 5 + 1];
+        int ty  = targets[t * 5 + 2];
+        int th  = targets[t * 5 + 4];
+        if (tx < t_xmin) t_xmin = tx;
+        if (tx > t_xmax) t_xmax = tx;
+        if (ty < t_ymin) t_ymin = ty;
+        if (ty > t_ymax) t_ymax = ty;
+        if (tli >= 0 && tli < 31) t_lmask |= (1u << tli);
+        if (th < 0) t_hmask |= 3;
+        else t_hmask |= (1 << (th & 1));
     }
 
-    // Heuristic: minimum octile distance + layer/hand penalties across all target poses
     float min_lc = 1e9f;
     for (int l = 0; l < L; l++) {
-        if ((layer_mask & (1 << l)) && layer_costs[l] < min_lc) min_lc = layer_costs[l];
+        if ((layer_mask & (1u << l)) && layer_costs[l] < min_lc) min_lc = layer_costs[l];
     }
     if (min_lc > 1e8f) min_lc = 0.0f;
+    const float h_scale = 1.0f + min_lc;
 
     #define PACK_STATE(li_, x_, y_, d_, h_) \
         ((li_) * plane_stride + ((y_) - by0) * row_stride + ((x_) - bx0) * 16 + ((d_) << 1) + (h_))
+
+    #define FAST_HEUR(li_, x_, y_, h_) ( \
+        octile_dist(((x_) < t_xmin ? (t_xmin - (x_)) : ((x_) > t_xmax ? ((x_) - t_xmax) : 0)), \
+                    ((y_) < t_ymin ? (t_ymin - (y_)) : ((y_) > t_ymax ? ((y_) - t_ymax) : 0))) * h_scale \
+        + ((t_lmask & (1u << (li_))) ? 0.0f : via_cost) \
+        + ((t_hmask & (1 << (h_))) ? 0.0f : (0.5f * twist_cost)) \
+    )
 
     // Seed all legal start poses
     int seeded = 0;
@@ -354,31 +408,21 @@ int rt_route_pair_pose(
         int sy  = starts[i * 5 + 2];
         int sd  = starts[i * 5 + 3] & 7;
         int sh  = starts[i * 5 + 4] & 1;
-        if (sli < 0 || sli >= L || !(layer_mask & (1 << sli))) continue;
+        if (sli < 0 || sli >= L || !(layer_mask & (1u << sli))) continue;
         if (sx < bx0 || sx > bx1 || sy < by0 || sy > by1) continue;
         float scost = 0.0f;
         if (!check_pair_pose(rt, sli, sx, sy, sd, sh, w_idx, p_net_id, n_net_id, half_off_cells, present_fac, &scost)) {
             continue;
         }
         int st = PACK_STATE(sli, sx, sy, sd, sh);
-        if (scost < g_cost[st]) {
-            // Compute heuristic to closest target
-            float best_h = 1e30f;
-            for (int t = 0; t < n_targets; t++) {
-                int tli = targets[t * 5 + 0];
-                int tx  = targets[t * 5 + 1];
-                int ty  = targets[t * 5 + 2];
-                int th  = targets[t * 5 + 4];
-                float hh = octile_dist(tx - sx, ty - sy) * (1.0f + min_lc);
-                if (tli != sli) hh += via_cost;
-                if (th >= 0 && th != sh) hh += 0.5f * twist_cost;
-                if (hh < best_h) best_h = hh;
-            }
+        if (seen[st] != stamp || scost < g_cost[st]) {
+            seen[st] = stamp;
             g_cost[st] = scost;
             parent[st] = -1;
             mv_kind[st] = DP_MOVE_START;
-            if (!ph_push(&heap, st, scost, scost + best_h)) {
-                free(heap.data); free(g_cost); free(parent); free(mv_kind); free(closed);
+            float hh = FAST_HEUR(sli, sx, sy, sh);
+            if (!ph_push(&heap, st, scost, scost + hh)) {
+                rt->dp_heap = heap.data; rt->dp_heap_cap = heap.cap;
                 return -1;
             }
             seeded++;
@@ -386,7 +430,7 @@ int rt_route_pair_pose(
     }
 
     if (seeded == 0) {
-        free(heap.data); free(g_cost); free(parent); free(mv_kind); free(closed);
+        rt->dp_heap = heap.data; rt->dp_heap_cap = heap.cap;
         return 0;
     }
 
@@ -399,8 +443,8 @@ int rt_route_pair_pose(
     while (heap.len > 0 && expansions < max_expansions) {
         PairHeapEntry cur = ph_pop(&heap);
         int st = cur.state;
-        if (closed[st]) continue;
-        closed[st] = 1;
+        if (closed[st] == stamp) continue;
+        closed[st] = stamp;
         expansions++;
 
         int rem = st;
@@ -413,22 +457,26 @@ int rt_route_pair_pose(
         int x = bx0 + lx;
         int y = by0 + ly;
 
-        // Check goal arrival
+        // Fast bbox filter before scanning individual target poses
         int hit_goal = 0;
-        for (int t = 0; t < n_targets; t++) {
-            int tli = targets[t * 5 + 0];
-            int tx  = targets[t * 5 + 1];
-            int ty  = targets[t * 5 + 2];
-            int td  = targets[t * 5 + 3];
-            int th  = targets[t * 5 + 4];
-            if (tli != li) continue;
-            if (th >= 0 && th != hand) continue;
-            int adx = x > tx ? (x - tx) : (tx - x);
-            int ady = y > ty ? (y - ty) : (ty - y);
-            if (adx <= goal_tol_cells && ady <= goal_tol_cells) {
-                if (td < 0 || dir_diff(dir, td) <= 1) {
-                    hit_goal = 1;
-                    break;
+        if ((t_lmask & (1u << li)) && (t_hmask & (1 << hand)) &&
+            x >= t_xmin - goal_tol_cells && x <= t_xmax + goal_tol_cells &&
+            y >= t_ymin - goal_tol_cells && y <= t_ymax + goal_tol_cells) {
+            for (int t = 0; t < n_targets; t++) {
+                int tli = targets[t * 5 + 0];
+                int tx  = targets[t * 5 + 1];
+                int ty  = targets[t * 5 + 2];
+                int td  = targets[t * 5 + 3];
+                int th  = targets[t * 5 + 4];
+                if (tli != li) continue;
+                if (th >= 0 && th != hand) continue;
+                int adx = x > tx ? (x - tx) : (tx - x);
+                int ady = y > ty ? (y - ty) : (ty - y);
+                if (adx <= goal_tol_cells && ady <= goal_tol_cells) {
+                    if (td < 0 || dir_diff(dir, td) <= 1) {
+                        hit_goal = 1;
+                        break;
+                    }
                 }
             }
         }
@@ -440,26 +488,16 @@ int rt_route_pair_pose(
         const float base_g = cur.g;
         const float lmul = 1.0f + layer_costs[li];
 
-        // Helper lambda-equivalent: push candidate successor
         #define RELAX_STATE(nli_, nx_, ny_, nd_, nh_, ng_, mvk_) do { \
             int nst_ = PACK_STATE((nli_), (nx_), (ny_), (nd_), (nh_)); \
-            if (!closed[nst_] && (ng_) < g_cost[nst_]) { \
-                float bh_ = 1e30f; \
-                for (int ti_ = 0; ti_ < n_targets; ti_++) { \
-                    int tli_ = targets[ti_ * 5 + 0]; \
-                    int tx_  = targets[ti_ * 5 + 1]; \
-                    int ty_  = targets[ti_ * 5 + 2]; \
-                    int th_  = targets[ti_ * 5 + 4]; \
-                    float hh_ = octile_dist(tx_ - (nx_), ty_ - (ny_)) * (1.0f + min_lc); \
-                    if (tli_ != (nli_)) hh_ += via_cost; \
-                    if (th_ >= 0 && th_ != (nh_)) hh_ += 0.5f * twist_cost; \
-                    if (hh_ < bh_) bh_ = hh_; \
-                } \
+            if (closed[nst_] != stamp && (seen[nst_] != stamp || (ng_) < g_cost[nst_])) { \
+                seen[nst_] = stamp; \
                 g_cost[nst_] = (ng_); \
                 parent[nst_] = st; \
                 mv_kind[nst_] = (uint8_t)(mvk_); \
+                float bh_ = FAST_HEUR((nli_), (nx_), (ny_), (nh_)); \
                 if (!ph_push(&heap, nst_, (ng_), (ng_) + 1.18f * bh_)) { \
-                    free(heap.data); free(g_cost); free(parent); free(mv_kind); free(closed); \
+                    rt->dp_heap = heap.data; rt->dp_heap_cap = heap.cap; \
                     return -1; \
                 } \
             } \
@@ -519,7 +557,7 @@ int rt_route_pair_pose(
                 if (check_via_point(rt, vpx, vpy, p_net_id, present_fac, &vpen) &&
                     check_via_point(rt, vnx, vny, n_net_id, present_fac, &vpen)) {
                     for (int lj = 0; lj < L; lj++) {
-                        if (lj == li || !(layer_mask & (1 << lj))) continue;
+                        if (lj == li || !(layer_mask & (1u << lj))) continue;
                         float pen_j = vpen;
                         float gsum_j = 0.0f;
                         float lmul_j = 1.0f + layer_costs[lj];
@@ -571,7 +609,7 @@ int rt_route_pair_pose(
                     if (ok_n_li) {
                         int nhand = 1 - hand;
                         for (int lj = 0; lj < L; lj++) {
-                            if (lj == li || !(layer_mask & (1 << lj))) continue;
+                            if (lj == li || !(layer_mask & (1u << lj))) continue;
                             float pen_tw = tw_vpen + n_pen;
                             float lmul_j = 1.0f + layer_costs[lj];
                             int ok_tw = 1;
@@ -609,10 +647,13 @@ int rt_route_pair_pose(
         #undef RELAX_STATE
     }
 
+    #undef FAST_HEUR
     #undef PACK_STATE
 
+    rt->dp_heap = heap.data;
+    rt->dp_heap_cap = heap.cap;
+
     if (goal_state < 0) {
-        free(heap.data); free(g_cost); free(parent); free(mv_kind); free(closed);
         return 0;
     }
 
@@ -623,7 +664,6 @@ int rt_route_pair_pose(
         count++;
         cur_s = parent[cur_s];
         if (count > max_out) {
-            free(heap.data); free(g_cost); free(parent); free(mv_kind); free(closed);
             return -1;
         }
     }
@@ -646,10 +686,5 @@ int rt_route_pair_pose(
         cur_s = parent[cur_s];
     }
 
-    free(heap.data);
-    free(g_cost);
-    free(parent);
-    free(mv_kind);
-    free(closed);
     return count;
 }

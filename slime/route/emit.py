@@ -248,6 +248,15 @@ def emit_and_refill_kicad(
             continue
         if net and net not in net_by_name:
             raise ValueError(f"Cannot emit arc on unknown board net {net!r}")
+        if scoped_layer_bounds:
+            is_in = eb.route_layers[lay_idx].startswith("In")
+            bounds_um = scoped_layer_bounds.get((net, is_in))
+            if bounds_um is not None:
+                lo_um, hi_um = bounds_um
+                if lo_um > 0:
+                    w_mm = max(w_mm, lo_um / 1000.0)
+                if hi_um > 0:
+                    w_mm = min(w_mm, hi_um / 1000.0)
         arc = k.PCB_ARC(b)
         arc.SetStart(k.VECTOR2I(round(u[0] * NM), round(u[1] * NM)))
         arc.SetMid(k.VECTOR2I(round(mid[0] * NM), round(mid[1] * NM)))
@@ -260,7 +269,6 @@ def emit_and_refill_kicad(
             arc.SetNet(net_obj)
             arc.SetNetCode(net_obj.GetNetCode())
         emitted_arcs += 1
-    _ = emitted_arcs
 
     # Net- and span-aware via deduplication keyed by (net, x, y, l_lo, l_hi)
     via_records = resolve_via_emit_records(eb, vias, via_spans=via_spans)
@@ -303,6 +311,7 @@ def emit_and_refill_kicad(
             "pcb_sha256": hashlib.sha256(pcb_path.read_bytes()).hexdigest(),
             "byte_stable_refill": None,
             "emitted_tracks": emitted_tracks,
+            "emitted_arcs": emitted_arcs,
             "emitted_vias": via_count,
             "violations": None,
             "violation_types": {},
@@ -322,13 +331,15 @@ def emit_and_refill_kicad(
     if verify_readonly:
         dr = run_kicad_drc(pcb_path, out_dir / "drc-readonly.json", refill_zones=False, save_board=False)
 
-    return build_drc_receipt(
+    receipt = build_drc_receipt(
         pcb_path,
         dr,
         emitted_tracks=emitted_tracks,
         emitted_vias=via_count,
         byte_stable_refill=byte_stable,
     )
+    receipt["emitted_arcs"] = emitted_arcs
+    return receipt
 
 
 def verify_final_drc(

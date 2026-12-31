@@ -7,7 +7,6 @@ import fnmatch
 import logging
 import math
 from pathlib import Path
-import re
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
@@ -55,144 +54,6 @@ def effective_via_clearance_mm(
     vrad = (eb.via_od_um / 2000.0) if via_od_mm is None else (0.5 * via_od_mm)
     drad = (eb.via_drill_um / 2000.0) if via_drill_mm is None else (0.5 * via_drill_mm)
     return max(clr, hclr + drad - vrad)
-_DRU_HOLE_CLR_RE = re.compile(r"hole_clearance\s*\(\s*min\s+([0-9]+(?:\.[0-9]+)?)\s*(mm|um)\b", re.IGNORECASE)
-_DRU_SLOT_OR_INNER_RE = re.compile(r"\b(?:slot|oval|inner)\b|in\d+\.cu", re.IGNORECASE)
-
-
-def _strip_dru_comments(text: str) -> str:
-    """Strip `#` line comments from `.kicad_dru` while preserving quoted strings."""
-    out: List[str] = []
-    in_quote = False
-    esc = False
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if in_quote:
-            out.append(ch)
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == '"':
-                in_quote = False
-            i += 1
-        else:
-            if ch == '"':
-                in_quote = True
-                out.append(ch)
-                i += 1
-            elif ch == "#":
-                nl = text.find("\n", i + 1)
-                if nl < 0:
-                    break
-                out.append("\n")
-                i = nl + 1
-            else:
-                out.append(ch)
-                i += 1
-    return "".join(out)
-
-
-def _iter_sexpr_blocks(text: str) -> List[str]:
-    """Return all top-level balanced `(...)` blocks in a `.kicad_dru` document."""
-    blocks: List[str] = []
-    in_quote = False
-    esc = False
-    depth = 0
-    start = -1
-    for i, ch in enumerate(text):
-        if in_quote:
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == '"':
-                in_quote = False
-            continue
-        if ch == '"':
-            in_quote = True
-        elif ch == "(":
-            if depth == 0:
-                start = i
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-            if depth == 0 and start >= 0:
-                blocks.append(text[start : i + 1])
-                start = -1
-            elif depth < 0:
-                depth = 0
-    return blocks
-
-
-def _extract_child_subforms(block: str, head_names: Set[str]) -> List[str]:
-    """Extract direct child `(head ...)` subforms from a single balanced S-expression block."""
-    found: List[str] = []
-    in_quote = False
-    esc = False
-    depth = 0
-    child_start = -1
-    for i, ch in enumerate(block):
-        if in_quote:
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == '"':
-                in_quote = False
-            continue
-        if ch == '"':
-            in_quote = True
-        elif ch == "(":
-            depth += 1
-            if depth == 2:
-                child_start = i
-        elif ch == ")":
-            if depth == 2 and child_start >= 0:
-                sub = block[child_start : i + 1]
-                tok = sub[1:].lstrip().split(None, 1)[0].rstrip(")") if len(sub) > 2 else ""
-                if tok.lower() in head_names:
-                    found.append(sub)
-                child_start = -1
-            depth -= 1
-            if depth <= 0:
-                break
-    return found
-
-
-def _parse_dru_hole_clearances(dru_text: str, base_hole_um: int) -> Tuple[int, int]:
-    """Parse `.kicad_dru` `(rule ...)` hole_clearance constraints respecting actual rule scope.
-
-    Only treats a rule as `slot_clr_mm`-scoped when its `(condition ...)` or `(layer ...)` clause
-    mentions slot/oval drills or inner layers; unconditional / general `hole_clearance` rules
-    raise both `hole_clr_um` and `slot_clr_um`.
-    """
-    clean = _strip_dru_comments(dru_text)
-    dru_hole_um = base_hole_um
-    dru_slot_um = base_hole_um
-    for blk in _iter_sexpr_blocks(clean):
-        head = blk[1:].lstrip().split(None, 1)[0].rstrip(")") if len(blk) > 2 else ""
-        if head.lower() != "rule":
-            continue
-        matches = list(_DRU_HOLE_CLR_RE.finditer(blk))
-        if not matches:
-            continue
-        scope_forms = _extract_child_subforms(blk, {"condition", "layer"})
-        scope_txt = " ".join(scope_forms)
-        is_slot_or_inner = bool(scope_txt and _DRU_SLOT_OR_INNER_RE.search(scope_txt))
-        for m in matches:
-            raw_val = float(m.group(1))
-            unit = m.group(2).lower()
-            val_um = math.ceil(raw_val * 1000.0 - 1e-9) if unit == "mm" else math.ceil(raw_val - 1e-9)
-            if is_slot_or_inner:
-                dru_slot_um = max(dru_slot_um, val_um)
-            else:
-                dru_hole_um = max(dru_hole_um, val_um)
-                dru_slot_um = max(dru_slot_um, val_um)
-    return dru_hole_um, dru_slot_um
-
-
 def _drawing_to_shapely(k, item, layer_id: int) -> sh.Geometry:
     """Convert a KiCad board/footprint graphic or text item on `layer_id` into Shapely geometry."""
     if hasattr(item, "Cast"):
@@ -273,6 +134,8 @@ class ExtractedBoard:
     rule_keepouts: List[Tuple[Set[int], bool, bool, sh.Geometry]] = field(default_factory=list)
     fp_bodies: List[sh.Geometry] = field(default_factory=list)
     fp_bodies_back: List[sh.Geometry] = field(default_factory=list)
+    # Tight pad-hull organ capsules: (ref, is_back, hull_poly) for >=6-pad non-connector ICs/BGAs/QFNs
+    fp_capsules: List[Tuple[str, bool, sh.Geometry]] = field(default_factory=list)
     pin_node_fallbacks: List[str] = field(default_factory=list)
     pour_layers: Dict[str, Set[str]] = field(default_factory=dict)
     pour_polys: Dict[str, sh.Geometry] = field(default_factory=dict)
@@ -763,7 +626,7 @@ def extract_board(
     edge_clr_um = max(edge_clr_um, dru.edge_clearance_um)
 
     if width_um is None:
-        base_ladder = [160, 180, 210, 280, 450] if copper_count <= 2 else [120, 210, 300, 380, 450, 520, 700]
+        base_ladder = [160, 180, 210, 280, 450] if copper_count <= 2 else [120, 150, 180, 210, 300, 380, 450, 520, 700]
         raw_widths = list(base_ladder) + [int(w) for w in extra_widths_um if int(w) > 0]
         width_um = sorted({max(min_track_um, w) for w in raw_widths})
     else:
@@ -891,6 +754,7 @@ def extract_board(
     via_exclude_silk: List[sh.Geometry] = []
     fp_bodies: List[sh.Geometry] = []
     fp_bodies_back: List[sh.Geometry] = []
+    fp_capsules: List[Tuple[str, bool, sh.Geometry]] = []
     fp_centers: Dict[str, Tuple[float, float]] = {}
     seen_pad_keys: Dict[str, int] = defaultdict(int)
 
@@ -902,10 +766,17 @@ def extract_board(
         if len(fp_pads) >= 6 and not ref.startswith("J"):
             bb = fp.GetBoundingBox(False, False)
             body_box = sh.box(bb.GetLeft() / NM, bb.GetTop() / NM, bb.GetRight() / NM, bb.GetBottom() / NM)
-            if fp.IsFlipped():
+            is_back_fp = bool(fp.IsFlipped())
+            if is_back_fp:
                 fp_bodies_back.append(body_box)
             else:
                 fp_bodies.append(body_box)
+            # Tight convex hull of actual pad centers (zero silkscreen/courtyard bloat on rotated QFNs/BGAs!)
+            pad_pts = [(p.GetPosition().x / NM, p.GetPosition().y / NM) for p in fp_pads]
+            if len(pad_pts) >= 4:
+                hull = sh.MultiPoint(pad_pts).convex_hull
+                if hull.geom_type == "Polygon" and hull.area >= 2.0:
+                    fp_capsules.append((ref, is_back_fp, hull))
 
         fp_clr = (fp.GetLocalClearance() or 0) if hasattr(fp, "GetLocalClearance") else 0
         for pd in fp_pads:
@@ -1500,6 +1371,7 @@ def extract_board(
         rule_keepouts=rule_keepouts,
         fp_bodies=fp_bodies,
         fp_bodies_back=fp_bodies_back,
+        fp_capsules=fp_capsules,
         pin_node_fallbacks=pin_node_fallbacks,
         pour_layers=dict(pour_layers),
         pour_polys=pour_polys,

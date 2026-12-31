@@ -263,7 +263,7 @@ class KernelHandle:
             lib.rt_route_pair_pose.argtypes = [
                 vp, ci, ci, ci, ci, ci,
                 vp, ci, vp, ci,
-                ci, cf, vp, cf, cf, cf, vp,
+                cu32, cf, vp, cf, cf, cf, vp,
                 ci, ci, ci, vp, ci,
             ]
             lib.rt_route_pair_pose.restype = ci

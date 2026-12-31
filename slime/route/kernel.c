@@ -180,6 +180,12 @@ void rt_free(Router *rt) {
     free(rt->cost);
     free(rt->via_block);
     free(rt->heap);
+    free(rt->dp_g);
+    free(rt->dp_parent);
+    free(rt->dp_seen);
+    free(rt->dp_closed);
+    free(rt->dp_mv);
+    free(rt->dp_heap);
     free(rt);
 }
 

@@ -64,6 +64,16 @@ typedef struct {
     int *own_via_r2;          // n_via_types*n_via_types squared cell radii for same-net via spacing
     int *own_via_r;           // n_via_types*n_via_types ceil(sqrt(r2))
     float min_via_cost_mul;   // min cost_mul across via_types for admissible A* heuristic
+    // Reusable stamp-cleared scratch workspace for pair_kernel.c (zero per-call malloc/init!)
+    float *dp_g;
+    int32_t *dp_parent;
+    int32_t *dp_seen;
+    int32_t *dp_closed;
+    uint8_t *dp_mv;
+    int dp_cap;
+    int32_t dp_stamp;
+    void *dp_heap;
+    int dp_heap_cap;
 } Router;
 
 #endif // SLIME_ROUTE_KERNEL_INTERNAL_H

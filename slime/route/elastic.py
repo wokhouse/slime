@@ -12,7 +12,9 @@ Core principles:
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import math
+import re
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
@@ -26,66 +28,61 @@ from slime.route.extract import ExtractedBoard
 ArcSeg = Tuple[str, int, float, Tuple[float, float], Tuple[float, float], Tuple[float, float]]
 
 
-def arc_length_mm(u: Tuple[float, float], mid: Tuple[float, float], v: Tuple[float, float]) -> float:
-    """Exact circular arc length from 3 points `(start, mid, end)`."""
+def _arc_center_radius(
+    u: Tuple[float, float],
+    mid: Tuple[float, float],
+    v: Tuple[float, float],
+) -> Optional[Tuple[float, float, float, float, float]]:
+    """Return `(cx, cy, radius, start_angle, signed_delta)` for a 3-point circular arc, or `None` if collinear."""
     ax, ay = u
     bx, by = mid
     cx, cy = v
     d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
     if abs(d) < 1e-10:
-        return math.hypot(cx - ax, cy - ay)
+        return None
     ux = ((ax * ax + ay * ay) * (by - cy) + (bx * bx + by * by) * (cy - ay) + (cx * cx + cy * cy) * (ay - by)) / d
     uy = ((ax * ax + ay * ay) * (cx - bx) + (bx * bx + by * by) * (ax - cx) + (cx * cx + cy * cy) * (bx - ax)) / d
     r = math.hypot(ax - ux, ay - uy)
     a0 = math.atan2(ay - uy, ax - ux)
     am = math.atan2(by - uy, bx - ux)
     a1 = math.atan2(cy - uy, cx - ux)
+    tau = 2.0 * math.pi
+    ccw_m = (am - a0) % tau
+    ccw_1 = (a1 - a0) % tau
+    delta = ccw_1 if ccw_m <= ccw_1 else -(tau - ccw_1)
+    return ux, uy, r, a0, delta
 
-    def _norm(ang: float) -> float:
-        while ang < 0.0:
-            ang += 2.0 * math.pi
-        while ang >= 2.0 * math.pi:
-            ang -= 2.0 * math.pi
-        return ang
 
-    ccw_m = _norm(am - a0)
-    ccw_1 = _norm(a1 - a0)
-    sweep = ccw_1 if ccw_m <= ccw_1 else (2.0 * math.pi - ccw_1)
-    return r * sweep
+def arc_length_mm(u: Tuple[float, float], mid: Tuple[float, float], v: Tuple[float, float]) -> float:
+    """Exact circular arc length from 3 points `(start, mid, end)`."""
+    cr = _arc_center_radius(u, mid, v)
+    if cr is None:
+        return math.hypot(v[0] - u[0], v[1] - u[1])
+    return cr[2] * abs(cr[4])
 
 
 def _arc_to_polyline(u: Tuple[float, float], mid: Tuple[float, float], v: Tuple[float, float], n_steps: int = 8) -> List[Tuple[float, float]]:
     """Sample a 3-point circular arc into a dense polyline for exact Shapely clearance checking."""
-    ax, ay = u
-    bx, by = mid
-    cx, cy = v
-    d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
-    if abs(d) < 1e-10:
+    cr = _arc_center_radius(u, mid, v)
+    if cr is None:
         return [u, mid, v]
-    ux = ((ax * ax + ay * ay) * (by - cy) + (bx * bx + by * by) * (cy - ay) + (cx * cx + cy * cy) * (ay - by)) / d
-    uy = ((ax * ax + ay * ay) * (cx - bx) + (bx * bx + by * by) * (ax - cx) + (cx * cx + cy * cy) * (bx - ax)) / d
-    r = math.hypot(ax - ux, ay - uy)
-    a0 = math.atan2(ay - uy, ax - ux)
-    am = math.atan2(by - uy, bx - ux)
-    a1 = math.atan2(cy - uy, cx - ux)
-
-    def _norm(ang: float) -> float:
-        while ang < 0.0:
-            ang += 2.0 * math.pi
-        while ang >= 2.0 * math.pi:
-            ang -= 2.0 * math.pi
-        return ang
-
-    ccw_m = _norm(am - a0)
-    ccw_1 = _norm(a1 - a0)
-    if ccw_m <= ccw_1:
-        delta = ccw_1
-    else:
-        delta = -(2.0 * math.pi - ccw_1)
+    ux, uy, r, a0, delta = cr
     return [
         (round(ux + r * math.cos(a0 + delta * i / n_steps), 6), round(uy + r * math.sin(a0 + delta * i / n_steps), 6))
         for i in range(n_steps + 1)
     ]
+
+
+def arcs_to_cu_geoms(arcs: Sequence[ArcSeg], n_steps: int = 8) -> List[Tuple[str, int, sh.Geometry]]:
+    """Convert emitted `ArcSeg` records into `(net, lay_idx, buffered_poly)` copper geometries for downstream guards."""
+    out: List[Tuple[str, int, sh.Geometry]] = []
+    for net, lay_idx, w_mm, u, mid, v in arcs:
+        pts = _arc_to_polyline(u, mid, v, n_steps=n_steps)
+        if len(pts) >= 2:
+            poly = sh.LineString(pts).buffer(max(0.01, 0.5 * w_mm), cap_style="round", join_style="round")
+            if not poly.is_empty:
+                out.append((net, lay_idx, poly))
+    return out
 
 
 def effective_net_length_mm(
@@ -246,7 +243,9 @@ def legalize_fascicle_corridor(
             min_pitch = fasc.lane_pitch_mm
             desired_pitch = min_pitch + 0.35
 
-            # Probe safe lateral shift bounds [lo_i, hi_i] per lane against obstacles
+            # Probe safe lateral shift bounds [lo_i, hi_i] per lane against FOREIGN obstacles
+            # (exclude corridor sibling nets solved jointly by the LP so pairs don't self-collide with unshifted partners!)
+            corridor_nets: Set[str] = {n for _, h_c, _ in proj_lanes for n in (h_c.p_net, h_c.n_net)}
             lo_b: List[float] = []
             hi_b: List[float] = []
             for _lat, hop, run in proj_lanes:
@@ -260,8 +259,8 @@ def legalize_fascicle_corridor(
                     sn_u = (nu[0] + d_try * ax_nx, nu[1] + d_try * ax_ny)
                     sn_v = (nv[0] + d_try * ax_nx, nv[1] + d_try * ax_ny)
                     if exact_checker is None or (
-                        exact_checker.segment_ok(hop.p_net, li, sp_u, sp_v, hop.width_mm)
-                        and exact_checker.segment_ok(hop.n_net, li, sn_u, sn_v, hop.width_mm)
+                        exact_checker.segment_ok(hop.p_net, li, sp_u, sp_v, hop.width_mm, exclude_nets=corridor_nets)
+                        and exact_checker.segment_ok(hop.n_net, li, sn_u, sn_v, hop.width_mm, exclude_nets=corridor_nets)
                     ):
                         max_pos = d_try
                     else:
@@ -273,8 +272,8 @@ def legalize_fascicle_corridor(
                     sn_u = (nu[0] - d_try * ax_nx, nu[1] - d_try * ax_ny)
                     sn_v = (nv[0] - d_try * ax_nx, nv[1] - d_try * ax_ny)
                     if exact_checker is None or (
-                        exact_checker.segment_ok(hop.p_net, li, sp_u, sp_v, hop.width_mm)
-                        and exact_checker.segment_ok(hop.n_net, li, sn_u, sn_v, hop.width_mm)
+                        exact_checker.segment_ok(hop.p_net, li, sp_u, sp_v, hop.width_mm, exclude_nets=corridor_nets)
+                        and exact_checker.segment_ok(hop.n_net, li, sn_u, sn_v, hop.width_mm, exclude_nets=corridor_nets)
                     ):
                         max_neg = d_try
                     else:
@@ -362,16 +361,27 @@ def legalize_fascicle_corridor(
                 p_new = _jog_seg(pu, pv)
                 n_new = _jog_seg(nu, nv)
                 ok_s = True
+                # Verify against all foreign obstacles (excluding corridor_nets solved jointly by LP)
                 if exact_checker is not None:
                     for u_a, v_a in p_new:
-                        if not exact_checker.segment_ok(hop.p_net, li, u_a, v_a, hop.width_mm):
+                        if not exact_checker.segment_ok(hop.p_net, li, u_a, v_a, hop.width_mm, exclude_nets=corridor_nets):
                             ok_s = False
                             break
                     if ok_s:
                         for u_a, v_a in n_new:
-                            if not exact_checker.segment_ok(hop.n_net, li, u_a, v_a, hop.width_mm):
+                            if not exact_checker.segment_ok(hop.n_net, li, u_a, v_a, hop.width_mm, exclude_nets=corridor_nets):
                                 ok_s = False
                                 break
+                # Also verify shifted lane clears all OTHER current-state corridor tracks on this layer!
+                if ok_s:
+                    clr_mm_c = eb.clearance_um / 1000.0
+                    cand_g = sh.union_all([sh.LineString([u_a, v_a]) for u_a, v_a in (p_new + n_new)])
+                    for oi, (on, oli, ow, ou, ov) in enumerate(cur_tracks):
+                        if oi in (pi, ni) or oli != li or on in (hop.p_net, hop.n_net):
+                            continue
+                        if on in corridor_nets and cand_g.distance(sh.LineString([ou, ov])) < 0.5 * (hop.width_mm + ow) + clr_mm_c + 0.008:
+                            ok_s = False
+                            break
                 if not ok_s:
                     continue
                 # Replace pi and ni carefully (higher index first so lower index stays valid)
@@ -680,5 +690,278 @@ def tune_fascicle_bus_lengths(
                     break
         if fasc_tuned:
             stats["fascicles_matched"] += 1
+
+    return cur_tracks, cur_arcs, stats
+
+
+@dataclass(frozen=True)
+class SingleEndedMatchGroup:
+    """Auto-discovered single-ended parallel memory/bus match group (e.g., SDRAM/DDR byte lane, QSPI)."""
+
+    group_id: str
+    nets: Tuple[str, ...]
+    family: str           # "sdram_byte" | "qspi"
+    target_spread_mm: float = 1.0
+
+
+_SE_BYTE_DQ_RE = re.compile(r"^(?:.*/)?(?:(?:DDR\d*|SDRAM|FMC|EMIF)[_.-]?)?DQ(\d+)$", re.IGNORECASE)
+_SE_BYTE_D_RE = re.compile(r"^(?:.*/)?D(\d+)\.D(\d+)$", re.IGNORECASE)
+_SE_QSPI_RE = re.compile(r"^(?:.*/)?(QSPI|OSPI|SDIO|SDMMC)[_.-]?(?:D|IO|SD|DAT)(\d+)$", re.IGNORECASE)
+
+
+def discover_single_ended_match_groups(
+    eb: ExtractedBoard,
+    *,
+    exclude_nets: Optional[Set[str]] = None,
+) -> List[SingleEndedMatchGroup]:
+    """Auto-discover single-ended parallel byte-lane / QSPI match groups (e.g., SDRAM `DQ0..31`, `D0.D0..D3.D7`)."""
+    from collections import defaultdict
+    from slime.nets import is_ground_net, is_power_net, signal_basename
+
+    excl = exclude_nets or set()
+    buckets: Dict[Tuple[str, str], List[str]] = defaultdict(list)
+    for nn in sorted(eb.net_ids):
+        if nn in excl or is_ground_net(nn) or is_power_net(nn):
+            continue
+        if len(eb.net_pads.get(nn, ())) < 2 or len(eb.net_pads.get(nn, ())) > 6:
+            continue
+        leaf = signal_basename(nn)
+        m_dq = _SE_BYTE_DQ_RE.match(leaf)
+        if m_dq:
+            bit = int(m_dq.group(1))
+            if bit < 64:
+                buckets[("sdram_byte", f"DQ_B{bit // 8}")].append(nn)
+                continue
+        m_d = _SE_BYTE_D_RE.match(nn)
+        if m_d:
+            byte_i = int(m_d.group(1))
+            buckets[("sdram_byte", f"D{byte_i}")].append(nn)
+            continue
+        m_q = _SE_QSPI_RE.match(leaf)
+        if m_q:
+            pfx = m_q.group(1).upper()
+            buckets[("qspi", pfx)].append(nn)
+
+    groups: List[SingleEndedMatchGroup] = []
+    for (fam, key), nets in sorted(buckets.items()):
+        if len(nets) >= 4:
+            spread = 0.85 if fam == "sdram_byte" else 1.50
+            groups.append(SingleEndedMatchGroup(group_id=f"se_{fam}_{key}", nets=tuple(nets), family=fam, target_spread_mm=spread))
+    return groups
+
+
+def _build_single_arc_wave(
+    c_start: Tuple[float, float],
+    tx: float,
+    ty: float,
+    nx: float,
+    ny: float,
+    *,
+    side: float,
+    amp_mm: float,
+    r_mm: float,
+    net_nm: str,
+    lay_idx: int,
+    width_mm: float,
+) -> Tuple[List[TrackSeg], List[ArcSeg], Tuple[float, float], float]:
+    """Synthesize ONE smooth rounded 90°-arc single-ended meander wave (`width = 4*r_mm`, height `amp_mm`)."""
+    h = max(0.0, amp_mm - 2.0 * r_mm)
+    ax, ay = c_start
+    snx, sny = side * nx, side * ny
+    s45 = math.sqrt(0.5)
+
+    def _pt(s: float, q: float) -> Tuple[float, float]:
+        return (round(ax + s * tx + q * snx, 6), round(ay + s * ty + q * sny, 6))
+
+    trs: List[TrackSeg] = []
+    ars: List[ArcSeg] = []
+    p0 = _pt(0.0, 0.0)
+    pm1 = _pt(r_mm * s45, r_mm * (1.0 - s45))
+    p1 = _pt(r_mm, r_mm)
+    ars.append((net_nm, lay_idx, width_mm, p0, pm1, p1))
+    p2 = _pt(r_mm, r_mm + h)
+    if h > 1e-5:
+        trs.append((net_nm, lay_idx, width_mm, p1, p2))
+    p3 = _pt(2.0 * r_mm, 2.0 * r_mm + h)
+    pm2 = _pt(r_mm * (2.0 - s45), r_mm + h + r_mm * s45)
+    ars.append((net_nm, lay_idx, width_mm, p2, pm2, p3))
+    p4 = _pt(3.0 * r_mm, r_mm + h)
+    pm3 = _pt(r_mm * (2.0 + s45), r_mm + h + r_mm * s45)
+    ars.append((net_nm, lay_idx, width_mm, p3, pm3, p4))
+    p5 = _pt(3.0 * r_mm, r_mm)
+    if h > 1e-5:
+        trs.append((net_nm, lay_idx, width_mm, p4, p5))
+    p6 = _pt(4.0 * r_mm, 0.0)
+    pm4 = _pt(r_mm * (4.0 - s45), r_mm * (1.0 - s45))
+    ars.append((net_nm, lay_idx, width_mm, p5, pm4, p6))
+    extra = 2.0 * h + (2.0 * math.pi - 4.0) * r_mm
+    return trs, ars, p6, extra
+
+
+def tune_single_ended_bus_lengths(
+    eb: ExtractedBoard,
+    groups: Sequence[SingleEndedMatchGroup],
+    tracks: List[TrackSeg],
+    arcs: List[ArcSeg],
+    vias: Sequence[ViaPt],
+    *,
+    board_thickness_mm: float = 1.6,
+) -> Tuple[List[TrackSeg], List[ArcSeg], Dict[str, Any]]:
+    """Tune single-ended parallel memory/QSPI byte-lanes using native rounded 90°-arc meanders."""
+    cur_tracks = list(tracks)
+    cur_arcs = list(arcs)
+    stats = {"se_groups_matched": 0, "se_nets_tuned": 0, "se_waves_added": 0}
+    if not groups:
+        return cur_tracks, cur_arcs, stats
+
+    clr_mm = eb.clearance_um / 1000.0
+    hclr_mm = max(eb.hole_clr_um, eb.clearance_um) / 1000.0
+    edge_clr_mm = eb.edge_clr_um / 1000.0
+    via_to_cu = max(eb.via_od_um / 2000.0 + clr_mm, eb.via_drill_um / 2000.0 + hclr_mm)
+    board_inset = eb.board_poly.buffer(-(edge_clr_mm + 0.02))
+
+    # Pre-index board pads once per layer for fast clearance queries
+    pad_by_l: Dict[int, List[Tuple[str, float, sh.Geometry]]] = {}
+    for pinfo in eb.pads.values():
+        for li_p, pg in pinfo.cu_polys.items():
+            if not pg.is_empty:
+                pad_by_l.setdefault(li_p, []).append((pinfo.net, max(clr_mm, pinfo.clearance_mm), pg))
+    pad_trees = {li_p: sh.STRtree([x[2] for x in lst]) for li_p, lst in pad_by_l.items() if lst}
+
+    for grp in groups:
+        lens = [
+            (nn, effective_net_length_mm(nn, cur_tracks, cur_arcs, vias, board_thickness_mm=board_thickness_mm))
+            for nn in grp.nets
+        ]
+        lens = [(nn, l_v) for nn, l_v in lens if l_v > 1.0]
+        if len(lens) < 4:
+            continue
+        sorted_l = sorted(l_v for _, l_v in lens)
+        # Match to 85th-percentile lane (avoids bloating the whole byte for one routed outlier)
+        target_len = sorted_l[min(len(sorted_l) - 1, int(round(0.85 * (len(sorted_l) - 1))))]
+        grp_tuned = False
+
+        for nn, l_now in lens:
+            need = target_len - l_now
+            if need <= grp.target_spread_mm:
+                continue
+            # Find longest straight segments on this net
+            cands = [
+                (math.hypot(v[0] - u[0], v[1] - u[1]), idx, li, w_c, u, v)
+                for idx, (tn, li, w_c, u, v) in enumerate(cur_tracks)
+                if tn == nn and math.hypot(v[0] - u[0], v[1] - u[1]) >= 2.0
+            ]
+            cands.sort(reverse=True)
+            if not cands:
+                continue
+
+            for seg_len, idx, li, w_c, u, v in cands[:4]:
+                r_mm = round(max(1.15 * w_c, 0.16), 4)
+                wave_pitch = 4.0 * r_mm
+                max_waves = min(6, int((seg_len - 0.35) // wave_pitch))
+                if max_waves < 1:
+                    continue
+                tx, ty = (v[0] - u[0]) / seg_len, (v[1] - u[1]) / seg_len
+                nx, ny = -ty, tx
+
+                foreign_tr = [
+                    (ow, sh.LineString([ou, ov]))
+                    for oi, (on, oli, ow, ou, ov) in enumerate(cur_tracks)
+                    if oi != idx and oli == li and on != nn
+                ]
+                foreign_ar = [
+                    (ow, sh.LineString(_arc_to_polyline(au, am, av, 6)))
+                    for on, ali, ow, au, am, av in cur_arcs
+                    if ali == li and on != nn
+                ]
+                f_tree = sh.STRtree([g for _, g in foreign_tr]) if foreign_tr else None
+                fa_tree = sh.STRtree([g for _, g in foreign_ar]) if foreign_ar else None
+
+                placed = False
+                for n_waves in range(max_waves, 0, -1):
+                    raw_amp = (need / n_waves - (2.0 * math.pi - 8.0) * r_mm) * 0.5
+                    amp_lo = 2.0 * r_mm
+                    amp_cap = min(1.8, max(amp_lo + 0.05, 1.10))
+                    if raw_amp < amp_lo:
+                        if n_waves == 1 and need >= 0.65 * (2.0 * math.pi - 4.0) * r_mm:
+                            raw_amp = amp_lo
+                        else:
+                            continue
+                    for start_side in (1.0, -1.0):
+                        for alternate in (True, False):
+                            for frac in (1.0, 0.72):
+                                amp_try = round(min(amp_cap, max(amp_lo, raw_amp * frac)), 4)
+                                s_lead = 0.5 * (seg_len - n_waves * wave_pitch)
+                                c_cur = (round(u[0] + s_lead * tx, 6), round(u[1] + s_lead * ty, 6))
+                                cand_tr: List[TrackSeg] = []
+                                cand_ar: List[ArcSeg] = []
+                                if math.hypot(c_cur[0] - u[0], c_cur[1] - u[1]) > 1e-5:
+                                    cand_tr.append((nn, li, w_c, u, c_cur))
+                                for wi in range(n_waves):
+                                    side_w = (start_side if (wi % 2 == 0) else -start_side) if alternate else start_side
+                                    w_tr, w_ar, c_cur, _ex = _build_single_arc_wave(
+                                        c_cur, tx, ty, nx, ny,
+                                        side=side_w, amp_mm=amp_try, r_mm=r_mm,
+                                        net_nm=nn, lay_idx=li, width_mm=w_c,
+                                    )
+                                    cand_tr.extend(w_tr)
+                                    cand_ar.extend(w_ar)
+                                if math.hypot(v[0] - c_cur[0], v[1] - c_cur[1]) > 1e-5:
+                                    cand_tr.append((nn, li, w_c, c_cur, v))
+
+                                u_geom = sh.union_all(
+                                    [sh.LineString([a, b]) for _, _, _, a, b in cand_tr]
+                                    + [sh.LineString(_arc_to_polyline(a, m, b, 6)) for _, _, _, a, m, b in cand_ar]
+                                )
+                                if not board_inset.covers(u_geom):
+                                    continue
+                                if any(u_geom.distance(hg) < hclr_mm + 0.5 * w_c + 0.01 for hg in eb.holes):
+                                    continue
+                                if any(u_geom.distance(kg) < 0.5 * w_c + 0.015 for kg in eb.keep_tracks.get(li, ())):
+                                    continue
+                                if any(vn != nn and u_geom.distance(sh.Point(vx, vy)) < via_to_cu + 0.5 * w_c + 0.01 for vn, vx, vy in vias):
+                                    continue
+                                ok_f = True
+                                if f_tree is not None:
+                                    for qi in f_tree.query(u_geom, predicate="dwithin", distance=w_c + clr_mm + 0.5):
+                                        ow, og = foreign_tr[qi]
+                                        if u_geom.distance(og) < 0.5 * (w_c + ow) + clr_mm + 0.01:
+                                            ok_f = False
+                                            break
+                                if ok_f and fa_tree is not None:
+                                    for qi in fa_tree.query(u_geom, predicate="dwithin", distance=w_c + clr_mm + 0.5):
+                                        ow, og = foreign_ar[qi]
+                                        if u_geom.distance(og) < 0.5 * (w_c + ow) + clr_mm + 0.01:
+                                            ok_f = False
+                                            break
+                                if ok_f and li in pad_trees:
+                                    p_list = pad_by_l[li]
+                                    for qi in pad_trees[li].query(u_geom, predicate="dwithin", distance=w_c + clr_mm + 0.5):
+                                        pn, pclr, pg = p_list[qi]
+                                        if pn != nn and u_geom.distance(pg) < pclr + 0.5 * w_c + 0.01:
+                                            ok_f = False
+                                            break
+                                if not ok_f:
+                                    continue
+                                if not _pours_ok(eb, li, u_geom.buffer(0.5 * w_c + clr_mm), {nn}):
+                                    continue
+
+                                cur_tracks[idx : idx + 1] = cand_tr
+                                cur_arcs.extend(cand_ar)
+                                stats["se_nets_tuned"] += 1
+                                stats["se_waves_added"] += n_waves
+                                grp_tuned = True
+                                placed = True
+                                break
+                            if placed:
+                                break
+                        if placed:
+                            break
+                    if placed:
+                        break
+                if placed:
+                    break
+        if grp_tuned:
+            stats["se_groups_matched"] += 1
 
     return cur_tracks, cur_arcs, stats

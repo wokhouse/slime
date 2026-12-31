@@ -1698,9 +1698,17 @@ def route_inmem(
         ))
 
     phys_cache: "OrderedDict[str, Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]]" = OrderedDict()
-    _PHYS_CACHE_MAX = 8
+    _PHYS_CACHE_MAX = 64
     from slime.nets import is_rf_or_clock_net
     from slime.physics.return_path import build_return_path_cost_bias
+
+    # Reusable pooled buffers for demoted-pair apelin cohesion (zero per-call 14-67 MiB allocations!)
+    _twin_bias_buf: Optional[np.ndarray] = None
+    _twin_tmp_x: Optional[np.ndarray] = None
+    _twin_tmp_y: Optional[np.ndarray] = None
+    _twin_dirty_slices: List[Tuple[int, int, int, int, int]] = []
+    _twin_pen_layers: List[int] = []
+    _lcosts_cache: Dict[str, List[float]] = {}
 
     n_rl = len(eb.route_layers)
     ref_plane_polys: Dict[int, sh.Geometry] = {}
@@ -2166,18 +2174,37 @@ def route_inmem(
                 pcost, pcost_x, pcost_y = get_phys_cost(jkey)
             else:
                 pcost, pcost_x, pcost_y = None, None, None
-            # Biomimetic apelin cohesion for demoted diff pairs: when partner net is already routed
-            # in PathFinder, softly attract this leg (0.58x) to hug its twin on the same layer!
-            if demoted_pair_partners and use_phys and jkey in demoted_pair_partners:
+            # Global Physarum per-layer flux prior (gently favors converged PH02 layer on 3L+ boards)
+            if eff_cfg.use_physarum and use_phys and phys_guide is not None and L >= 3 and hasattr(phys_guide, "net_layer_costs"):
+                lcosts_net = _lcosts_cache.get(jkey)
+                if lcosts_net is None:
+                    lcosts_net = phys_guide.net_layer_costs(eb, jkey, lcosts)
+                    _lcosts_cache[jkey] = lcosts_net
+            else:
+                lcosts_net = lcosts
+            # Biomimetic apelin cohesion for demoted diff pairs (pooled zero-alloc buffer, early iters only,
+            # admissible >= 0.72 floor, disabled under high congestion so it never fights PathFinder rip-up!)
+            if demoted_pair_partners and use_phys and present < 65.0 and jkey in demoted_pair_partners:
                 p_twin = demoted_pair_partners[jkey]
                 twin_r = routed.get(p_twin)
                 if twin_r is not None and len(twin_r[0]) > 0:
+                    nonlocal _twin_bias_buf, _twin_tmp_x, _twin_tmp_y
+                    if _twin_bias_buf is None:
+                        _twin_bias_buf = np.ones((L, eb.H, eb.W), dtype=np.float32)
+                    else:
+                        for li_d, y0_d, y1_d, x0_d, x1_d in _twin_dirty_slices:
+                            _twin_bias_buf[li_d, y0_d:y1_d, x0_d:x1_d] = 1.0
+                        for li_p in _twin_pen_layers:
+                            _twin_bias_buf[li_p].fill(1.0)
+                    _twin_dirty_slices.clear()
+                    _twin_pen_layers.clear()
+
                     step_mm_p = eb.step_um / 1000.0
-                    rad_c = max(2, int(round(0.95 / step_mm_p)))
-                    twin_bias = np.ones((L, eb.H, eb.W), dtype=np.float32)
-                    # Mild penalty for switching off partner's active layers, strong attraction beside partner
+                    rad_c = max(2, min(8, int(round(0.75 / step_mm_p))))
                     twin_layers: Set[int] = set()
-                    for u_t in twin_r[0]:
+                    # Stride by 2 cells (rad_c >= 2 ensures contiguous band at half the Python iterations!)
+                    pts_arr = twin_r[0]
+                    for u_t in pts_arr[::2]:
                         u_i = int(u_t)
                         if u_i >= L * N:
                             continue
@@ -2187,16 +2214,28 @@ def route_inmem(
                         twin_layers.add(li_t)
                         y0_t, y1_t = max(0, ty_t - rad_c), min(eb.H, ty_t + rad_c + 1)
                         x0_t, x1_t = max(0, tx_t - rad_c), min(eb.W, tx_t + rad_c + 1)
-                        twin_bias[li_t, y0_t:y1_t, x0_t:x1_t] = 0.56
+                        _twin_bias_buf[li_t, y0_t:y1_t, x0_t:x1_t] = 0.72
+                        _twin_dirty_slices.append((li_t, y0_t, y1_t, x0_t, x1_t))
                     for li_o in range(L):
                         if li_o not in twin_layers:
-                            twin_bias[li_o] = 1.25
-                    tb_flat = np.ascontiguousarray(twin_bias.ravel())
+                            _twin_bias_buf[li_o].fill(1.18)
+                            _twin_pen_layers.append(li_o)
+                    tb_flat = _twin_bias_buf.ravel()
                     if pcost_x is not None and pcost_y is not None:
-                        pcost_x = np.ascontiguousarray(np.clip(pcost_x * tb_flat, 0.35, 2.8), dtype=np.float32)
-                        pcost_y = np.ascontiguousarray(np.clip(pcost_y * tb_flat, 0.35, 2.8), dtype=np.float32)
+                        if _twin_tmp_x is None:
+                            _twin_tmp_x = np.empty_like(pcost_x)
+                            _twin_tmp_y = np.empty_like(pcost_y)
+                        np.multiply(pcost_x, tb_flat, out=_twin_tmp_x)
+                        np.clip(_twin_tmp_x, 0.70, 2.4, out=_twin_tmp_x)
+                        np.multiply(pcost_y, tb_flat, out=_twin_tmp_y)
+                        np.clip(_twin_tmp_y, 0.70, 2.4, out=_twin_tmp_y)
+                        pcost_x, pcost_y = _twin_tmp_x, _twin_tmp_y
                     elif pcost is not None:
-                        pcost = np.ascontiguousarray(np.clip(pcost * tb_flat, 0.35, 2.8), dtype=np.float32)
+                        if _twin_tmp_x is None:
+                            _twin_tmp_x = np.empty_like(pcost)
+                        np.multiply(pcost, tb_flat, out=_twin_tmp_x)
+                        np.clip(_twin_tmp_x, 0.70, 2.4, out=_twin_tmp_x)
+                        pcost = _twin_tmp_x
                     else:
                         pcost = tb_flat
             for comp in comps[1:]:
@@ -2221,7 +2260,7 @@ def route_inmem(
                 if multi_via_active:
                     p, w, vt_out = kh.route_branch(
                         nid, np.asarray(sources, np.int32), goal, bw, ww, lmask_net,
-                        present, lcosts, hf, via_cost_now, np.asarray(own_vias, np.int32),
+                        present, lcosts_net, hf, via_cost_now, np.asarray(own_vias, np.int32),
                         turn_cost=eff_cfg.turn_cost, phys_cost=pcost,
                         phys_cost_x=pcost_x, phys_cost_y=pcost_y,
                         own_via_types=np.asarray(own_vts, np.int32),
@@ -2230,7 +2269,7 @@ def route_inmem(
                 else:
                     p, w = kh.route_branch(
                         nid, np.asarray(sources, np.int32), goal, bw, ww, lmask_net,
-                        present, lcosts, hf, via_cost_now, np.asarray(own_vias, np.int32),
+                        present, lcosts_net, hf, via_cost_now, np.asarray(own_vias, np.int32),
                         turn_cost=eff_cfg.turn_cost, phys_cost=pcost,
                         phys_cost_x=pcost_x, phys_cost_y=pcost_y,
                     )
@@ -2608,10 +2647,17 @@ def route_inmem(
                 )
         straighten_s = time.perf_counter() - t_st
 
-        # P4 Slice 3: Local HiGHS Elastic Corridor Legalizer + Protocol-Gated Coupled Rounded-Arc Squigglies
+        # P4 Slice 3 + Phase B3: Local HiGHS Elastic Corridor LP + Coupled & Single-Ended Rounded-Arc Squigglies
+        from slime.route.elastic import (
+            arcs_to_cu_geoms,
+            discover_single_ended_match_groups,
+            legalize_fascicle_corridor,
+            tune_fascicle_bus_lengths,
+            tune_single_ended_bus_lengths,
+        )
+
         if diff_pair_hops or diff_pair_fascicles:
             from slime.route.diffpairs import tune_diff_pair_skew
-            from slime.route.elastic import legalize_fascicle_corridor, tune_fascicle_bus_lengths
 
             tune_checker = ExactViaChecker.from_copper(
                 eb,
@@ -2640,14 +2686,43 @@ def route_inmem(
                         flush=True,
                     )
             if diff_pair_hops:
+                # Refresh checker with emitted arcs so intra-pair bumps never touch bus arcs!
+                tune_checker_p = ExactViaChecker.from_copper(
+                    eb,
+                    list(tracks) + list(fixed_copper_tracks),
+                    list(vias) + list(fixed_copper_vias),
+                    extra_cu_geoms=list(fixed_copper_arcs) + arcs_to_cu_geoms(arcs),
+                    extra_via_specs=fixed_copper_via_specs,
+                ) if arcs else tune_checker
                 tracks, tune_stats = tune_diff_pair_skew(
                     eb,
                     diff_pair_hops,
                     tracks,
                     list(vias) + list(fixed_copper_vias),
-                    exact_checker=tune_checker,
+                    arcs=arcs,
+                    exact_checker=tune_checker_p,
                 )
                 straighten_stats["diff_pair_bumps"] = int(tune_stats.get("bumps_added", 0))
+
+        # Phase B3: Single-ended parallel memory/QSPI byte-lane rounded-arc matching (e.g. SDRAM DQ0..31)
+        if eff_cfg.auto_config:
+            dp_excl = {n for h in diff_pair_hops for n in (h.p_net, h.n_net)} | set(preseeded_net_names or ())
+            se_groups = discover_single_ended_match_groups(eb, exclude_nets=dp_excl)
+            if se_groups:
+                tracks, arcs, se_stats = tune_single_ended_bus_lengths(
+                    eb, se_groups, tracks, arcs, list(vias) + list(fixed_copper_vias),
+                )
+                straighten_stats["se_bus_waves"] = int(se_stats.get("se_waves_added", 0))
+                straighten_stats["se_bus_nets"] = int(se_stats.get("se_nets_tuned", 0))
+                if se_stats.get("se_waves_added", 0):
+                    print(
+                        f"[route] se-bus-match: groups={se_stats.get('se_groups_matched', 0)} "
+                        f"nets={se_stats.get('se_nets_tuned', 0)} waves={se_stats.get('se_waves_added', 0)} total_arcs={len(arcs)}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
+        all_inmem_arc_geoms = list(fixed_copper_arcs) + arcs_to_cu_geoms(arcs)
 
         # Place local return vias + HS return vias + pour stitching vias strictly per exact eligible pour/plane net (B7)
         # Never emit through-vias on a net locked to a single routing layer via layer_locked_nets!
@@ -2673,7 +2748,7 @@ def route_inmem(
                 all_stitch_tracks,
                 vias,
                 widths_to_stamp=(),
-                extra_cu_geoms=fixed_copper_arcs,
+                extra_cu_geoms=all_inmem_arc_geoms,
                 extra_via_specs=fixed_copper_via_specs,
             ) as kh_stitch:
                 if eff_cfg.auto_config:
@@ -3128,13 +3203,19 @@ def route_board(
                     bw_m, ww_m = _select_width_classes(eb, nn_m, eff_cfg.target_widths_mm, eff_cfg.min_widths_mm)
                     repair_max_w_idx = max(repair_max_w_idx, bw_m, ww_m)
 
-        def _rebuild_attempt_kh(tr_cur: Sequence[TrackSeg], vi_cur: Sequence[ViaPt]) -> KernelHandle:
+        from slime.route.elastic import arcs_to_cu_geoms as _arcs_to_cu_geoms
+
+        def _rebuild_attempt_kh(
+            tr_cur: Sequence[TrackSeg],
+            vi_cur: Sequence[ViaPt],
+            arc_geoms_cur: Optional[Sequence[Tuple[str, int, sh.Geometry]]] = None,
+        ) -> KernelHandle:
             return rebuild_kh_with_copper(
                 eb,
                 list(tr_cur) + preserved.tracks,
                 vi_cur,
                 max_width_idx=repair_max_w_idx,
-                extra_cu_geoms=preserved.arc_polys,
+                extra_cu_geoms=preserved.arc_polys if arc_geoms_cur is None else arc_geoms_cur,
                 extra_via_specs=preserved.via_specs,
             )
 
@@ -3201,6 +3282,7 @@ def route_board(
                 k = pcbnew()
                 dynamic_via_nodes: Dict[Tuple[str, float, float], int] = {}
                 kh = _rebuild_attempt_kh(tr_i, vi_i)
+                attempt_arc_polys = list(preserved.arc_polys) + _arcs_to_cu_geoms(res_i.arcs)
                 failed_s3_islands: Set[Tuple[str, float, float]] = set()
                 try:
                     kh_stale = False
@@ -3219,7 +3301,7 @@ def route_board(
                         prev_opens = cur_opens
                         if kh_stale:
                             kh.close()
-                            kh = _rebuild_attempt_kh(tr_i, vi_i)
+                            kh = _rebuild_attempt_kh(tr_i, vi_i, attempt_arc_polys)
                             dynamic_via_nodes.clear()
                             kh_stale = False
 
@@ -3244,7 +3326,7 @@ def route_board(
                             eb,
                             eligible_nets,
                             extra_tracks=preserved.tracks,
-                            extra_cu_geoms=preserved.arc_polys,
+                            extra_cu_geoms=attempt_arc_polys,
                             preserve_uuids=preserve_uuids_opt,
                         )
                         if n_tr_pruned:
@@ -3261,7 +3343,7 @@ def route_board(
 
                         if kh_stale:
                             kh.close()
-                            kh = _rebuild_attempt_kh(tr_i, vi_i)
+                            kh = _rebuild_attempt_kh(tr_i, vi_i, attempt_arc_polys)
                             dynamic_via_nodes.clear()
                             kh_stale = False
 
@@ -3561,6 +3643,7 @@ def route_board(
                 ):
                     break
                 dr_post = json.loads((out_dir / "drc-readonly.json").read_bytes())
+                final_arc_polys = list(preserved.arc_polys) + _arcs_to_cu_geoms(inmem_res.arcs)
                 vias, n_pruned = prune_dangling_vias(dr_post, vias, eligible_nets)
                 tracks, n_tr_pruned = prune_dangling_tracks(
                     dr_post,
@@ -3569,7 +3652,7 @@ def route_board(
                     eb,
                     eligible_nets,
                     extra_tracks=preserved.tracks,
-                    extra_cu_geoms=preserved.arc_polys,
+                    extra_cu_geoms=final_arc_polys,
                     preserve_uuids=preserve_uuids_opt,
                 )
                 tracks, snapped = snap_tracks_to_via_centers(dr_post, tracks, vias + preserved.vias, eb, eligible_nets)

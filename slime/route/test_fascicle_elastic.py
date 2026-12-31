@@ -130,8 +130,10 @@ class TestFascicleAndElastic(unittest.TestCase):
                 ("CSI_D1_P", 0, 0.15, (4.0, 11.15), (28.0, 11.15)),
                 ("CSI_D1_N", 0, 0.15, (4.0, 10.85), (28.0, 10.85)),
             ]
-            # 1. Elastic HiGHS corridor LP pushes lanes apart to open EMI/meander room
-            shifted, el_st = legalize_fascicle_corridor(eb, fascs, tracks, [])
+            # 1. Elastic HiGHS corridor LP with REAL ExactViaChecker (regression test for self-collision fix!)
+            from slime.route.components import ExactViaChecker
+            real_checker = ExactViaChecker.from_copper(eb, tracks, [])
+            shifted, el_st = legalize_fascicle_corridor(eb, fascs, tracks, [], exact_checker=real_checker)
             self.assertGreaterEqual(el_st["lanes_shifted"], 1)
 
             # 2. Protocol-gated bus matching emits concentric rounded-arc squigglies on shorter lane D0
@@ -143,6 +145,63 @@ class TestFascicleAndElastic(unittest.TestCase):
             l1_p = effective_net_length_mm("CSI_D1_P", tuned_tr, tuned_ar, [])
             self.assertAlmostEqual(l0_p, l0_n, places=3)  # exact coupled balance!
             self.assertLess(abs(l1_p - l0_p), 0.5)        # 4.0 mm spread collapsed!
+
+    def test_organ_capsule_all_layer_resist_and_murray_taper_and_se_bus_match(self) -> None:
+        import shapely as sh
+        from slime.route.elastic import discover_single_ended_match_groups, tune_single_ended_bus_lengths
+        from slime.route.physarum import LAYER_PLANE_DEDICATED, _apply_organ_capsule_resist
+        from slime.route.widen import _compute_murray_branch_scales
+
+        # 1. Organ capsule applies graded resistance ramp on BOTH outer AND inner signal layers (not 1.0!)
+        resist = np.ones((4, 30, 40), dtype=np.float32)
+        hull = sh.box(10.0, 10.0, 20.0, 20.0)
+        _apply_organ_capsule_resist(resist, 0.0, 0.0, 1.0, 40, 30, 4, [("U1", False, hull)], layer_roles=[0, LAYER_PLANE_DEDICATED, 0, 0])
+        self.assertGreater(float(resist[0, 15, 15]), 3.5)   # outer mounting face
+        self.assertEqual(float(resist[1, 15, 15]), 1.0)     # dedicated plane untouched
+        self.assertGreater(float(resist[2, 15, 15]), 2.2)   # inner signal layer ramped (no under-tunneling!)
+        self.assertLess(float(resist[2, 10, 15]), float(resist[2, 15, 15]))  # perimeter rim < center core!
+
+        # 2. Single-ended SDRAM byte-lane auto-discovery + rounded-arc bus matching + Murray's-Law tapering
+        with tempfile.TemporaryDirectory() as td:
+            pads = {}
+            net_ids = {}
+            net_pads = {}
+            tracks = []
+            for bit in range(4):
+                nm = f"/SODIMM/D0.D{bit}"
+                nid = bit + 1
+                y = 6.0 + bit * 3.0
+                x_end = 26.0 if bit == 3 else 20.0
+                pads[f"J1.{bit+1}"] = _pad(f"J1.{bit+1}", "J1", str(bit + 1), nm, nid, 4.0, y)
+                pads[f"U1.{bit+1}"] = _pad(f"U1.{bit+1}", "U1", str(bit + 1), nm, nid, x_end, y)
+                net_ids[nm] = nid
+                net_pads[nm] = [f"J1.{bit+1}", f"U1.{bit+1}"]
+                tracks.append((nm, 0, 0.15, (4.0, y), (x_end, y)))
+            # Add a 4-load power tree for Murray's-Law tapering check
+            pads["J2.1"] = _pad("J2.1", "J2", "1", "+5V", 10, 4.0, 24.0)
+            pads["U2.1"] = _pad("U2.1", "U2", "1", "+5V", 10, 16.0, 24.0)
+            pads["U3.1"] = _pad("U3.1", "U3", "1", "+5V", 10, 24.0, 22.0)
+            pads["U4.1"] = _pad("U4.1", "U4", "1", "+5V", 10, 24.0, 26.0)
+            net_ids["+5V"] = 10
+            net_pads["+5V"] = ["J2.1", "U2.1", "U3.1", "U4.1"]
+            pwr_tracks = [
+                ("+5V", 0, 0.20, (4.0, 24.0), (16.0, 24.0)),   # trunk carrying 3 loads
+                ("+5V", 0, 0.20, (16.0, 24.0), (24.0, 22.0)),  # leaf carrying 1 load
+                ("+5V", 0, 0.20, (16.0, 24.0), (24.0, 26.0)),  # leaf carrying 1 load
+            ]
+            eb = _board(Path(td), pads, net_ids, net_pads)
+
+            groups = discover_single_ended_match_groups(eb)
+            self.assertEqual(len(groups), 1)
+            self.assertEqual(groups[0].family, "sdram_byte")
+            se_tr, se_ar, se_st = tune_single_ended_bus_lengths(eb, groups, tracks, [], [])
+            self.assertGreaterEqual(se_st["se_waves_added"], 3)
+            self.assertGreater(len(se_ar), 0)
+
+            scales = _compute_murray_branch_scales(eb, pwr_tracks, [], {"+5V"})
+            self.assertAlmostEqual(scales[0], 1.0, places=3)   # full-width trunk
+            self.assertLess(scales[1], 0.80)                   # tapered leaf stem!
+            self.assertLess(scales[2], 0.80)
 
 
 if __name__ == "__main__":

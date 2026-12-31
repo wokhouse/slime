@@ -6,7 +6,7 @@ sparse LU fallback.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
 import math
 import struct
@@ -371,6 +371,39 @@ class PhysarumGuide:
     layer_specs: Tuple[LayerSpec, ...] = ()
     via_specs: Tuple[ViaTypeSpec, ...] = ()
     plane_cut: Optional[np.ndarray] = None  # optional float32[L, ny, nx] dedicated-plane antipad density
+    _flow_sum_cache: Optional[np.ndarray] = field(default=None, init=False, repr=False)
+
+    def _get_flow_sum(self) -> np.ndarray:
+        """Sum of distinct commodity normalized flow maps (fixes apples-vs-oranges `tot - own` subtraction)."""
+        if self._flow_sum_cache is None:
+            acc = np.zeros_like(self.total_vein, dtype=np.float32)
+            seen_ids: Set[int] = set()
+            for arr in self.net_flow.values():
+                aid = id(arr)
+                if aid not in seen_ids and arr.shape == acc.shape:
+                    seen_ids.add(aid)
+                    acc += arr
+            self._flow_sum_cache = np.maximum(acc, 1e-6)
+        return self._flow_sum_cache
+
+    def net_layer_costs(self, eb: ExtractedBoard, net_name: str, base_lcosts: Sequence[float]) -> List[float]:
+        """Derive a gentle per-layer assignment prior from converged PH02 per-layer flux share."""
+        arr = self.net_flow.get(net_name)
+        if arr is None or len(base_lcosts) <= 1:
+            return list(base_lcosts)
+        lay_map = self._resolve_layer_map(eb)
+        shares = [float(arr[lay_map[li]].sum()) for li in range(len(base_lcosts))]
+        tot = sum(shares)
+        if tot <= 1e-6:
+            return list(base_lcosts)
+        mean_s = 1.0 / len(base_lcosts)
+        out: List[float] = []
+        for li, bc in enumerate(base_lcosts):
+            frac = shares[li] / tot
+            # Preferred Physarum layer gets slight discount (-0.08), unused layer mild nudge (+0.10)
+            delta = -0.10 * (frac - mean_s) / max(mean_s, 0.25)
+            out.append(max(0.0, float(bc) + max(-0.08, min(0.12, delta))))
+        return out
 
     @property
     def has_hv_bias(self) -> bool:
@@ -427,9 +460,12 @@ class PhysarumGuide:
         own_src = self.net_flow.get(net_name)
         if own_src is not None:
             own_up = own_src[lay_map][:, iy_p[:, None], ix_p[None, :]]
+            fsum_up = self._get_flow_sum()[lay_map][:, iy_p[:, None], ix_p[None, :]]
+            own_contrib = tot_up * (own_up / fsum_up)
         else:
             own_up = np.zeros_like(tot_up)
-        foreign_up = np.maximum(0.0, tot_up - own_up)
+            own_contrib = np.zeros_like(tot_up)
+        foreign_up = np.maximum(0.0, tot_up - own_contrib)
         mod = np.clip(1.0 - own_gain * own_up + foreign_gain * foreign_up, lo, hi).astype(np.float32)
         if not directional:
             return np.ascontiguousarray(mod.ravel())
@@ -490,8 +526,9 @@ class PhysarumGuide:
         iy_s = np.clip(np.floor((ys_r - slot_mm * ny_u - self.y0_mm) / self.pitch_mm).astype(np.int32), 0, self.ny - 1)
 
         fasc_up = own_src[lay_map][:, iy_p[:, None], ix_p[None, :]]
+        fsum_up = self._get_flow_sum()[lay_map][:, iy_p[:, None], ix_p[None, :]]
         slot_up = own_src[lay_map][:, iy_s[:, None], ix_s[None, :]]
-        foreign_up = np.maximum(0.0, tot_up - fasc_up)
+        foreign_up = np.maximum(0.0, tot_up - tot_up * (fasc_up / fsum_up))
         mod = np.clip(1.0 - own_gain * slot_up + foreign_gain * foreign_up, lo, hi).astype(np.float32)
         return np.ascontiguousarray(mod.ravel())
 
@@ -909,6 +946,63 @@ def _solve_physarum_scipy(
     return total_norm, flows_norm, n_nodes
 
 
+def _apply_organ_capsule_resist(
+    resist: np.ndarray,
+    bx0: float,
+    by0: float,
+    pitch_mm: float,
+    nx: int,
+    ny: int,
+    n_layers: int,
+    fp_capsules: Sequence[Tuple[str, bool, sh.Geometry]],
+    layer_roles: Optional[Sequence[int]] = None,
+) -> None:
+    """Biomimetic organ-capsule impedance: graded all-layer signed-distance ramp inside IC/BGA pad hulls.
+
+    - Mounting outer face rises to `1.0 + 3.2 * ramp` toward package center (up to 4.2x).
+    - Inner signal layers & opposite face rise to `1.0 + 1.8 * ramp` (up to 2.8x) instead of 1.0x!
+    Physics payoff: interior pins exit radially to the nearest perimeter rim while through-transit
+    arteries wrap cleanly around the package outside instead of tunneling under the die.
+    """
+    if not fp_capsules:
+        return
+    xs = bx0 + (np.arange(nx, dtype=np.float64) + 0.5) * pitch_mm
+    ys = by0 + (np.arange(ny, dtype=np.float64) + 0.5) * pitch_mm
+
+    for _ref, is_back, hull in fp_capsules:
+        if hull is None or hull.is_empty or hull.area < 4.0:
+            continue
+        gx0, gy0, gx1, gy1 = hull.bounds
+        ix0 = max(0, int(math.floor((gx0 - bx0) / pitch_mm)))
+        iy0 = max(0, int(math.floor((gy0 - by0) / pitch_mm)))
+        ix1 = min(nx, int(math.ceil((gx1 - bx0) / pitch_mm)) + 1)
+        iy1 = min(ny, int(math.ceil((gy1 - by0) / pitch_mm)) + 1)
+        if ix0 >= ix1 or iy0 >= iy1:
+            continue
+        sub_x = xs[ix0:ix1]
+        sub_y = ys[iy0:iy1]
+        gx_m, gy_m = np.meshgrid(sub_x, sub_y)
+        pts = sh.points(gx_m.ravel(), gy_m.ravel())
+        inside = sh.contains(hull, pts).reshape(iy1 - iy0, ix1 - ix0)
+        if not np.any(inside):
+            continue
+        # Smooth interior depth ramp (0 at perimeter rim -> 1 at >= 2.2 mm inside the hull)
+        bnd = hull.boundary
+        dists = np.zeros_like(gx_m, dtype=np.float32)
+        in_idx = np.flatnonzero(inside)
+        if in_idx.size > 0:
+            d_vals = sh.distance(pts[in_idx], bnd)
+            dists.ravel()[in_idx] = np.clip(d_vals / 2.2, 0.15, 1.0).astype(np.float32)
+
+        mount_li = (n_layers - 1) if (is_back and n_layers > 1) else 0
+        for li in range(n_layers):
+            if layer_roles is not None and layer_roles[li] == LAYER_PLANE_DEDICATED:
+                continue
+            gain = 3.2 if li == mount_li else 1.8
+            r_add = np.where(inside, 1.0 + gain * dists, 1.0).astype(np.float32)
+            resist[li, iy0:iy1, ix0:ix1] = np.maximum(resist[li, iy0:iy1, ix0:ix1], r_add)
+
+
 def _mark_geom_bbox(
     mask: np.ndarray,
     geom: sh.Geometry,
@@ -1043,6 +1137,10 @@ def solve_physarum_2layer(
     resist = np.ones((n_layers, ny, nx), dtype=np.float32)
     resist[0] = np.where(front_body, 3.2, 1.0).astype(np.float32)
     resist[1] = np.where(back_body, 3.2, 1.28).astype(np.float32)
+    _apply_organ_capsule_resist(
+        resist, bx0, by0, pitch_mm, nx, ny, n_layers,
+        getattr(eb, "fp_capsules", ()),
+    )
 
     n_nodes = int(valid.sum())
     url = resolve_remote_url(remote_url)
@@ -2195,6 +2293,11 @@ def solve_physarum_nlayer(
         resist[0] = np.where(front_body, 3.2, 1.0).astype(np.float32)
     if n_layers > 1 and ls_list[n_layers - 1].role != LAYER_PLANE_DEDICATED:
         resist[n_layers - 1] = np.where(back_body, 3.2, resist[n_layers - 1]).astype(np.float32)
+    _apply_organ_capsule_resist(
+        resist, bx0, by0, pitch_mm, nx, ny, n_layers,
+        getattr(eb, "fp_capsules", ()),
+        layer_roles=[ls.role for ls in ls_list],
+    )
 
     n_nodes = int(valid.sum())
     url = resolve_remote_url(remote_url)

@@ -583,6 +583,7 @@ class ExactViaChecker:
         width_mm: float,
         *,
         tol_mm: float = 0.0,
+        exclude_nets: Optional[Set[str]] = None,
     ) -> bool:
         """Verify a candidate bridge/escape segment on `layer_ridx` clears all foreign copper, holes, and keepouts."""
         if math.hypot(u_pt[0] - v_pt[0], u_pt[1] - v_pt[1]) < 1e-6:
@@ -601,7 +602,7 @@ class ExactViaChecker:
                     continue
                 if rli_o is not None and rli_o != layer_ridx:
                     continue
-                if onet is not None and onet == owner_net:
+                if onet is not None and (onet == owner_net or (exclude_nets is not None and onet in exclude_nets)):
                     continue
                 if line.distance(og_) < hw + slim - tol_mm:
                     return False
@@ -610,7 +611,7 @@ class ExactViaChecker:
                 continue
             if rli_o is not None and rli_o != layer_ridx:
                 continue
-            if onet is not None and onet == owner_net:
+            if onet is not None and (onet == owner_net or (exclude_nets is not None and onet in exclude_nets)):
                 continue
             if line.distance(og_) < hw + slim - tol_mm:
                 return False
