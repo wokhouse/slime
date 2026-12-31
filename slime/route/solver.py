@@ -2298,7 +2298,8 @@ def route_inmem(
                                 min(eb.W - 1, max(c_bb[2], max(ep_xs) + 8)),
                                 min(eb.H - 1, max(c_bb[3], max(ep_ys) + 8)),
                             )
-                        lm1 = lmask_net & (corr_net.preferred_layer_mask | ep_lmask) if present < 35.0 else lmask_net
+                        _is_tight_spine = bin(corr_net.preferred_layer_mask).count("1") <= 2
+                        lm1 = lmask_net & (corr_net.preferred_layer_mask | ep_lmask) if present < (55.0 if _is_tight_spine else 35.0) else lmask_net
                         if lm1 == 0:
                             lm1 = lmask_net
                         _win_stats["r1_try"] += 1
@@ -3035,6 +3036,7 @@ def route_board(
             dedicated_plane_layers=raw_cfg.dedicated_plane_layers,
             max_grid_cells=raw_cfg.max_grid_cells,
             extra_widths_um=extra_min_widths,
+            allow_auto_coarsen=(raw_cfg.step_um == 0 or (raw_cfg.auto_config and raw_cfg.step_um == DEFAULT_STEP_UM)),
         )
         # Apply unscoped and outer-layer .kicad_dru netclass track_width minima during routing so
         # outer tracks get full clearance; emit.py clamps inner layers down to any narrower inner rule.
@@ -3172,8 +3174,12 @@ def route_board(
                 flush=True,
             )
 
+        from .elastic import discover_single_ended_match_groups as _disc_se_early
+        _se_excl_early = {n for h in dp_hops_all for n in (h.p_net, h.n_net)} | preseeded_net_names | preserved.nets
+        se_groups_early = _disc_se_early(eb, exclude_nets=_se_excl_early) if eff_cfg.auto_config else []
+
         shared_slime_plan: Optional[SlimePlan] = (
-            build_slime_plan(eb, shared_phys_guide, fascicles=dp_fascicles_all)
+            build_slime_plan(eb, shared_phys_guide, fascicles=dp_fascicles_all, se_groups=se_groups_early)
             if shared_phys_guide is not None
             else None
         )

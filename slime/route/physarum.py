@@ -694,10 +694,11 @@ def build_slime_plan(
     guide: PhysarumGuide,
     *,
     fascicles: Sequence[Any] = (),
+    se_groups: Sequence[Any] = (),
     corridor_thresh: float = 0.22,
     pad_margin_mm: float = 2.5,
 ) -> SlimePlan:
-    """Extract a compact, zero-`pcbnew` `SlimePlan` (corridors + disjoint fascicle layer spines) from `PhysarumGuide`."""
+    """Extract a compact, zero-`pcbnew` `SlimePlan` (corridors + disjoint fascicle & SE-bus layer spines) from `PhysarumGuide`."""
     lay_map = tuple(guide._resolve_layer_map(eb))
     L_eb = len(eb.route_layers)
     step_mm = eb.step_um / 1000.0
@@ -707,6 +708,7 @@ def build_slime_plan(
     # 1. Assign disjoint preferred signal layers across competing M >= 2 fascicles on 3L+ boards
     fasc_spines: Dict[str, FascicleSpine] = {}
     hop_to_fasc: Dict[str, Tuple[Any, int]] = {}
+    se_net_pref: Dict[str, Tuple[int, Tuple[float, ...]]] = {}
     layer_load = [0] * L_eb
 
     multi_fascs = [f for f in fascicles if len(f.hops) >= 2]
@@ -757,6 +759,41 @@ def build_slime_plan(
             hop_to_fasc[h.p_net] = (f, li_h)
             hop_to_fasc[h.n_net] = (f, li_h)
             hop_to_fasc[h.pair_id] = (f, li_h)
+
+    # 1b. Assign ONE shared primary signal layer per matched single-ended bus group (layer & via parity)
+    for grp in sorted(se_groups, key=lambda x: -len(x.nets)):
+        if L_eb < 3 or len(grp.nets) < 4:
+            continue
+        g_pad_mask = 0
+        g_shares = [0.0] * L_eb
+        for nn in grp.nets:
+            for pk in eb.net_pads.get(nn, ()):
+                pd = eb.pads.get(pk)
+                if pd is not None:
+                    for pli in pd.layers:
+                        g_pad_mask |= (1 << pli)
+            arr_n = guide.net_flow.get(nn)
+            if arr_n is not None:
+                for li in range(L_eb):
+                    g_shares[li] += float(arr_n[lay_map[li]].sum())
+        tot_g = sum(g_shares)
+        if tot_g <= 1e-6:
+            continue
+        # If all endpoints lie on one single surface layer and it carries >= 15% flux, prefer zero-via routing there;
+        # otherwise pick the single highest-flux stripline layer (lowest load tie-break) so every bit shares equal vias.
+        ep_lays = [li for li in range(L_eb) if (g_pad_mask & (1 << li))]
+        if len(ep_lays) == 1 and (g_shares[ep_lays[0]] / tot_g) >= 0.15 and layer_load[ep_lays[0]] == 0:
+            pick_li = ep_lays[0]
+        else:
+            pick_li = min(range(L_eb), key=lambda li: (layer_load[li], -(g_shares[li] / tot_g)))
+        layer_load[pick_li] += 1
+        g_pref_mask = (1 << pick_li) | g_pad_mask
+        g_deltas = tuple(
+            -0.08 if li == pick_li else (0.35 if (g_pad_mask & (1 << li)) else 0.45)
+            for li in range(L_eb)
+        )
+        for nn in grp.nets:
+            se_net_pref[nn] = (g_pref_mask, g_deltas)
 
     # 2. Extract compact per-key SlimeCorridors
     corridors: Dict[str, SlimeCorridor] = {}
@@ -826,14 +863,26 @@ def build_slime_plan(
                 normal_xy=f_obj.normal_xy,
             )
         else:
-            corridors[key] = SlimeCorridor(
-                key=key,
-                coarse_bbox=(cy0, cx0, cy1, cx1),
-                tight_bbox_cells=(bx0, by0, bx1, by1),
-                preferred_layer_mask=pref_m,
-                layer_costs_delta=tuple(deltas),
-                flow_crop_fp16=crop_fp16,
-            )
+            se_info = se_net_pref.get(key)
+            if se_info is not None:
+                se_mask, se_deltas = se_info
+                corridors[key] = SlimeCorridor(
+                    key=key,
+                    coarse_bbox=(cy0, cx0, cy1, cx1),
+                    tight_bbox_cells=(bx0, by0, bx1, by1),
+                    preferred_layer_mask=se_mask,
+                    layer_costs_delta=se_deltas,
+                    flow_crop_fp16=crop_fp16,
+                )
+            else:
+                corridors[key] = SlimeCorridor(
+                    key=key,
+                    coarse_bbox=(cy0, cx0, cy1, cx1),
+                    tight_bbox_cells=(bx0, by0, bx1, by1),
+                    preferred_layer_mask=pref_m,
+                    layer_costs_delta=tuple(deltas),
+                    flow_crop_fp16=crop_fp16,
+                )
 
     return SlimePlan(guide=guide, route_layer_map=lay_map, corridors=corridors, fascicles=fasc_spines)
 

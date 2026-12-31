@@ -415,10 +415,17 @@ def _resolve_decoupling_relations(
             reasons[cap_ref] = f"rail_hub({rail})"
             assigned_load[(best, rail)] += 1
 
-    # Spread caps evenly across distinct supply pads of each owner
+    # Spread caps evenly across distinct supply pads of each owner; smallest footprint area first
+    # so 0402 local decoupling caps claim distinct innermost balls ahead of bulk capacitors.
     owner_pin_load: Dict[Tuple[str, str], int] = defaultdict(int)
     decoupling_pins: Dict[str, Tuple[str, str]] = {}
-    for cap_ref, rail, _rpad, _gpad in sorted(caps):
+    for cap_ref, rail, _rpad, _gpad in sorted(
+        caps,
+        key=lambda item: (
+            round(float(spec.parts[item[0]].court0.area) / (1e12), 4) if item[0] in spec.parts and not spec.parts[item[0]].court0.is_empty else 999.0,
+            item[0],
+        ),
+    ):
         own = owners.get(cap_ref)
         if not own or own not in spec.parts:
             continue

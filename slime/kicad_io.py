@@ -196,7 +196,7 @@ def _is_placement_rule_area(zone, cu_layer: int) -> bool:
     return bool(zone.GetDoNotAllowPads() or zone.GetDoNotAllowFootprints())
 
 
-def _drills(k, fp, face, gap_nm):
+def _drills(k, fp, face, gap_nm, *, cu_layer=None):
     for i, d in enumerate(fp.Pads()):
         sz = d.GetDrillSize()
         if sz.x > 0 or sz.y > 0:
@@ -206,6 +206,15 @@ def _drills(k, fp, face, gap_nm):
             poly = shape_poly_set_to_shapely(hole, unit="nm", fix_invalid=True, allow_empty=True)
             if poly.is_empty:
                 raise ValueError(f"{fp.GetReference()}: empty drill geometry for pad {i}")
+            # Include the THT pad's copper annular ring on `cu_layer` so opposite-face
+            # SMD parts never land on top of through-hole copper rings or mask apertures.
+            if cu_layer is not None and d.FlashLayer(cu_layer):
+                cu_s = k.SHAPE_POLY_SET()
+                d.TransformShapeToPolygon(cu_s, cu_layer, 0, 250, k.ERROR_OUTSIDE)
+                cu_s.Unfracture()
+                cu_p = shape_poly_set_to_shapely(cu_s, unit="nm", fix_invalid=True, allow_empty=True)
+                if not cu_p.is_empty:
+                    poly = _single(sh.unary_union([poly, cu_p]))
             yield ObstacleSpec(
                 f"drill:{fp.GetReference()}:{i}",
                 face,
@@ -213,6 +222,53 @@ def _drills(k, fp, face, gap_nm):
                 gap_nm,
                 "drill",
             )
+
+
+def _opp_array_via_escape_obstacles(ref: str, pads: list[PadSpec], face: str, edge: sh.Geometry) -> list[ObstacleSpec]:
+    """Reserve one diagonal dogbone via-escape site per interior connected pad of an opposite-face SMD array (BGA/LGA).
+
+    Interior balls surrounded on all 4 cardinal sides can only escape through a via in the
+    diagonal cavity `(x + pitch/2, y + pitch/2)`. Keeping that tiny 0.22 mm radius site clear
+    of opposite-face SMD paste pads guarantees clean 0-open via-in-cavity escape without pushing
+    decoupling caps outside the ball field.
+    """
+    if len(pads) < 16:
+        return []
+    pts = [(p.x0_nm, p.y0_nm) for p in pads]
+    nn_dists: list[float] = []
+    for i, (xi, yi) in enumerate(pts):
+        best = float("inf")
+        for j, (xj, yj) in enumerate(pts):
+            if i == j:
+                continue
+            d = math.hypot(xi - xj, yi - yj)
+            if 0.25 * NM <= d < best:
+                best = d
+        if math.isfinite(best):
+            nn_dists.append(best)
+    if len(nn_dists) < 16:
+        return []
+    nn_dists.sort()
+    pitch_nm = nn_dists[len(nn_dists) // 2]
+    if not (0.40 * NM <= pitch_nm <= 1.27 * NM):
+        return []
+    rad_nm = round(0.22 * NM)
+    gap_nm = round(0.08 * NM)
+    half_p = round(0.5 * pitch_nm)
+    nbr_lim = 1.25 * pitch_nm
+    out: list[ObstacleSpec] = []
+    for i, pd in enumerate(pads):
+        if not pd.net:
+            continue
+        xi, yi = pts[i]
+        # True interior array ball: at least 4 close cardinal neighbors
+        n_close = sum(1 for j, (xj, yj) in enumerate(pts) if j != i and math.hypot(xi - xj, yi - yj) <= nbr_lim)
+        if n_close < 4:
+            continue
+        dot = _clip_to_edge(sh.Point(xi + half_p, yi + half_p).buffer(rad_nm, quad_segs=6), edge)
+        if not dot.is_empty:
+            out.append(ObstacleSpec(f"via_esc:{ref}:{pd.num}", face, dot, gap_nm, "via_escape"))
+    return out
 
 
 def load_kicad_board(
@@ -289,8 +345,9 @@ def load_kicad_board(
                 or (fix_mounting and role == "mounting")
             )
             if fixed:
-                # Drills pass through the board even when their owner isn't an anchor.
-                obstacles.extend(_drills(k, fp, face, round(copper_gap_mm * NM)))
+                # Drills + their copper annular rings pass through the board even when opposite-face.
+                tht_gap_nm = round(max(copper_gap_mm, 0.22 if opposite else copper_gap_mm) * NM)
+                obstacles.extend(_drills(k, fp, face, tht_gap_nm, cu_layer=cu if opposite else None))
                 # Mounting holes (H*) carry mechanical head/standoff courtyards on BOTH faces.
                 if mount_courtyards_both_faces and role == "mounting" and opposite:
                     opp_court_layer = k.F_CrtYd if side == "F" else k.B_CrtYd
@@ -340,9 +397,13 @@ def load_kicad_board(
                 continue
             pos = fp.GetPosition()
             if opposite:
-                # Keep pin positions for attraction, but *no* same-face occupancy.
+                # Keep pin positions for attraction, but *no* same-face occupancy; reserve
+                # diagonal dogbone via-escape sites for interior pads of dense SMD arrays.
+                raw_ref = ref
                 ref = "OPP_" + ref
                 pads, fab, court = _pads(k, fp, None), None, sh.Polygon()
+                if pad_count >= 16 and all(d.GetDrillSize().x == 0 and d.GetDrillSize().y == 0 for d in fp.Pads()):
+                    obstacles.extend(_opp_array_via_escape_obstacles(raw_ref, pads, face, edge))
             else:
                 pads = _pads(k, fp, cu)
                 fab = _body(k, fp, fab_layer)

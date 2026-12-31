@@ -729,9 +729,21 @@ class SingleEndedMatchGroup:
     target_spread_mm: float = 1.0
 
 
-_SE_BYTE_DQ_RE = re.compile(r"^(?:.*/)?(?:(?:DDR\d*|SDRAM|FMC|EMIF)[_.-]?)?DQ(\d+)$", re.IGNORECASE)
+_SE_BYTE_DQ_RE = re.compile(
+    r"^(?:.*/)?(?:(?:LP)?DDR\d*|SDRAM|FMC|EMIF)[_.-]?DQ(\d+)(?:[_.-]([A-Za-z]\w*))?$"
+    r"|^(?:.*/)?DQ(\d+)(?:[_.-]([A-Za-z]\w*))?$",
+    re.IGNORECASE,
+)
+_SE_BYTE_DM_RE = re.compile(
+    r"^(?:.*/)?(?:(?:LP)?DDR\d*|SDRAM|FMC|EMIF)?[_.-]?(?:DMI|DQM|DM)[_.-]?(\d+)([A-Za-z]\w*)?$",
+    re.IGNORECASE,
+)
 _SE_BYTE_D_RE = re.compile(r"^(?:.*/)?D(\d+)\.D(\d+)$", re.IGNORECASE)
 _SE_QSPI_RE = re.compile(r"^(?:.*/)?(QSPI|OSPI|SDIO|SDMMC)[_.-]?(?:D|IO|SD|DAT)(\d+)$", re.IGNORECASE)
+_SE_STROBE_RE = re.compile(
+    r"^(?:.*/)?(?:(?:LP)?DDR\d*|SDRAM)?[_.-]?DQ[_.-]?S(\d+)(?:[_.-]?([A-Za-z]))?[_.-]?([PN]|[+-])$",
+    re.IGNORECASE,
+)
 
 
 def discover_single_ended_match_groups(
@@ -739,12 +751,13 @@ def discover_single_ended_match_groups(
     *,
     exclude_nets: Optional[Set[str]] = None,
 ) -> List[SingleEndedMatchGroup]:
-    """Auto-discover single-ended parallel byte-lane / QSPI match groups (e.g., SDRAM `DQ0..31`, `D0.D0..D3.D7`)."""
+    """Auto-discover single-ended parallel byte-lane / QSPI match groups (e.g., SDRAM/DDR `DQ0..31`, `DQ00_A..DQ07_A` + `DMI_0A`, `D0.D0..D3.D7`)."""
     from collections import defaultdict
     from slime.nets import is_ground_net, is_power_net, signal_basename
 
     excl = exclude_nets or set()
     buckets: Dict[Tuple[str, str], List[str]] = defaultdict(list)
+    dm_candidates: List[Tuple[int, str, str]] = []
     for nn in sorted(eb.net_ids):
         if nn in excl or is_ground_net(nn) or is_power_net(nn):
             continue
@@ -753,9 +766,20 @@ def discover_single_ended_match_groups(
         leaf = signal_basename(nn)
         m_dq = _SE_BYTE_DQ_RE.match(leaf)
         if m_dq:
-            bit = int(m_dq.group(1))
+            bit_s = m_dq.group(1) if m_dq.group(1) is not None else m_dq.group(3)
+            ch_s = (m_dq.group(2) if m_dq.group(1) is not None else m_dq.group(4)) or ""
+            ch_norm = ch_s.upper().lstrip("_.-")
+            bit = int(bit_s)
             if bit < 64:
-                buckets[("sdram_byte", f"DQ_B{bit // 8}")].append(nn)
+                key_s = f"DQ_B{bit // 8}_{ch_norm}" if ch_norm else f"DQ_B{bit // 8}"
+                buckets[("sdram_byte", key_s)].append(nn)
+                continue
+        m_dm = _SE_BYTE_DM_RE.match(leaf)
+        if m_dm:
+            byte_i = int(m_dm.group(1))
+            ch_norm = (m_dm.group(2) or "").upper().lstrip("_.-")
+            if byte_i < 8:
+                dm_candidates.append((byte_i, ch_norm, nn))
                 continue
         m_d = _SE_BYTE_D_RE.match(nn)
         if m_d:
@@ -766,6 +790,17 @@ def discover_single_ended_match_groups(
         if m_q:
             pfx = m_q.group(1).upper()
             buckets[("qspi", pfx)].append(nn)
+
+    # Fold byte data-mask nets (DMI_0A / DM0) into their matching DQ byte lane when that byte lane exists
+    for byte_i, ch_norm, nn in dm_candidates:
+        key_exact = f"DQ_B{byte_i}_{ch_norm}" if ch_norm else f"DQ_B{byte_i}"
+        if ("sdram_byte", key_exact) in buckets:
+            buckets[("sdram_byte", key_exact)].append(nn)
+        elif not ch_norm:
+            for (fam, k), lst in buckets.items():
+                if fam == "sdram_byte" and k == f"DQ_B{byte_i}":
+                    lst.append(nn)
+                    break
 
     groups: List[SingleEndedMatchGroup] = []
     for (fam, key), nets in sorted(buckets.items()):
@@ -862,8 +897,24 @@ def tune_single_ended_bus_lengths(
         if len(lens) < 4:
             continue
         sorted_l = sorted(l_v for _, l_v in lens)
-        # Match to 85th-percentile lane (avoids bloating the whole byte for one routed outlier)
-        target_len = sorted_l[min(len(sorted_l) - 1, int(round(0.85 * (len(sorted_l) - 1))))]
+        # Match to max (or 90th-pct when wide spread) and include companion byte strobe DQS if routed
+        target_len = sorted_l[-1] if (sorted_l[-1] - sorted_l[0]) <= 8.0 else sorted_l[min(len(sorted_l) - 1, int(round(0.85 * (len(sorted_l) - 1))))]
+        if grp.family == "sdram_byte":
+            m_b = re.search(r"DQ_B(\d+)(?:_([A-Za-z]))?$", grp.group_id)
+            if m_b:
+                bi_s, ch_s = m_b.group(1), (m_b.group(2) or "").upper()
+                from slime.nets import signal_basename as _sb
+                strobe_lens = []
+                for nn_s in eb.net_ids:
+                    ms = _SE_STROBE_RE.match(_sb(nn_s))
+                    if ms and ms.group(1) == bi_s and (not ch_s or not ms.group(2) or ms.group(2).upper() == ch_s):
+                        sl_v = effective_net_length_mm(nn_s, cur_tracks, cur_arcs, vias, board_thickness_mm=board_thickness_mm)
+                        if sl_v > 1.0:
+                            strobe_lens.append(sl_v)
+                if strobe_lens:
+                    st_med = sum(strobe_lens) / len(strobe_lens)
+                    if st_med <= target_len + 6.0:
+                        target_len = max(target_len, st_med)
         grp_tuned = False
 
         for nn, l_now in lens:
@@ -883,7 +934,7 @@ def tune_single_ended_bus_lengths(
             for seg_len, idx, li, w_c, u, v in cands[:4]:
                 r_mm = round(max(1.15 * w_c, 0.16), 4)
                 wave_pitch = 4.0 * r_mm
-                max_waves = min(6, int((seg_len - 0.35) // wave_pitch))
+                max_waves = min(10, int((seg_len - 0.35) // wave_pitch))
                 if max_waves < 1:
                     continue
                 tx, ty = (v[0] - u[0]) / seg_len, (v[1] - u[1]) / seg_len

@@ -471,7 +471,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_plan.add_argument("board", type=Path, help="Input unrouted .kicad_pcb (never modified in place).")
     p_plan.add_argument("-o", "--out-dir", type=Path, required=True, help="Output directory for placed board + receipts.")
-    p_plan.add_argument("--face", choices=("F", "B"), default="F", help="Board face to place (default: F).")
+    p_plan.add_argument("--face", choices=("auto", "F", "B"), default="auto", help="Board face policy: auto (3D 2-face when beneficial, default), F, or B.")
     p_plan.add_argument("--overrides", type=Path, default=None, help="Optional BoardOverrides JSON file.")
     p_plan.add_argument("--warm", type=Path, default=None, help="Optional poses.json for incremental warm-start.")
     p_plan.add_argument("--dirty", type=str, default=None, help="Comma-separated refs to re-place incrementally.")

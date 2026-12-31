@@ -7,6 +7,7 @@ import fnmatch
 import logging
 import math
 from pathlib import Path
+import sys
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
@@ -497,6 +498,7 @@ def extract_board(
     *,
     max_grid_cells: int = DEFAULT_MAX_GRID_CELLS,
     extra_widths_um: Sequence[int] = (),
+    allow_auto_coarsen: bool = False,
 ) -> ExtractedBoard:
     """Extract all geometry, rules, nets, and pre-rasterized multi-width obstacle maps from a KiCad 10 board."""
     pcb_path = Path(pcb_path)
@@ -712,13 +714,94 @@ def extract_board(
     W = int(math.ceil((bx1 - x0_mm) / step_mm)) + margin_cells
     H = int(math.ceil((by1 - y0_mm) / step_mm)) + margin_cells
 
-    # Enforce safe grid-cell and static-byte budgets BEFORE allocating the static obstacle grid
+    # Enforce safe grid-cell and static-byte budgets BEFORE allocating the static obstacle grid.
+    # If a sparse subcircuit sits inside a large parent outline, crop the fine routing grid to
+    # the active footprint/copper bounding box + generous apron (clamped to Edge.Cuts) while
+    # preserving `board_poly` intact for edge-clearance masking.
     if isinstance(max_grid_cells, bool) or not isinstance(max_grid_cells, int) or max_grid_cells < 1:
         raise ValueError(f"max_grid_cells must be a positive int, got {max_grid_cells!r}")
     n_cells = W * H
     total_layer_cells = L * n_cells
     static_bytes = (K + 1) * total_layer_cells * 2  # int16
     max_static_bytes = max(256 * 1024 * 1024, max_grid_cells * 64)
+    if (
+        n_cells > max_grid_cells
+        or static_bytes > max_static_bytes
+        or total_layer_cells > (2**31 - 1 - 4096) // 2
+    ):
+        ax0, ay0, ax1, ay1 = float("inf"), float("inf"), float("-inf"), float("-inf")
+        for fp in b.GetFootprints():
+            fb = fp.GetBoundingBox(False, False)
+            ax0 = min(ax0, fb.GetLeft() / NM)
+            ay0 = min(ay0, fb.GetTop() / NM)
+            ax1 = max(ax1, fb.GetRight() / NM)
+            ay1 = max(ay1, fb.GetBottom() / NM)
+        for tr in b.GetTracks():
+            tb = tr.GetBoundingBox()
+            ax0 = min(ax0, tb.GetLeft() / NM)
+            ay0 = min(ay0, tb.GetTop() / NM)
+            ax1 = max(ax1, tb.GetRight() / NM)
+            ay1 = max(ay1, tb.GetBottom() / NM)
+        if math.isfinite(ax0) and ax1 > ax0 and ay1 > ay0:
+            apron_mm = max(12.0, 0.25 * max(ax1 - ax0, ay1 - ay0))
+            cx0 = max(bx0, ax0 - apron_mm)
+            cy0 = max(by0, ay0 - apron_mm)
+            cx1 = min(bx1, ax1 + apron_mm)
+            cy1 = min(by1, ay1 + apron_mm)
+            cx0_mm = math.floor((cx0 - phase_x_mm) / step_mm) * step_mm + phase_x_mm - margin_cells * step_mm
+            cy0_mm = math.floor((cy0 - phase_y_mm) / step_mm) * step_mm + phase_y_mm - margin_cells * step_mm
+            cW = int(math.ceil((cx1 - cx0_mm) / step_mm)) + margin_cells
+            cH = int(math.ceil((cy1 - cy0_mm) / step_mm)) + margin_cells
+            c_cells = cW * cH
+            c_bytes = (K + 1) * L * c_cells * 2
+            if cW > 0 and cH > 0 and c_cells < n_cells:
+                print(
+                    f"[route] active-bbox grid crop: {W}x{H} -> {cW}x{cH}x{L} "
+                    f"({c_cells:,} cells/layer, {c_bytes / (1024 * 1024):.1f} MiB) at step_um={step_um}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                x0_mm, y0_mm, W, H = cx0_mm, cy0_mm, cW, cH
+                n_cells = c_cells
+                total_layer_cells = L * n_cells
+                static_bytes = c_bytes
+    if (
+        allow_auto_coarsen
+        and (
+            n_cells > max_grid_cells
+            or static_bytes > max_static_bytes
+            or total_layer_cells > (2**31 - 1 - 4096) // 2
+        )
+    ):
+        # Auto-mode step_um safeguard: bump step_um minimally so fine-pitch large outlines
+        # fit cleanly within max_grid_cells / static_bytes instead of aborting.
+        ratio = max(
+            n_cells / max(1.0, 0.90 * max_grid_cells),
+            static_bytes / max(1.0, 0.90 * max_static_bytes),
+            total_layer_cells / max(1.0, 0.90 * ((2**31 - 1 - 4096) // 2)),
+        )
+        new_step_um = max(step_um + 1, int(math.ceil(step_um * math.sqrt(ratio))))
+        new_step_mm = new_step_um / 1000.0
+        gx0 = x0_mm + margin_cells * step_mm
+        gy0 = y0_mm + margin_cells * step_mm
+        gx1 = x0_mm + (W - margin_cells) * step_mm
+        gy1 = y0_mm + (H - margin_cells) * step_mm
+        n_x0 = math.floor(gx0 / new_step_mm) * new_step_mm - margin_cells * new_step_mm
+        n_y0 = math.floor(gy0 / new_step_mm) * new_step_mm - margin_cells * new_step_mm
+        nW = int(math.ceil((gx1 - n_x0) / new_step_mm)) + margin_cells
+        nH = int(math.ceil((gy1 - n_y0) / new_step_mm)) + margin_cells
+        print(
+            f"[route] auto-coarsen grid: step_um {step_um} -> {new_step_um} "
+            f"({W}x{H} -> {nW}x{nH}x{L}, {nW * nH:,} cells/layer)",
+            file=sys.stderr,
+            flush=True,
+        )
+        step_um = new_step_um
+        step_mm = new_step_mm
+        x0_mm, y0_mm, W, H = n_x0, n_y0, nW, nH
+        n_cells = W * H
+        total_layer_cells = L * n_cells
+        static_bytes = (K + 1) * total_layer_cells * 2
     if W <= 0 or H <= 0:
         raise ValueError(f"Invalid routing grid dimensions W={W}, H={H} at step_um={step_um}")
     if (
