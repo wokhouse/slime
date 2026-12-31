@@ -146,11 +146,15 @@ class TestFascicleAndElastic(unittest.TestCase):
             self.assertAlmostEqual(l0_p, l0_n, places=3)  # exact coupled balance!
             self.assertLess(abs(l1_p - l0_p), 0.5)        # 4.0 mm spread collapsed!
 
-    def test_organ_capsule_all_layer_resist_and_murray_taper_and_se_bus_match(self) -> None:
+    def test_organ_capsule_all_layer_resist_and_se_bus_match_and_ot_convex_dispersion(self) -> None:
         import shapely as sh
         from slime.route.elastic import discover_single_ended_match_groups, tune_single_ended_bus_lengths
-        from slime.route.physarum import LAYER_PLANE_DEDICATED, _apply_organ_capsule_resist
-        from slime.route.widen import _compute_murray_branch_scales
+        from slime.route.physarum import (
+            LAYER_PLANE_DEDICATED,
+            _apply_organ_capsule_resist,
+            _solve_physarum_scipy,
+            build_slime_plan,
+        )
 
         # 1. Organ capsule applies graded resistance ramp on BOTH outer AND inner signal layers (not 1.0!)
         resist = np.ones((4, 30, 40), dtype=np.float32)
@@ -161,7 +165,21 @@ class TestFascicleAndElastic(unittest.TestCase):
         self.assertGreater(float(resist[2, 15, 15]), 2.2)   # inner signal layer ramped (no under-tunneling!)
         self.assertLess(float(resist[2, 10, 15]), float(resist[2, 15, 15]))  # perimeter rim < center core!
 
-        # 2. Single-ended SDRAM byte-lane auto-discovery + rounded-arc bus matching + Murray's-Law tapering
+        # 2. Numerical OT verification (Lonardi/Facca 2021): convex gamma=0.80 disperses 2 commodities
+        # more broadly than concave gamma=1.30 on a shared grid (higher active-cell support / lower concentration)
+        nx_t, ny_t = 16, 12
+        valid_t = np.ones((2, ny_t, nx_t), dtype=np.uint8)
+        resist_t = np.ones((2, ny_t, nx_t), dtype=np.float32)
+        resist_t[1] = 1.4
+        src_t = np.zeros((2, 2, ny_t, nx_t), dtype=np.float32)
+        src_t[0, 0, 4, 2] = 0.20; src_t[0, 0, 4, 13] = -0.20
+        src_t[1, 0, 7, 2] = 0.20; src_t[1, 0, 7, 13] = -0.20
+        _tot_cvx, flw_cvx, _ = _solve_physarum_scipy(nx_t, ny_t, 2, 1.0, 14, 0.80, 0.45, 2.0, valid_t, resist_t, src_t)
+        _tot_cnc, flw_cnc, _ = _solve_physarum_scipy(nx_t, ny_t, 2, 1.0, 14, 1.30, 0.45, 2.0, valid_t, resist_t, src_t)
+        # Convex OT disperses flux over wider support than concave branching
+        self.assertGreater(float((flw_cvx[0, 0] > 0.15).sum()), float((flw_cnc[0, 0] > 0.15).sum()))
+
+        # 3. Single-ended SDRAM byte-lane auto-discovery + rounded-arc bus matching + SlimePlan flux width tapering
         with tempfile.TemporaryDirectory() as td:
             pads = {}
             net_ids = {}
@@ -177,18 +195,6 @@ class TestFascicleAndElastic(unittest.TestCase):
                 net_ids[nm] = nid
                 net_pads[nm] = [f"J1.{bit+1}", f"U1.{bit+1}"]
                 tracks.append((nm, 0, 0.15, (4.0, y), (x_end, y)))
-            # Add a 4-load power tree for Murray's-Law tapering check
-            pads["J2.1"] = _pad("J2.1", "J2", "1", "+5V", 10, 4.0, 24.0)
-            pads["U2.1"] = _pad("U2.1", "U2", "1", "+5V", 10, 16.0, 24.0)
-            pads["U3.1"] = _pad("U3.1", "U3", "1", "+5V", 10, 24.0, 22.0)
-            pads["U4.1"] = _pad("U4.1", "U4", "1", "+5V", 10, 24.0, 26.0)
-            net_ids["+5V"] = 10
-            net_pads["+5V"] = ["J2.1", "U2.1", "U3.1", "U4.1"]
-            pwr_tracks = [
-                ("+5V", 0, 0.20, (4.0, 24.0), (16.0, 24.0)),   # trunk carrying 3 loads
-                ("+5V", 0, 0.20, (16.0, 24.0), (24.0, 22.0)),  # leaf carrying 1 load
-                ("+5V", 0, 0.20, (16.0, 24.0), (24.0, 26.0)),  # leaf carrying 1 load
-            ]
             eb = _board(Path(td), pads, net_ids, net_pads)
 
             groups = discover_single_ended_match_groups(eb)
@@ -198,10 +204,102 @@ class TestFascicleAndElastic(unittest.TestCase):
             self.assertGreaterEqual(se_st["se_waves_added"], 3)
             self.assertGreater(len(se_ar), 0)
 
-            scales = _compute_murray_branch_scales(eb, pwr_tracks, [], {"+5V"})
-            self.assertAlmostEqual(scales[0], 1.0, places=3)   # full-width trunk
-            self.assertLess(scales[1], 0.80)                   # tapered leaf stem!
-            self.assertLess(scales[2], 0.80)
+            # Verify SlimePlan.flow_width_scale tapers trunk (1.0) > leaf (< 0.80) directly from Physarum flux!
+            f_pwr = np.zeros((3, 30, 40), dtype=np.float32)
+            f_pwr[0, 24, 4:16] = 1.0   # main trunk
+            f_pwr[0, 22, 16:25] = 0.30  # leaf branch
+            g_p = PhysarumGuide(0.0, 0.0, 1.0, 40, 30, 3, f_pwr, {"+5V": f_pwr}, 1.0, 100, backend="scipy")
+            sp_p = build_slime_plan(eb, g_p)
+            sc_trunk = sp_p.flow_width_scale("+5V", 0, 10.0, 24.5)
+            sc_leaf = sp_p.flow_width_scale("+5V", 0, 20.0, 22.5)
+            self.assertIsNotNone(sc_trunk)
+            self.assertIsNotNone(sc_leaf)
+            assert sc_trunk is not None and sc_leaf is not None
+            self.assertAlmostEqual(sc_trunk, 1.0, places=2)
+            self.assertLess(sc_leaf, 0.75)
+
+    def test_slime_plan_windowed_corridor_and_disjoint_fascicle_layers(self) -> None:
+        from slime.route.kernel import KernelHandle
+        from slime.route.physarum import build_slime_plan
+
+        with tempfile.TemporaryDirectory() as td:
+            pads = {
+                "J1.1": _pad("J1.1", "J1", "1", "DSI_D0_P", 1, 5.0, 10.0),
+                "J1.2": _pad("J1.2", "J1", "2", "DSI_D0_N", 2, 5.0, 10.4),
+                "J1.3": _pad("J1.3", "J1", "3", "DSI_D1_P", 3, 5.0, 11.4),
+                "J1.4": _pad("J1.4", "J1", "4", "DSI_D1_N", 4, 5.0, 11.8),
+                "U1.1": _pad("U1.1", "U1", "1", "DSI_D0_P", 1, 18.0, 10.0),
+                "U1.2": _pad("U1.2", "U1", "2", "DSI_D0_N", 2, 18.0, 10.4),
+                "U1.3": _pad("U1.3", "U1", "3", "DSI_D1_P", 3, 18.0, 11.4),
+                "U1.4": _pad("U1.4", "U1", "4", "DSI_D1_N", 4, 18.0, 11.8),
+                "U1.5": _pad("U1.5", "U1", "5", "LVDS_D0_P", 5, 22.0, 10.0),
+                "U1.6": _pad("U1.6", "U1", "6", "LVDS_D0_N", 6, 22.0, 10.4),
+                "U1.7": _pad("U1.7", "U1", "7", "LVDS_D1_P", 7, 22.0, 11.4),
+                "U1.8": _pad("U1.8", "U1", "8", "LVDS_D1_N", 8, 22.0, 11.8),
+                "J2.1": _pad("J2.1", "J2", "1", "LVDS_D0_P", 5, 35.0, 10.0),
+                "J2.2": _pad("J2.2", "J2", "2", "LVDS_D0_N", 6, 35.0, 10.4),
+                "J2.3": _pad("J2.3", "J2", "3", "LVDS_D1_P", 7, 35.0, 11.4),
+                "J2.4": _pad("J2.4", "J2", "4", "LVDS_D1_N", 8, 35.0, 11.8),
+            }
+            net_ids = {f"DSI_D{i}_{s}": 1 + 2 * i + (0 if s == "P" else 1) for i in (0, 1) for s in ("P", "N")}
+            net_ids.update({f"LVDS_D{i}_{s}": 5 + 2 * i + (0 if s == "P" else 1) for i in (0, 1) for s in ("P", "N")})
+            net_pads = {
+                "DSI_D0_P": ["J1.1", "U1.1"], "DSI_D0_N": ["J1.2", "U1.2"],
+                "DSI_D1_P": ["J1.3", "U1.3"], "DSI_D1_N": ["J1.4", "U1.4"],
+                "LVDS_D0_P": ["U1.5", "J2.1"], "LVDS_D0_N": ["U1.6", "J2.2"],
+                "LVDS_D1_P": ["U1.7", "J2.3"], "LVDS_D1_N": ["U1.8", "J2.4"],
+            }
+            eb = _board(Path(td), pads, net_ids, net_pads)
+            hops = [
+                PairHop("d0", "DSI_D0_P|DSI_D0_N", "DSI_D0_P", "DSI_D0_N", "J1.1", "J1.2", "U1.1", "U1.2", 0.15, 0.15, 0.20, 450, "high_speed", "test"),
+                PairHop("d1", "DSI_D1_P|DSI_D1_N", "DSI_D1_P", "DSI_D1_N", "J1.3", "J1.4", "U1.3", "U1.4", 0.15, 0.15, 0.20, 450, "high_speed", "test"),
+                PairHop("l0", "LVDS_D0_P|LVDS_D0_N", "LVDS_D0_P", "LVDS_D0_N", "U1.5", "U1.6", "J2.1", "J2.2", 0.15, 0.15, 0.20, 450, "high_speed", "test"),
+                PairHop("l1", "LVDS_D1_P|LVDS_D1_N", "LVDS_D1_P", "LVDS_D1_N", "U1.7", "U1.8", "J2.3", "J2.4", 0.15, 0.15, 0.20, 450, "high_speed", "test"),
+            ]
+            fascs = group_fascicles(eb, hops)
+            self.assertEqual(len(fascs), 2)
+
+            nx, ny = 40, 30
+            f0 = np.zeros((3, ny, nx), dtype=np.float32)
+            f0[1, 10:12, 5:19] = 1.0
+            f1 = np.zeros((3, ny, nx), dtype=np.float32)
+            f1[1, 10:12, 22:36] = 1.0
+            cap = np.ones((3, ny, nx), dtype=np.float32)
+            cap[:, 9:13, 18:22] = 3.5  # organ capsule across ALL layers
+            guide = PhysarumGuide(
+                x0_mm=0.0, y0_mm=0.0, pitch_mm=1.0, nx=nx, ny=ny, n_layers=3,
+                total_vein=np.maximum(f0, f1),
+                net_flow={fascs[0].fascicle_id: f0, fascs[1].fascicle_id: f1, "DSI_D0_P": f0, "LVDS_D0_P": f1},
+                runtime_ms=1.0, n_nodes=100, backend="scipy", capsule_resist=cap,
+            )
+            plan = build_slime_plan(eb, guide, fascicles=fascs)
+            # Disjoint layer assignment gives the two competing fascicles distinct preferred transit layers!
+            masks = [sp.preferred_layer_mask for sp in plan.fascicles.values()]
+            self.assertNotEqual(masks[0], masks[1])
+            # Windowed bias propagates capsule_resist into fine A* AND stays compact (< full board)
+            corr = plan.corridors["DSI_D0_P"]
+            wb = corr.tight_bbox_cells
+            w_arr = plan.windowed_cost_bias(eb, "DSI_D0_P", wb)
+            w_mask = plan.windowed_corridor_mask(eb, "DSI_D0_P", wb)
+            self.assertEqual(w_arr.size, 3 * (wb[2] - wb[0] + 1) * (wb[3] - wb[1] + 1))
+            self.assertLess(w_arr.size, 3 * eb.W * eb.H)
+            self.assertIsNotNone(w_mask)
+            # Flux-derived power width scale directly from SlimePlan
+            sc = plan.flow_width_scale("DSI_D0_P", 1, 10.0, 10.5)
+            self.assertIsNotNone(sc)
+            assert sc is not None
+            self.assertAlmostEqual(sc, 1.0, places=2)
+            # Verify windowed C rt_route_branch_win runs cleanly inside tight bbox + soft corr_mask!
+            with KernelHandle(eb.W, eb.H, 3, eb.step_um, eb.clearance_um, eb.width_um, eb.via_od_um, 150, eb.static, via_drill_um=eb.via_drill_um, hole_to_hole_um=eb.hole_to_hole_um) as kh:
+                st = 100 * eb.W + 50
+                tg = 100 * eb.W + 180
+                p, w = kh.route_branch(
+                    1, np.array([st], dtype=np.int32), tg, 0, 0, 7, 1.0, [0.0, 0.05, 0.1], 1.2, 12.0,
+                    np.empty(0, dtype=np.int32), phys_cost=w_arr, bbox=wb, corr_mask=w_mask, corr_outside_pen=1.65,
+                )
+                self.assertGreater(len(p), 50)
+                self.assertEqual(int(p[0]), tg)
+                self.assertEqual(int(p[-1]), st)
 
 
 if __name__ == "__main__":

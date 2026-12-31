@@ -74,13 +74,17 @@ def build_drc_receipt(
     byte_stable_refill: Optional[bool],
 ) -> Dict:
     """Summarize a KiCad DRC JSON report into a compact receipt dictionary."""
+    viols = dr.get("violations", [])
+    err_viols = [v for v in viols if v.get("severity", "error") == "error"]
     return {
         "pcb_sha256": hashlib.sha256(pcb_path.read_bytes()).hexdigest(),
         "byte_stable_refill": byte_stable_refill,
         "emitted_tracks": emitted_tracks,
         "emitted_vias": emitted_vias,
-        "violations": len(dr.get("violations", [])),
-        "violation_types": dict(Counter(v.get("type") for v in dr.get("violations", []))),
+        "violations": len(viols),
+        "violation_types": dict(Counter(v.get("type") for v in viols)),
+        "error_violations": len(err_viols),
+        "error_violation_types": dict(Counter(v.get("type") for v in err_viols)),
         "unconnected": len(dr.get("unconnected_items", [])),
         "schematic_parity": len(dr.get("schematic_parity", [])),
         "ignored": len(dr.get("ignored_checks", [])),
@@ -515,19 +519,20 @@ def place_hs_return_vias(
     if not hs_vias:
         return []
 
+    from slime.route.extract import effective_via_to_via_mm
+
     avail = kh.available(gnd_net_id, kh.K).reshape(eb.H, eb.W)
     step_mm = eb.step_um / 1000.0
     gnd_vias_xy = [(vx, vy) for vn, vx, vy in existing_vias if vn == gnd_name]
     all_vias_xy = [(vx, vy) for _, vx, vy in existing_vias]
-    min_via_sep = max(
-        (eb.via_od_um + eb.clearance_um) / 1000.0,
-        (eb.via_drill_um + eb.hole_to_hole_um) / 1000.0,
-    ) + 0.04
-    min_r_mm = max(min_via_sep + 0.04, 0.55)
-    probe_radii = [r for r in (min_r_mm, min_r_mm + 0.18, min_r_mm + 0.36, 1.15, 1.38) if r <= max_dist_mm]
+    min_via_sep = effective_via_to_via_mm(eb) + 0.03
+    min_r_mm = max(min_via_sep + 0.03, 0.55)
+    probe_radii = [r for r in (min_r_mm, min_r_mm + 0.16, min_r_mm + 0.32, 1.15, 1.32, 1.43) if r <= max_dist_mm]
     if not probe_radii:
         probe_radii = [max_dist_mm]
-    angles = [k_a * (math.pi / 4.0) for k_a in range(8)]
+    angles = [k_a * (math.pi / 8.0) for k_a in range(16)]
+    # Full-board dedicated plane covers the whole board even when outer pour_polys are local islands!
+    has_full_plane = gnd_name in eb.plane_nets
 
     added: List[ViaPt] = []
     for hx, hy in hs_vias:
@@ -548,7 +553,7 @@ def place_hs_return_vias(
                 cy = round(eb.y0_mm + iy * step_mm, 6)
                 if math.hypot(cx - hx, cy - hy) > max_dist_mm:
                     continue
-                if pour_poly is not None and not sh.contains_xy(pour_poly, cx, cy):
+                if (not has_full_plane) and pour_poly is not None and not sh.contains_xy(pour_poly, cx, cy):
                     continue
                 if any(math.hypot(cx - ox, cy - oy) < min_via_sep for ox, oy in all_vias_xy):
                     continue

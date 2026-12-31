@@ -257,6 +257,15 @@ class KernelHandle:
             vp, vp, ci, vp, vp, vp, vp, vp, vp, ci,
         ]
         lib.rt_route_branch_ex.restype = ci
+        if hasattr(lib, "rt_route_branch_win"):
+            lib.rt_route_branch_win.argtypes = [
+                vp, ci, vp, ci, ci, ci, ci, cu32, cf, vp, cf, cf, cf,
+                vp, vp, ci,
+                ci, ci, ci, ci,
+                vp, vp, vp, vp, cf,
+                vp, vp, vp, ci,
+            ]
+            lib.rt_route_branch_win.restype = ci
         lib.rt_route_plane_drop.argtypes = [vp, ci, ci, ci, cf, vp, cf, cf, vp, ci, vp, vp, vp, ci, vp]
         lib.rt_route_plane_drop.restype = ci
         if hasattr(lib, "rt_route_pair_pose"):
@@ -264,6 +273,7 @@ class KernelHandle:
                 vp, ci, ci, ci, ci, ci,
                 vp, ci, vp, ci,
                 cu32, cf, vp, cf, cf, cf, vp,
+                vp, ci,
                 ci, ci, ci, vp, ci,
             ]
             lib.rt_route_pair_pose.restype = ci
@@ -385,6 +395,9 @@ class KernelHandle:
         phys_cost_y: Optional[np.ndarray] = None,
         own_via_types: Optional[np.ndarray] = None,
         return_via_types: bool = False,
+        bbox: Optional[Tuple[int, int, int, int]] = None,
+        corr_mask: Optional[np.ndarray] = None,
+        corr_outside_pen: float = 1.65,
     ):
         ptr = self._require_open()
         nid = _require_int(net_id, "net_id")
@@ -412,12 +425,23 @@ class KernelHandle:
             if ovt_a.size != ov_a.size:
                 raise ValueError(f"own_via_types length ({ovt_a.size}) != own_vias length ({ov_a.size})")
             ovt_ptr = ovt_a.ctypes.data
+
+        if bbox is not None:
+            bx0 = max(0, min(self.W - 1, int(bbox[0])))
+            by0 = max(0, min(self.H - 1, int(bbox[1])))
+            bx1 = max(bx0, min(self.W - 1, int(bbox[2])))
+            by1 = max(by0, min(self.H - 1, int(bbox[3])))
+            expected_sz = self.L * (bx1 - bx0 + 1) * (by1 - by0 + 1)
+        else:
+            bx0, by0, bx1, by1 = 0, 0, self.W - 1, self.H - 1
+            expected_sz = self.M
+
         pc_ptr = 0
         pc_a = None
         if phys_cost is not None:
             pc_a = np.ascontiguousarray(phys_cost, dtype=np.float32).ravel()
-            if pc_a.size != self.M:
-                raise ValueError(f"phys_cost size ({pc_a.size}) != M ({self.M})")
+            if pc_a.size != expected_sz:
+                raise ValueError(f"phys_cost size ({pc_a.size}) != expected ({expected_sz})")
             pc_ptr = pc_a.ctypes.data
         pcx_ptr = 0
         pcy_ptr = 0
@@ -428,21 +452,39 @@ class KernelHandle:
                 raise ValueError("phys_cost_x and phys_cost_y must both be supplied together")
             pcx_a = np.ascontiguousarray(phys_cost_x, dtype=np.float32).ravel()
             pcy_a = np.ascontiguousarray(phys_cost_y, dtype=np.float32).ravel()
-            if pcx_a.size != self.M or pcy_a.size != self.M:
-                raise ValueError(f"phys_cost_x/y size ({pcx_a.size}, {pcy_a.size}) != M ({self.M})")
+            if pcx_a.size != expected_sz or pcy_a.size != expected_sz:
+                raise ValueError(f"phys_cost_x/y size ({pcx_a.size}, {pcy_a.size}) != expected ({expected_sz})")
             pcx_ptr = pcx_a.ctypes.data
             pcy_ptr = pcy_a.ctypes.data
+        cm_ptr = 0
+        cm_a = None
+        if corr_mask is not None:
+            cm_a = np.ascontiguousarray(corr_mask, dtype=np.uint8).ravel()
+            if cm_a.size != expected_sz:
+                raise ValueError(f"corr_mask size ({cm_a.size}) != expected ({expected_sz})")
+            cm_ptr = cm_a.ctypes.data
 
         u_mask = _require_int(layer_mask, "layer_mask") & 0xFFFFFFFF
         out_vt_ptr = self._out_vt.ctypes.data if return_via_types else 0
-        r = int(self._lib.rt_route_branch_ex(
-            ptr, nid, st_a.ctypes.data, int(st_a.size), tgt,
-            bw, ww, ct.c_uint32(u_mask), ct.c_float(present),
-            lc_a.ctypes.data, ct.c_float(turn_cost), ct.c_float(hf), ct.c_float(via_cost),
-            ov_a.ctypes.data, ovt_ptr, int(ov_a.size),
-            pc_ptr, pcx_ptr, pcy_ptr,
-            self._out_n.ctypes.data, self._out_w.ctypes.data, out_vt_ptr, self.M,
-        ))
+        if (bbox is not None or corr_mask is not None) and hasattr(self._lib, "rt_route_branch_win"):
+            r = int(self._lib.rt_route_branch_win(
+                ptr, nid, st_a.ctypes.data, int(st_a.size), tgt,
+                bw, ww, ct.c_uint32(u_mask), ct.c_float(present),
+                lc_a.ctypes.data, ct.c_float(turn_cost), ct.c_float(hf), ct.c_float(via_cost),
+                ov_a.ctypes.data, ovt_ptr, int(ov_a.size),
+                bx0, by0, bx1, by1,
+                pc_ptr, pcx_ptr, pcy_ptr, cm_ptr, ct.c_float(corr_outside_pen),
+                self._out_n.ctypes.data, self._out_w.ctypes.data, out_vt_ptr, self.M,
+            ))
+        else:
+            r = int(self._lib.rt_route_branch_ex(
+                ptr, nid, st_a.ctypes.data, int(st_a.size), tgt,
+                bw, ww, ct.c_uint32(u_mask), ct.c_float(present),
+                lc_a.ctypes.data, ct.c_float(turn_cost), ct.c_float(hf), ct.c_float(via_cost),
+                ov_a.ctypes.data, ovt_ptr, int(ov_a.size),
+                pc_ptr, pcx_ptr, pcy_ptr,
+                self._out_n.ctypes.data, self._out_w.ctypes.data, out_vt_ptr, self.M,
+            ))
         if r < 0:
             raise RuntimeError(f"rt_route_branch failed with error code {r}")
         if r == 0:
@@ -515,16 +557,14 @@ class KernelHandle:
         twist_cost: float = 12.0,
         turn_cost: float = 2.5,
         guide_cost: Optional[np.ndarray] = None,
+        bbox: Optional[Tuple[int, int, int, int]] = None,
+        guide_is_windowed: bool = False,
         max_expansions: int = 250000,
         pad_cells: int = 40,
         goal_tol_cells: int = 1,
         max_out: int = 16384,
     ) -> Optional[np.ndarray]:
-        """Run coupled-pose differential-pair A* over `(layer, x, y, dir, hand)` in C.
-
-        Returns an `(M, 6)` int32 array `[li, x, y, dir, hand, move_kind]` ordered start -> goal,
-        or `None` if no legal path was found within `max_expansions`.
-        """
+        """Run coupled-pose differential-pair A* over `(layer, x, y, dir, hand)` in C."""
         ptr = self._require_open()
         if not hasattr(self._lib, "rt_route_pair_pose"):
             raise RuntimeError("libslime_route.so was built without rt_route_pair_pose")
@@ -540,12 +580,28 @@ class KernelHandle:
         lc_a = np.ascontiguousarray(layer_costs, dtype=np.float32).ravel()
         if lc_a.size != self.L:
             raise ValueError(f"layer_costs length ({lc_a.size}) != L ({self.L})")
+
+        bb_ptr = 0
+        bb_a = None
+        exp_gc = self.M
+        if bbox is not None:
+            bx0 = max(1, min(self.W - 2, int(bbox[0])))
+            by0 = max(1, min(self.H - 2, int(bbox[1])))
+            bx1 = max(bx0, min(self.W - 2, int(bbox[2])))
+            by1 = max(by0, min(self.H - 2, int(bbox[3])))
+            bb_a = np.array([bx0, by0, bx1, by1], dtype=np.int32)
+            bb_ptr = bb_a.ctypes.data
+            if guide_is_windowed:
+                exp_gc = self.L * (bx1 - bx0 + 1) * (by1 - by0 + 1)
+        elif guide_is_windowed:
+            raise ValueError("guide_is_windowed=True requires an explicit bbox")
+
         gc_ptr = 0
         gc_a = None
         if guide_cost is not None:
             gc_a = np.ascontiguousarray(guide_cost, dtype=np.float32).ravel()
-            if gc_a.size != self.M:
-                raise ValueError(f"guide_cost size ({gc_a.size}) != M ({self.M})")
+            if gc_a.size != exp_gc:
+                raise ValueError(f"guide_cost size ({gc_a.size}) != expected ({exp_gc})")
             gc_ptr = gc_a.ctypes.data
         out_buf = np.empty((max_out, 6), dtype=np.int32)
         r = int(self._lib.rt_route_pair_pose(
@@ -559,13 +615,15 @@ class KernelHandle:
             int(st_a.shape[0]),
             tg_a.ctypes.data,
             int(tg_a.shape[0]),
-            int(layer_mask),
+            ct.c_uint32(int(layer_mask) & 0xFFFFFFFF),
             ct.c_float(present),
             lc_a.ctypes.data,
             ct.c_float(via_cost),
             ct.c_float(twist_cost),
             ct.c_float(turn_cost),
             gc_ptr,
+            bb_ptr,
+            1 if guide_is_windowed else 0,
             int(max_expansions),
             int(pad_cells),
             int(goal_tol_cells),

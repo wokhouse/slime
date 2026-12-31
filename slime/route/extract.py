@@ -54,6 +54,22 @@ def effective_via_clearance_mm(
     vrad = (eb.via_od_um / 2000.0) if via_od_mm is None else (0.5 * via_od_mm)
     drad = (eb.via_drill_um / 2000.0) if via_drill_mm is None else (0.5 * via_drill_mm)
     return max(clr, hclr + drad - vrad)
+def effective_via_to_via_mm(eb: "ExtractedBoard") -> float:
+    """Minimum legal center-to-center distance between two distinct-net through-vias (KiCad 10 DRC exact).
+
+    Satisfies simultaneously:
+    - copper-to-copper: `via_od + clearance`
+    - hole-to-hole: `via_drill + hole_to_hole`
+    - hole-to-copper (`hole_clearance` against foreign via barrel/annular ring): `0.5*(via_od + via_drill) + hole_clr`
+    """
+    clr = eb.clearance_um / 1000.0
+    hclr = max(eb.hole_clr_um, eb.clearance_um) / 1000.0
+    od = eb.via_od_um / 1000.0
+    drill = eb.via_drill_um / 1000.0
+    h2h = eb.hole_to_hole_um / 1000.0
+    return max(od + clr, drill + h2h, 0.5 * (od + drill) + hclr)
+
+
 def _drawing_to_shapely(k, item, layer_id: int) -> sh.Geometry:
     """Convert a KiCad board/footprint graphic or text item on `layer_id` into Shapely geometry."""
     if hasattr(item, "Cast"):
@@ -845,6 +861,9 @@ def extract_board(
 
             pd_clr = pd.GetLocalClearance() or 0
             local_clr = max(clearance_um / 1000.0, fp_clr / NM, pd_clr / NM)
+            if is_exposed_thermal:
+                # Guard non-GND signal vias from solder_mask_bridge against exposed thermal pad aperture
+                local_clr = max(local_clr, clearance_um / 1000.0 + 0.065)
             pinfo = PadInfo(
                 key=key, ref=ref, num=num, net=nn, net_id=nid, xy_mm=xy,
                 layers=pad_layers, cu_polys=cu_polys, drill_poly=drill_poly,

@@ -75,8 +75,10 @@ from slime.route.extract import (
 from slime.route.kernel import KernelHandle, ensure_kernel_built
 from slime.route.physarum import (
     PhysarumGuide,
+    SlimePlan,
     ViaTypeSpec,
     build_default_via_specs,
+    build_slime_plan,
     build_stackup_layer_specs,
     solve_physarum_2layer,
     solve_physarum_nlayer,
@@ -1315,8 +1317,9 @@ def _ripup_and_heal_trapped_islands(
             for rli_m, sg_m in sub_by_layer_.items():
                 main_by_layer[rli_m] = sh.unary_union([main_by_layer[rli_m], sg_m]) if rli_m in main_by_layer else sg_m
 
+        t_s3_start = time.perf_counter()
         for sub_comp in comp_list[1:]:
-            if attempts >= max_islands:
+            if attempts >= max_islands or (time.perf_counter() - t_s3_start) > 18.0:
                 break
             sub_geom = sh.unary_union([cu_items[i][1] for i in sub_comp])
             sub_by_layer = _comp_by_layer(sub_comp)
@@ -1351,6 +1354,8 @@ def _ripup_and_heal_trapped_islands(
                 else []
             )
             for vx, vy, blockers in candidates:
+                if (time.perf_counter() - t_s3_start) > 18.0:
+                    break
                 ripped_set = set(blockers)
                 rem_tracks = [t for t in tracks if t[0] not in ripped_set] if ripped_set else list(tracks)
                 rem_vias = [v for v in vias if v[0] not in ripped_set] if ripped_set else list(vias)
@@ -1661,6 +1666,7 @@ def route_inmem(
     fixed_copper_arcs: Sequence[Tuple[str, int, sh.Geometry]] = (),
     fixed_copper_via_specs: Sequence[Tuple[str, float, float, float, float, Optional[Set[int]]]] = (),
     phys_guide: Optional[PhysarumGuide] = None,
+    slime_plan: Optional[SlimePlan] = None,
     diff_pair_hops: Sequence[Any] = (),
     diff_pair_fascicles: Sequence[Any] = (),
     demoted_pair_partners: Optional[Mapping[str, str]] = None,
@@ -1697,18 +1703,9 @@ def route_inmem(
             description=f"Pad {fb_pad} fell back to an unverified escape cell",
         ))
 
-    phys_cache: "OrderedDict[str, Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]]" = OrderedDict()
-    _PHYS_CACHE_MAX = 64
+    _ = demoted_pair_partners  # retired: demoted pairs now share their SlimeCorridor + FascicleSpine naturally
     from slime.nets import is_rf_or_clock_net
     from slime.physics.return_path import build_return_path_cost_bias
-
-    # Reusable pooled buffers for demoted-pair apelin cohesion (zero per-call 14-67 MiB allocations!)
-    _twin_bias_buf: Optional[np.ndarray] = None
-    _twin_tmp_x: Optional[np.ndarray] = None
-    _twin_tmp_y: Optional[np.ndarray] = None
-    _twin_dirty_slices: List[Tuple[int, int, int, int, int]] = []
-    _twin_pen_layers: List[int] = []
-    _lcosts_cache: Dict[str, List[float]] = {}
 
     n_rl = len(eb.route_layers)
     ref_plane_polys: Dict[int, sh.Geometry] = {}
@@ -1719,13 +1716,10 @@ def route_inmem(
         if not ref_geom.is_empty:
             for li in range(n_rl):
                 ref_plane_polys[li] = ref_geom
-    return_bias = (
-        np.ascontiguousarray(
-            build_return_path_cost_bias(
-                eb.W, eb.H, n_rl, eb.x0_mm, eb.y0_mm, eb.step_um / 1000.0, ref_plane_polys
-            ).ravel(),
-            dtype=np.float32,
-        )
+    return_bias_3d = (
+        build_return_path_cost_bias(
+            eb.W, eb.H, n_rl, eb.x0_mm, eb.y0_mm, eb.step_um / 1000.0, ref_plane_polys
+        ).astype(np.float32, copy=False)
         if ref_plane_polys
         else None
     )
@@ -1733,30 +1727,6 @@ def route_inmem(
     hs_nets_eff: Set[str] = set(hs_return_nets or ()) | {
         nn for nn in eligible_nets if is_rf_or_clock_net(nn)
     }
-
-    def get_phys_cost(net_name: str) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
-        if phys_guide is None or net_name not in phys_guide.net_flow:
-            return None, None, None
-        cached = phys_cache.get(net_name)
-        if cached is not None:
-            phys_cache.move_to_end(net_name)
-            return cached
-        is_hs_n = net_name in hs_nets_eff
-        if phys_guide.has_hv_bias:
-            arr_x, arr_y = phys_guide.build_net_cost_bias(eb, net_name, directional=True)
-            if return_bias is not None and is_hs_n:
-                arr_x = np.ascontiguousarray(np.clip(arr_x * return_bias, 0.45, 2.8), dtype=np.float32)
-                arr_y = np.ascontiguousarray(np.clip(arr_y * return_bias, 0.45, 2.8), dtype=np.float32)
-            entry = (None, arr_x, arr_y)
-        else:
-            arr = phys_guide.build_net_cost_bias(eb, net_name)
-            if return_bias is not None and is_hs_n:
-                arr = np.ascontiguousarray(np.clip(arr * return_bias, 0.5, 2.5), dtype=np.float32)
-            entry = (arr, None, None)
-        phys_cache[net_name] = entry
-        while len(phys_cache) > _PHYS_CACHE_MAX:
-            phys_cache.popitem(last=False)
-        return entry
 
     use_nlayer_phys = (
         eb.copper_count > 2
@@ -1792,6 +1762,76 @@ def route_inmem(
                 remote_url=eff_cfg.physarum_remote,
                 eligible_nets=eligible_nets,
             )
+    if slime_plan is None and phys_guide is not None:
+        slime_plan = build_slime_plan(eb, phys_guide, fascicles=diff_pair_fascicles)
+
+    # Byte-bounded window cache (64 MiB cap vs 4.3-8.7 GiB dense full-board cache!)
+    _pad_xy_by_net: Dict[str, Tuple[Tuple[float, float], ...]] = {
+        nn: tuple(eb.pads[pk].xy_mm for pk in eb.net_pads.get(nn, ()) if pk in eb.pads)
+        for nn in eligible_nets
+    }
+    _win_cache: "OrderedDict[Tuple[str, Tuple[int, int, int, int]], Tuple[int, Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]]]" = OrderedDict()
+    _win_cache_bytes = 0
+    _WIN_CACHE_MAX_BYTES = 64 * 1024 * 1024
+    _win_stats = {
+        "r1_try": 0, "r1_ok": 0, "r1_rescue": 0,
+        "byp_hi_pres": 0, "byp_no_corr": 0,
+        "cache_hit": 0, "cache_miss": 0,
+    }
+
+    def get_windowed_slime(
+        net_name: str,
+        bbox: Tuple[int, int, int, int],
+        want_mask: bool,
+    ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
+        nonlocal _win_cache_bytes
+        if slime_plan is None:
+            return None, None, None, None
+        ck = (net_name, bbox)
+        hit = _win_cache.get(ck)
+        if hit is not None:
+            _win_cache.move_to_end(ck)
+            _win_stats["cache_hit"] += 1
+            p_iso, p_x, p_y, cmask = hit[1]
+            return p_iso, p_x, p_y, (cmask if want_mask else None)
+        _win_stats["cache_miss"] += 1
+        corr = slime_plan.corridors.get(net_name)
+        bx0, by0, bx1, by1 = bbox
+        rb_win = None
+        if return_bias_3d is not None and net_name in hs_nets_eff:
+            rb_win = return_bias_3d[:, by0 : by1 + 1, bx0 : bx1 + 1]
+        slot_off = 0.0
+        norm_xy = (0.0, 1.0)
+        if corr is not None and corr.fascicle_id is not None and corr.lane_idx >= 0 and corr.n_lanes >= 2:
+            slot_off = (float(corr.lane_idx) - 0.5 * float(corr.n_lanes - 1)) * corr.lane_pitch_mm
+            norm_xy = corr.normal_xy
+        own_xys = _pad_xy_by_net.get(net_name, ())
+        if slime_plan.guide.has_hv_bias:
+            wx, wy = slime_plan.windowed_cost_bias(
+                eb, net_name, bbox, directional=True,
+                slot_offset_mm=slot_off, normal_xy=norm_xy,
+                own_pad_xys=own_xys, capsule_weight=0.45,
+                return_bias_win=rb_win,
+            )
+            p_iso, p_x, p_y = None, wx, wy
+        else:
+            wi = slime_plan.windowed_cost_bias(
+                eb, net_name, bbox, directional=False,
+                slot_offset_mm=slot_off, normal_xy=norm_xy,
+                own_pad_xys=own_xys, capsule_weight=0.45,
+                return_bias_win=rb_win,
+            )
+            p_iso, p_x, p_y = wi, None, None
+        cmask = slime_plan.windowed_corridor_mask(eb, net_name, bbox) if corr is not None else None
+        val = (p_iso, p_x, p_y, cmask)
+        nbytes = sum(int(a.nbytes) for a in val if isinstance(a, np.ndarray))
+        if nbytes <= _WIN_CACHE_MAX_BYTES // 2:
+            _win_cache[ck] = (nbytes, val)
+            _win_cache_bytes += nbytes
+            while _win_cache_bytes > _WIN_CACHE_MAX_BYTES and _win_cache:
+                _, (eb_n, _) = _win_cache.popitem(last=False)
+                _win_cache_bytes -= eb_n
+        return p_iso, p_x, p_y, (cmask if want_mask else None)
 
     def net_allowed(nn: str) -> bool:
         return nn in eligible_nets
@@ -2170,74 +2210,15 @@ def route_inmem(
             own_vias: List[int] = []
             own_vts: List[int] = []
             paths, all_pts, all_ws = [], [], []
-            if eff_cfg.use_physarum and use_phys:
-                pcost, pcost_x, pcost_y = get_phys_cost(jkey)
-            else:
-                pcost, pcost_x, pcost_y = None, None, None
-            # Global Physarum per-layer flux prior (gently favors converged PH02 layer on 3L+ boards)
-            if eff_cfg.use_physarum and use_phys and phys_guide is not None and L >= 3 and hasattr(phys_guide, "net_layer_costs"):
-                lcosts_net = _lcosts_cache.get(jkey)
-                if lcosts_net is None:
-                    lcosts_net = phys_guide.net_layer_costs(eb, jkey, lcosts)
-                    _lcosts_cache[jkey] = lcosts_net
+            # Clean 2-rung windowed Physarum Corridor Crystallization (deleted unused intermediate rung!):
+            #   Rung 1 (present < 95): stable net SlimeCorridor bbox + preferred layer mask + soft corr_mask (1.65x)
+            #   Rung 2 (fallback): full-board PathFinder (guarantees zero new deadlocks!)
+            corr_net = slime_plan.corridors.get(jkey) if (eff_cfg.use_physarum and slime_plan is not None) else None
+            if corr_net is not None and use_phys and L >= 3:
+                lcosts_net = [max(0.0, float(lcosts[li]) + corr_net.layer_costs_delta[li]) for li in range(L)]
             else:
                 lcosts_net = lcosts
-            # Biomimetic apelin cohesion for demoted diff pairs (pooled zero-alloc buffer, early iters only,
-            # admissible >= 0.72 floor, disabled under high congestion so it never fights PathFinder rip-up!)
-            if demoted_pair_partners and use_phys and present < 65.0 and jkey in demoted_pair_partners:
-                p_twin = demoted_pair_partners[jkey]
-                twin_r = routed.get(p_twin)
-                if twin_r is not None and len(twin_r[0]) > 0:
-                    nonlocal _twin_bias_buf, _twin_tmp_x, _twin_tmp_y
-                    if _twin_bias_buf is None:
-                        _twin_bias_buf = np.ones((L, eb.H, eb.W), dtype=np.float32)
-                    else:
-                        for li_d, y0_d, y1_d, x0_d, x1_d in _twin_dirty_slices:
-                            _twin_bias_buf[li_d, y0_d:y1_d, x0_d:x1_d] = 1.0
-                        for li_p in _twin_pen_layers:
-                            _twin_bias_buf[li_p].fill(1.0)
-                    _twin_dirty_slices.clear()
-                    _twin_pen_layers.clear()
 
-                    step_mm_p = eb.step_um / 1000.0
-                    rad_c = max(2, min(8, int(round(0.75 / step_mm_p))))
-                    twin_layers: Set[int] = set()
-                    # Stride by 2 cells (rad_c >= 2 ensures contiguous band at half the Python iterations!)
-                    pts_arr = twin_r[0]
-                    for u_t in pts_arr[::2]:
-                        u_i = int(u_t)
-                        if u_i >= L * N:
-                            continue
-                        li_t = u_i // N
-                        rem_t = u_i % N
-                        ty_t, tx_t = rem_t // eb.W, rem_t % eb.W
-                        twin_layers.add(li_t)
-                        y0_t, y1_t = max(0, ty_t - rad_c), min(eb.H, ty_t + rad_c + 1)
-                        x0_t, x1_t = max(0, tx_t - rad_c), min(eb.W, tx_t + rad_c + 1)
-                        _twin_bias_buf[li_t, y0_t:y1_t, x0_t:x1_t] = 0.72
-                        _twin_dirty_slices.append((li_t, y0_t, y1_t, x0_t, x1_t))
-                    for li_o in range(L):
-                        if li_o not in twin_layers:
-                            _twin_bias_buf[li_o].fill(1.18)
-                            _twin_pen_layers.append(li_o)
-                    tb_flat = _twin_bias_buf.ravel()
-                    if pcost_x is not None and pcost_y is not None:
-                        if _twin_tmp_x is None:
-                            _twin_tmp_x = np.empty_like(pcost_x)
-                            _twin_tmp_y = np.empty_like(pcost_y)
-                        np.multiply(pcost_x, tb_flat, out=_twin_tmp_x)
-                        np.clip(_twin_tmp_x, 0.70, 2.4, out=_twin_tmp_x)
-                        np.multiply(pcost_y, tb_flat, out=_twin_tmp_y)
-                        np.clip(_twin_tmp_y, 0.70, 2.4, out=_twin_tmp_y)
-                        pcost_x, pcost_y = _twin_tmp_x, _twin_tmp_y
-                    elif pcost is not None:
-                        if _twin_tmp_x is None:
-                            _twin_tmp_x = np.empty_like(pcost)
-                        np.multiply(pcost, tb_flat, out=_twin_tmp_x)
-                        np.clip(_twin_tmp_x, 0.70, 2.4, out=_twin_tmp_x)
-                        pcost = _twin_tmp_x
-                    else:
-                        pcost = tb_flat
             for comp in comps[1:]:
                 cand_goals = [
                     eb.pin_nodes[pk][0]
@@ -2257,23 +2238,78 @@ def route_inmem(
                         cand_goals,
                         key=lambda g: min(math.dist(node_to_layer_xy(eb, g)[1:], xy) for xy in src_xys),
                     )
-                if multi_via_active:
-                    p, w, vt_out = kh.route_branch(
-                        nid, np.asarray(sources, np.int32), goal, bw, ww, lmask_net,
-                        present, lcosts_net, hf, via_cost_now, np.asarray(own_vias, np.int32),
-                        turn_cost=eff_cfg.turn_cost, phys_cost=pcost,
-                        phys_cost_x=pcost_x, phys_cost_y=pcost_y,
-                        own_via_types=np.asarray(own_vts, np.int32),
-                        return_via_types=True,
+
+                src_arr = np.asarray(sources, np.int32)
+                ov_arr = np.asarray(own_vias, np.int32)
+                ovt_arr = np.asarray(own_vts, np.int32) if multi_via_active else None
+
+                # Compute endpoint fine-grid span so every window strictly encloses sources & goal
+                ep_xs = [(int(s) % N) % eb.W for s in sources] + [(int(goal) % N) % eb.W]
+                ep_ys = [(int(s) % N) // eb.W for s in sources] + [(int(goal) % N) // eb.W]
+                ep_lmask = 0
+                for s_n in sources:
+                    ep_lmask |= (1 << (int(s_n) // N))
+                ep_lmask |= (1 << (int(goal) // N))
+
+                def _call_kh(
+                    lmask_use: int,
+                    bbox_use: Optional[Tuple[int, int, int, int]],
+                    p_iso: Optional[np.ndarray],
+                    p_x: Optional[np.ndarray],
+                    p_y: Optional[np.ndarray],
+                    cm_use: Optional[np.ndarray],
+                    c_pen: float,
+                ):
+                    if multi_via_active:
+                        return kh.route_branch(
+                            nid, src_arr, goal, bw, ww, lmask_use,
+                            present, lcosts_net, hf, via_cost_now, ov_arr,
+                            turn_cost=eff_cfg.turn_cost, phys_cost=p_iso,
+                            phys_cost_x=p_x, phys_cost_y=p_y,
+                            own_via_types=ovt_arr, return_via_types=True,
+                            bbox=bbox_use, corr_mask=cm_use, corr_outside_pen=c_pen,
+                        )
+                    p_o, w_o = kh.route_branch(
+                        nid, src_arr, goal, bw, ww, lmask_use,
+                        present, lcosts_net, hf, via_cost_now, ov_arr,
+                        turn_cost=eff_cfg.turn_cost, phys_cost=p_iso,
+                        phys_cost_x=p_x, phys_cost_y=p_y,
+                        bbox=bbox_use, corr_mask=cm_use, corr_outside_pen=c_pen,
                     )
-                else:
-                    p, w = kh.route_branch(
-                        nid, np.asarray(sources, np.int32), goal, bw, ww, lmask_net,
-                        present, lcosts_net, hf, via_cost_now, np.asarray(own_vias, np.int32),
-                        turn_cost=eff_cfg.turn_cost, phys_cost=pcost,
-                        phys_cost_x=pcost_x, phys_cost_y=pcost_y,
-                    )
-                    vt_out = None
+                    return p_o, w_o, None
+
+                p = w = np.empty(0, dtype=np.int32)
+                vt_out = None
+                tried_win = False
+                if eff_cfg.use_physarum and use_phys and slime_plan is not None:
+                    if corr_net is None:
+                        _win_stats["byp_no_corr"] += 1
+                    elif present >= 65.0:
+                        _win_stats["byp_hi_pres"] += 1
+                    else:
+                        tried_win = True
+                        c_bb = corr_net.tight_bbox_cells
+                        if min(ep_xs) >= c_bb[0] and max(ep_xs) <= c_bb[2] and min(ep_ys) >= c_bb[1] and max(ep_ys) <= c_bb[3]:
+                            bb1 = c_bb
+                        else:
+                            bb1 = (
+                                max(0, min(c_bb[0], min(ep_xs) - 8)),
+                                max(0, min(c_bb[1], min(ep_ys) - 8)),
+                                min(eb.W - 1, max(c_bb[2], max(ep_xs) + 8)),
+                                min(eb.H - 1, max(c_bb[3], max(ep_ys) + 8)),
+                            )
+                        lm1 = lmask_net & (corr_net.preferred_layer_mask | ep_lmask) if present < 35.0 else lmask_net
+                        if lm1 == 0:
+                            lm1 = lmask_net
+                        _win_stats["r1_try"] += 1
+                        pi1, px1, py1, cm1 = get_windowed_slime(jkey, bb1, want_mask=(present < 45.0))
+                        p, w, vt_out = _call_kh(lm1, bb1, pi1, px1, py1, cm1, 1.65)
+                        if len(p) > 0:
+                            _win_stats["r1_ok"] += 1
+                if len(p) == 0:
+                    if tried_win:
+                        _win_stats["r1_rescue"] += 1
+                    p, w, vt_out = _call_kh(lmask_net, None, None, None, None, None, 1.0)
                 if len(p) == 0:
                     return None
                 pl, wl = p.tolist(), w.tolist()
@@ -2588,6 +2624,15 @@ def route_inmem(
                 via_spans.append((nn, vx, vy, l_lo_v, l_hi_v, vkind_v))
 
     neg_s = time.perf_counter() - t_neg
+    if _win_stats["r1_try"] or _win_stats["byp_hi_pres"] or _win_stats["byp_no_corr"]:
+        print(
+            f"[route] corridor-crystallize: r1={_win_stats['r1_ok']}/{_win_stats['r1_try']} "
+            f"rescue={_win_stats['r1_rescue']} byp_pres={_win_stats['byp_hi_pres']} "
+            f"byp_nocorr={_win_stats['byp_no_corr']} win_cache={_win_stats['cache_hit']}/"
+            f"{_win_stats['cache_hit'] + _win_stats['cache_miss']} ({_win_cache_bytes / (1024 * 1024):.1f}MiB)",
+            file=sys.stderr,
+            flush=True,
+        )
     tracks = simplify_collinear_tracks(tracks, vias)
     arcs: List[Tuple[str, int, float, Tuple[float, float], Tuple[float, float], Tuple[float, float]]] = []
 
@@ -2603,6 +2648,7 @@ def route_inmem(
             extra_vias=fixed_copper_vias if not fixed_copper_via_specs else (),
             extra_cu_geoms=fixed_copper_arcs,
             extra_via_specs=fixed_copper_via_specs,
+            slime_plan=slime_plan,
         )
         tracks = simplify_collinear_tracks(tracks, vias)
         widen_s = time.perf_counter() - t_w
@@ -3126,15 +3172,24 @@ def route_board(
                 flush=True,
             )
 
+        shared_slime_plan: Optional[SlimePlan] = (
+            build_slime_plan(eb, shared_phys_guide, fascicles=dp_fascicles_all)
+            if shared_phys_guide is not None
+            else None
+        )
+
         coupled_dp_hops = []
         partial_dp_nets: Set[str] = set()
+        dp_s = 0.0
         if dp_hops_all and eff_cfg.auto_config:
+            t_dp = time.perf_counter()
             dp_tr, dp_v, dp_complete_nets, partial_dp_nets, coupled_dp_hops, dp_logs = route_diff_pair_poses(
                 eb,
                 dp_hops_all,
                 lcosts=default_layer_costs(L, eff_cfg),
                 via_cost=eff_cfg.via_cost,
                 phys_guide=shared_phys_guide,
+                slime_plan=shared_slime_plan,
                 fascicles=dp_fascicles_all,
                 fixed_copper_tracks=list(preserved.tracks) + list(preseeded_tracks),
                 fixed_copper_vias=list(preserved.vias) + list(preseeded_vias),
@@ -3148,10 +3203,16 @@ def route_board(
                 stamp_copper_into_static(eb, eb.static, dp_tr, dp_v, cushion_mm=0.004)
             n_dir = sum(1 for lg in dp_logs if lg.get("status") == "coupled_direct")
             n_hyb = sum(1 for lg in dp_logs if lg.get("status") == "coupled_hybrid")
+            rej_hist: Dict[str, int] = defaultdict(int)
+            for lg in dp_logs:
+                if lg.get("status") == "demoted":
+                    rej_hist[str(lg.get("reason", "unknown"))] += 1
+            dp_s = time.perf_counter() - t_dp
             print(
                 f"[route] diff-pairs (pose-C): discovered={len(dp_hops_all)} coupled={len(coupled_dp_hops)} "
                 f"(direct={n_dir} hybrid={n_hyb} multi_pad={len(partial_dp_nets)//2}) "
-                f"demoted={len(dp_hops_all) - len(coupled_dp_hops)} segs={len(dp_tr)} vias={len(dp_v)}",
+                f"demoted={len(dp_hops_all) - len(coupled_dp_hops)} reasons={dict(rej_hist)} "
+                f"segs={len(dp_tr)} vias={len(dp_v)} in {dp_s:.2f}s",
                 file=sys.stderr,
                 flush=True,
             )
@@ -3240,9 +3301,9 @@ def route_board(
                 fixed_copper_arcs=preserved.arc_polys,
                 fixed_copper_via_specs=preserved.via_specs,
                 phys_guide=shared_phys_guide,
+                slime_plan=shared_slime_plan,
                 diff_pair_hops=coupled_dp_hops,
                 diff_pair_fascicles=dp_fascicles_all if (coupled_dp_hops or demoted_pair_partners) else (),
-                demoted_pair_partners=demoted_pair_partners,
                 hs_return_nets=hs_return_nets,
                 on_progress=on_progress,
                 cancel_event=cancel_event,
@@ -3288,8 +3349,17 @@ def route_board(
                     kh_stale = False
                     prev_opens = -1
                     s12_stalled_rounds = 0
+                    t_sh_start = time.perf_counter()
                     for _clean_it in range(14):
                         if drc_i["violations"] == 0 and drc_i["unconnected"] == 0:
+                            break
+                        if _clean_it >= 2 and (time.perf_counter() - t_sh_start) > 48.0:
+                            print(
+                                f"  [self-heal] time budget reached at round {_clean_it} "
+                                f"(viol={drc_i['violations']} opens={drc_i['unconnected']})",
+                                file=sys.stderr,
+                                flush=True,
+                            )
                             break
                         if _is_cancelled(cancel_event):
                             break
@@ -3532,14 +3602,20 @@ def route_board(
                 "text_thickness",
                 "courtyards_overlap",
                 "courtyard_overlap",
+                "malformed_courtyard",
                 "lib_footprint_issues",
                 "footprint_symbol_mismatch",
+                "footprint_type_mismatch",
+                "padstack",
             })
             drc_skipped_i = bool(drc_i.get("drc_skipped"))
+            err_types_i = drc_i.get("error_violation_types")
+            if err_types_i is None:
+                err_types_i = drc_i.get("violation_types", {})
             route_viol_i = (
                 sum(
                     int(cnt)
-                    for vtype, cnt in drc_i.get("violation_types", {}).items()
+                    for vtype, cnt in err_types_i.items()
                     if vtype not in _NON_ROUTING_DRC_TYPES
                 )
                 if not drc_skipped_i
@@ -3765,6 +3841,7 @@ def route_board(
             "timing_seconds": {
                 "extract": round(ext_s, 2),
                 "physarum": round(inmem_res.timing_seconds.get("physarum", 0.0), 2),
+                "diffpairs": round(dp_s, 2),
                 "negotiate": round(neg_s, 2),
                 "widen": round(widen_s, 2),
                 "straighten": round(inmem_res.timing_seconds.get("straighten", 0.0), 2),

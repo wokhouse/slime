@@ -12,7 +12,7 @@ from shapely.ops import nearest_points
 from slime._kicad import pcbnew, shape_poly_set_to_shapely
 from slime.config import DEFAULT_MARGINS, NM
 from slime.route.config import RouteConfig
-from slime.route.extract import ExtractedBoard
+from slime.route.extract import ExtractedBoard, effective_via_clearance_um, effective_via_to_via_mm
 from slime.route.kernel import KernelHandle
 from slime.route.widen import TrackSeg, ViaPt
 
@@ -263,7 +263,7 @@ def stamp_copper_into_static(
             g_targets, geom, nid, eb.x0_mm, eb.y0_mm, step_mm, eb.W, eb.H,
         )
 
-    vrad = max(via_od_mm + clr_mm, via_drill_mm + h2h_mm) + cushion_mm
+    vrad = effective_via_to_via_mm(eb) + cushion_mm
     via_track_targets: List[Tuple[int, float]] = [
         (wi, via_to_cu + w_hw + cushion_mm) for wi, w_hw in zip(w_indices, half_widths)
     ]
@@ -283,7 +283,12 @@ def stamp_copper_into_static(
         eff_od = max(via_od_mm, v_od_i)
         eff_drill = max(via_drill_mm, v_drill_i)
         v_to_cu_i = max(eff_od / 2.0 + clr_mm, eff_drill / 2.0 + hole_clr_mm)
-        vrad_i = max((eff_od + via_od_mm) / 2.0 + clr_mm, (eff_drill + via_drill_mm) / 2.0 + h2h_mm) + cushion_mm
+        vrad_i = max(
+            (eff_od + via_od_mm) / 2.0 + clr_mm,
+            (eff_drill + via_drill_mm) / 2.0 + h2h_mm,
+            0.5 * (eff_od + via_drill_mm) + hole_clr_mm,
+            0.5 * (via_od_mm + eff_drill) + hole_clr_mm,
+        ) + cushion_mm
         lays_i = range(L) if v_lays is None else [li for li in v_lays if 0 <= li < L]
         v_targets = []
         for wi, w_hw in zip(w_indices, half_widths):
@@ -322,8 +327,6 @@ def rebuild_kh_with_copper(
         extra_cu_geoms=extra_cu_geoms,
         extra_via_specs=extra_via_specs,
     )
-    from slime.route.extract import effective_via_clearance_um
-
     return KernelHandle(
         eb.W, eb.H, L, eb.step_um, eb.clearance_um, eb.width_um,
         eb.via_od_um, effective_via_clearance_um(eb), static_now,

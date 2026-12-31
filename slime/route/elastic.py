@@ -344,22 +344,34 @@ def legalize_fascicle_corridor(
                 nu, nv = cur_tracks[ni][3], cur_tracks[ni][4]
                 pl = math.hypot(pv[0] - pu[0], pv[1] - pu[1])
                 nl = math.hypot(nv[0] - nu[0], nv[1] - nu[1])
-                sh_len = abs(d_shift) + 0.15
+                # Mitered parallel 45-deg jog: trailing trace delays entry bend & advances exit bend by
+                # `2 * off * (sqrt(2) - 1)` so both 45-deg shoulders maintain exact `2 * off` spacing (no 1/sqrt(2) pinch!).
+                miter_lag = 2.0 * hop.offset_mm * (math.sqrt(2.0) - 1.0)
+                sh_len = abs(d_shift) + miter_lag + 0.15
                 if pl < 2.0 * sh_len + 0.6 or nl < 2.0 * sh_len + 0.6:
                     continue
 
-                def _jog_seg(u: Tuple[float, float], v: Tuple[float, float]) -> List[Tuple[Tuple[float, float], Tuple[float, float]]]:
+                # Determine which trace leads in the shift direction `(sgn(d_shift) * ax_n)`
+                pn_proj = ((pu[0] - nu[0]) * ax_nx + (pu[1] - nu[1]) * ax_ny) * (1.0 if d_shift >= 0.0 else -1.0)
+                p_lag = 0.0 if pn_proj >= 0.0 else miter_lag
+                n_lag = miter_lag if pn_proj >= 0.0 else 0.0
+
+                def _jog_seg(
+                    u: Tuple[float, float],
+                    v: Tuple[float, float],
+                    lag: float,
+                ) -> List[Tuple[Tuple[float, float], Tuple[float, float]]]:
                     L_s = math.hypot(v[0] - u[0], v[1] - u[1])
                     ux_s, uy_s = (v[0] - u[0]) / L_s, (v[1] - u[1]) / L_s
                     j = abs(d_shift)
-                    p1 = (round(u[0] + 0.10 * ux_s, 6), round(u[1] + 0.10 * uy_s, 6))
+                    p1 = (round(u[0] + (0.10 + lag) * ux_s, 6), round(u[1] + (0.10 + lag) * uy_s, 6))
                     p2 = (round(p1[0] + j * ux_s + d_shift * ax_nx, 6), round(p1[1] + j * uy_s + d_shift * ax_ny, 6))
-                    p4 = (round(v[0] - 0.10 * ux_s, 6), round(v[1] - 0.10 * uy_s, 6))
+                    p4 = (round(v[0] - (0.10 + lag) * ux_s, 6), round(v[1] - (0.10 + lag) * uy_s, 6))
                     p3 = (round(p4[0] - j * ux_s + d_shift * ax_nx, 6), round(p4[1] - j * uy_s + d_shift * ax_ny, 6))
                     return [(u, p1), (p1, p2), (p2, p3), (p3, p4), (p4, v)]
 
-                p_new = _jog_seg(pu, pv)
-                n_new = _jog_seg(nu, nv)
+                p_new = _jog_seg(pu, pv, p_lag)
+                n_new = _jog_seg(nu, nv, n_lag)
                 ok_s = True
                 # Verify against all foreign obstacles (excluding corridor_nets solved jointly by LP)
                 if exact_checker is not None:
@@ -372,14 +384,27 @@ def legalize_fascicle_corridor(
                             if not exact_checker.segment_ok(hop.n_net, li, u_a, v_a, hop.width_mm, exclude_nets=corridor_nets):
                                 ok_s = False
                                 break
-                # Also verify shifted lane clears all OTHER current-state corridor tracks on this layer!
+                # Also verify shifted lane clears its OWN pair partner AND all other current-state corridor tracks on this layer!
                 if ok_s:
                     clr_mm_c = eb.clearance_um / 1000.0
-                    cand_g = sh.union_all([sh.LineString([u_a, v_a]) for u_a, v_a in (p_new + n_new)])
+                    p_cand_g = sh.union_all([sh.LineString([u_a, v_a]) for u_a, v_a in p_new])
+                    n_cand_g = sh.union_all([sh.LineString([u_a, v_a]) for u_a, v_a in n_new])
+                    if p_cand_g.distance(n_cand_g) < hop.width_mm + clr_mm_c - 0.0005:
+                        ok_s = False
+                if ok_s:
+                    cand_g = sh.union_all([p_cand_g, n_cand_g])
                     for oi, (on, oli, ow, ou, ov) in enumerate(cur_tracks):
-                        if oi in (pi, ni) or oli != li or on in (hop.p_net, hop.n_net):
+                        if oi in (pi, ni) or oli != li:
                             continue
-                        if on in corridor_nets and cand_g.distance(sh.LineString([ou, ov])) < 0.5 * (hop.width_mm + ow) + clr_mm_c + 0.008:
+                        if on == hop.p_net:
+                            if n_cand_g.distance(sh.LineString([ou, ov])) < 0.5 * (hop.width_mm + ow) + clr_mm_c - 0.0005:
+                                ok_s = False
+                                break
+                        elif on == hop.n_net:
+                            if p_cand_g.distance(sh.LineString([ou, ov])) < 0.5 * (hop.width_mm + ow) + clr_mm_c - 0.0005:
+                                ok_s = False
+                                break
+                        elif on in corridor_nets and cand_g.distance(sh.LineString([ou, ov])) < 0.5 * (hop.width_mm + ow) + clr_mm_c + 0.008:
                             ok_s = False
                             break
                 if not ok_s:

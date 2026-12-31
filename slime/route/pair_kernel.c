@@ -271,6 +271,8 @@ int rt_route_pair_pose(
     float twist_cost,
     float turn_cost,
     const float *guide_cost,
+    const int32_t *bbox4,
+    int guide_is_windowed,
     int max_expansions,
     int pad_cells,
     int goal_tol_cells,
@@ -295,15 +297,15 @@ int rt_route_pair_pose(
     if (k_turn < 2) k_turn = 2;
     if (k_turn > 6) k_turn = 6;
 
-    // Minimum straight clearance run after a twin-via transition before turning
-    int k_via = (int)ceilf(((float)via_half_sep_um + 160.0f) / step_um_f);
-    if (k_via < 2) k_via = 2;
-    if (k_via > 8) k_via = 8;
+    // Minimum straight clearance run after a twin-via transition before turning or another via (clears via_to_via!)
+    int k_via = (int)ceilf((2.05f * (float)via_half_sep_um) / step_um_f);
+    if (k_via < 3) k_via = 3;
+    if (k_via > 14) k_via = 14;
 
     // Stagger distance along tangent for same-side native kTwist polarity flip
     int stag_cells = (int)ceilf((2.1f * (float)via_half_sep_um) / step_um_f);
     if (stag_cells < 3) stag_cells = 3;
-    if (stag_cells > 10) stag_cells = 10;
+    if (stag_cells > 16) stag_cells = 16;
 
     // Compute windowed bounding box around all starts and targets
     int min_x = W - 1, max_x = 0, min_y = H - 1, max_y = 0;
@@ -324,19 +326,39 @@ int rt_route_pair_pose(
         if (ty > max_y) max_y = ty;
     }
     if (pad_cells < 8) pad_cells = 8;
-    int bx0 = min_x - pad_cells;
-    int bx1 = max_x + pad_cells;
-    int by0 = min_y - pad_cells;
-    int by1 = max_y + pad_cells;
-    if (bx0 < 1) bx0 = 1;
-    if (by0 < 1) by0 = 1;
-    if (bx1 > W - 2) bx1 = W - 2;
-    if (by1 > H - 2) by1 = H - 2;
+    int bx0, bx1, by0, by1;
+    if (bbox4 != NULL && guide_is_windowed) {
+        // Exact caller-supplied window matching guide_cost[L * bH * bW]
+        bx0 = bbox4[0];
+        by0 = bbox4[1];
+        bx1 = bbox4[2];
+        by1 = bbox4[3];
+        if (bx0 < 1) bx0 = 1;
+        if (by0 < 1) by0 = 1;
+        if (bx1 > W - 2) bx1 = W - 2;
+        if (by1 > H - 2) by1 = H - 2;
+        if (bx0 > bx1 || by0 > by1) return 0;
+    } else {
+        bx0 = min_x - pad_cells;
+        bx1 = max_x + pad_cells;
+        by0 = min_y - pad_cells;
+        by1 = max_y + pad_cells;
+        if (bbox4 != NULL) {
+            if (bbox4[0] < bx0) bx0 = bbox4[0];
+            if (bbox4[1] < by0) by0 = bbox4[1];
+            if (bbox4[2] > bx1) bx1 = bbox4[2];
+            if (bbox4[3] > by1) by1 = bbox4[3];
+        }
+        if (bx0 < 1) bx0 = 1;
+        if (by0 < 1) by0 = 1;
+        if (bx1 > W - 2) bx1 = W - 2;
+        if (by1 > H - 2) by1 = H - 2;
+    }
     int bW = bx1 - bx0 + 1;
     int bH = by1 - by0 + 1;
 
-    // Trim padding if workspace would exceed DP_MAX_STATES
-    while ((long long)L * (long long)bH * (long long)bW * 16LL > (long long)DP_MAX_STATES && pad_cells > 6) {
+    // Trim padding if workspace would exceed DP_MAX_STATES (only when not using caller's exact windowed guide!)
+    while (!guide_is_windowed && (long long)L * (long long)bH * (long long)bW * 16LL > (long long)DP_MAX_STATES && pad_cells > 6) {
         pad_cells = (pad_cells * 3) / 4;
         bx0 = min_x - pad_cells; if (bx0 < 1) bx0 = 1;
         bx1 = max_x + pad_cells; if (bx1 > W - 2) bx1 = W - 2;
@@ -348,8 +370,16 @@ int rt_route_pair_pose(
     long long S_ll = (long long)L * (long long)bH * (long long)bW * 16LL;
     if (S_ll <= 0 || S_ll > (long long)DP_MAX_STATES) return 0;
     const int S = (int)S_ll;
+    const int bN = bW * bH;
     const int plane_stride = bH * bW * 16;
     const int row_stride = bW * 16;
+    #define GUIDE_AT(li_, gx_, gy_) ( \
+        !guide_cost ? 1.0f : ( \
+            guide_is_windowed \
+                ? guide_cost[(li_) * bN + ((gy_) - by0) * bW + ((gx_) - bx0)] \
+                : guide_cost[(li_) * N + (gy_) * W + (gx_)] \
+        ) \
+    )
 
     if (!dp_ensure_workspace(rt, S)) return -1;
     if (rt->dp_stamp >= INT32_MAX - 2) {
@@ -496,7 +526,7 @@ int rt_route_pair_pose(
                 parent[nst_] = st; \
                 mv_kind[nst_] = (uint8_t)(mvk_); \
                 float bh_ = FAST_HEUR((nli_), (nx_), (ny_), (nh_)); \
-                if (!ph_push(&heap, nst_, (ng_), (ng_) + 1.18f * bh_)) { \
+                if (!ph_push(&heap, nst_, (ng_), (ng_) + 1.35f * bh_)) { \
                     rt->dp_heap = heap.data; rt->dp_heap_cap = heap.cap; \
                     return -1; \
                 } \
@@ -510,7 +540,7 @@ int rt_route_pair_pose(
             if (nx >= bx0 && nx <= bx1 && ny >= by0 && ny <= by1) {
                 float pen = 0.0f;
                 if (check_pair_pose(rt, li, nx, ny, dir, hand, w_idx, p_net_id, n_net_id, half_off_cells, present_fac, &pen)) {
-                    float gm = guide_cost ? guide_cost[li * N + ny * W + nx] : 1.0f;
+                    float gm = GUIDE_AT(li, nx, ny);
                     float ng = base_g + DP_STEP_LEN[dir] * lmul * gm + pen;
                     RELAX_STATE(li, nx, ny, dir, hand, ng, DP_MOVE_STRAIGHT);
                 }
@@ -533,7 +563,7 @@ int rt_route_pair_pose(
                     ok_t = 0;
                     break;
                 }
-                float gm = guide_cost ? guide_cost[li * N + cy * W + cx] : 1.0f;
+                float gm = GUIDE_AT(li, cx, cy);
                 gsum += DP_STEP_LEN[ndir] * lmul * gm;
             }
             if (ok_t) {
@@ -569,7 +599,7 @@ int rt_route_pair_pose(
                                 ok_j = 0;
                                 break;
                             }
-                            float gm = guide_cost ? guide_cost[lj * N + cy * W + cx] : 1.0f;
+                            float gm = GUIDE_AT(lj, cx, cy);
                             gsum_j += DP_STEP_LEN[dir] * lmul_j * gm;
                         }
                         if (ok_j) {
@@ -632,7 +662,7 @@ int rt_route_pair_pose(
                                     ok_tw = 0;
                                     break;
                                 }
-                                float gm = guide_cost ? guide_cost[lj * N + cy * W + cx] : 1.0f;
+                                float gm = GUIDE_AT(lj, cx, cy);
                                 gsum_tw += DP_STEP_LEN[dir] * lmul_j * gm;
                             }
                             if (ok_tw) {
@@ -647,6 +677,7 @@ int rt_route_pair_pose(
         #undef RELAX_STATE
     }
 
+    #undef GUIDE_AT
     #undef FAST_HEUR
     #undef PACK_STATE
 

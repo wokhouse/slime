@@ -654,7 +654,7 @@ static inline float octilinear_h(int x, int y, int tx, int ty) {
 static const int DX8[8] = {1, 0, -1, 0, 1, 1, -1, -1};
 static const int DY8[8] = {0, 1, 0, -1, 1, -1, 1, -1};
 
-int rt_route_branch_ex(
+int rt_route_branch_win(
     Router *rt,
     int net,
     const int *starts, int n_starts,
@@ -667,9 +667,12 @@ int rt_route_branch_ex(
     float hf,
     float via_cost,
     const int *own_vias, const int *own_via_types, int n_own_vias,
+    int bx0, int by0, int bx1, int by1,
     const float *phys_cost,
     const float *phys_cost_x,
     const float *phys_cost_y,
+    const uint8_t *corr_mask,
+    float corr_outside_pen,
     int *out_nodes, int *out_widths, int *out_via_types, int max_out
 ) {
     if (!rt || !layer_costs || !out_nodes || !out_widths || max_out <= 0) return -1;
@@ -683,15 +686,26 @@ int rt_route_branch_ex(
     if (target < 0 || target >= M) return -1;
     if (L > 31) return -1;
 
+    if (bx0 < 0) bx0 = 0;
+    if (by0 < 0) by0 = 0;
+    if (bx1 >= W) bx1 = W - 1;
+    if (by1 >= H) by1 = H - 1;
+    if (bx0 > bx1 || by0 > by1) return -1;
+    const int bW = bx1 - bx0 + 1;
+    const int bH = by1 - by0 + 1;
+    const int bN = bW * bH;
+
+    const int t_lay = (L == 1) ? 0 : (L == 2 ? (target >= N ? 1 : 0) : (target / N));
+    const int tu = target - t_lay * N;
+    const int tx = tu % W, ty = tu / W;
+    // Target outside active corridor window -> return 0 cleanly so caller escalates
+    if ((unsigned)(tx - bx0) >= (unsigned)bW || (unsigned)(ty - by0) >= (unsigned)bH) return 0;
+
     const int strict = (present > 9999.0f);
     const int use_wide = (wide_w != base_w);
     const int use_hv = (phys_cost_x != NULL && phys_cost_y != NULL);
     const int st = next_stamp(rt);
     rt->heap_len = 0;
-
-    const int t_lay = (L == 1) ? 0 : (L == 2 ? (target >= N ? 1 : 0) : (target / N));
-    const int tu = target - t_lay * N;
-    const int tx = tu % W, ty = tu / W;
 
     stamp_own_vias_ex(rt, own_vias, own_via_types, n_own_vias, st);
 
@@ -717,11 +731,13 @@ int rt_route_branch_ex(
         if (p < 0 || p >= M) continue;
         int pl = (L == 1) ? 0 : (L == 2 ? (p >= N ? 1 : 0) : (p / N));
         if (!((layer_mask >> pl) & 1u)) continue;
+        int pu = p - pl * N;
+        int sx = pu % W, sy = pu / W;
+        if ((unsigned)(sx - bx0) >= (unsigned)bW || (unsigned)(sy - by0) >= (unsigned)bH) continue;
         if (seen[p] == st) continue;
         if (is_blocked_val(fixed_base[p], net)) continue;
         if (strict && occ_base[p] > 0) continue;
-        int pu = p - pl * N;
-        float h = octilinear_h(pu % W, pu / W, tx, ty) + (pl != t_lay ? half_via_cost : 0.0f);
+        float h = octilinear_h(sx, sy, tx, ty) + (pl != t_lay ? half_via_cost : 0.0f);
         seen[p] = st;
         cost[p] = 0.0f;
         parent[p] = -1;
@@ -760,10 +776,11 @@ int rt_route_branch_ex(
         const float diag_lmul = 1.41421356f * lmul;
         const float lay_via_pen = (pl != t_lay) ? half_via_cost : 0.0f;
         const float base_g = e.g;
+        const int win_lay_off = pl * bN;
 
         for (int j = 0; j < 8; j++) {
             int nx = px + DX8[j], ny = py + DY8[j];
-            if ((unsigned)nx >= (unsigned)W || (unsigned)ny >= (unsigned)H) continue;
+            if ((unsigned)(nx - bx0) >= (unsigned)bW || (unsigned)(ny - by0) >= (unsigned)bH) continue;
             int step_d = STEP8[j];
             int q = p + step_d;
             if (done[q] == st || is_blocked_val(fixed_base[q], net)) continue;
@@ -771,16 +788,20 @@ int rt_route_branch_ex(
             if (clash && strict) continue;
 
             float step_c = (j < 4) ? lmul : diag_lmul;
+            int w_q = win_lay_off + (ny - by0) * bW + (nx - bx0);
             if (use_hv) {
                 if (j == 0 || j == 2) {
-                    step_c *= phys_cost_x[q];
+                    step_c *= phys_cost_x[w_q];
                 } else if (j == 1 || j == 3) {
-                    step_c *= phys_cost_y[q];
+                    step_c *= phys_cost_y[w_q];
                 } else {
-                    step_c *= 0.5f * (phys_cost_x[q] + phys_cost_y[q]);
+                    step_c *= 0.5f * (phys_cost_x[w_q] + phys_cost_y[w_q]);
                 }
             } else if (phys_cost) {
-                step_c *= phys_cost[q];
+                step_c *= phys_cost[w_q];
+            }
+            if (corr_mask && !corr_mask[w_q]) {
+                step_c *= corr_outside_pen;
             }
             float g = base_g + step_c;
             if (last_step != 0 && last_step != step_d) g += turn_cost;
@@ -849,6 +870,34 @@ int rt_route_branch_ex(
         }
     }
     return 0;
+}
+
+int rt_route_branch_ex(
+    Router *rt,
+    int net,
+    const int *starts, int n_starts,
+    int target,
+    int base_w, int wide_w,
+    uint32_t layer_mask,
+    float present,
+    const float *layer_costs,
+    float turn_cost,
+    float hf,
+    float via_cost,
+    const int *own_vias, const int *own_via_types, int n_own_vias,
+    const float *phys_cost,
+    const float *phys_cost_x,
+    const float *phys_cost_y,
+    int *out_nodes, int *out_widths, int *out_via_types, int max_out
+) {
+    if (!rt) return -1;
+    return rt_route_branch_win(
+        rt, net, starts, n_starts, target, base_w, wide_w, layer_mask, present,
+        layer_costs, turn_cost, hf, via_cost, own_vias, own_via_types, n_own_vias,
+        0, 0, rt->W - 1, rt->H - 1,
+        phys_cost, phys_cost_x, phys_cost_y, NULL, 1.0f,
+        out_nodes, out_widths, out_via_types, max_out
+    );
 }
 
 int rt_route_branch(

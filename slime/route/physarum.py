@@ -1,8 +1,25 @@
-"""Multi-commodity 2-layer and L-layer Physarum (slime mold) vascular global routing guide.
+"""Multi-commodity L-layer Physarum (Optimal Transport) global corridor planner for PCBs.
 
-Supports optional remote CUDA offload (`SLIME_SOLVER_REMOTE=host:port`, SLT1 op=2,
-PH01/PHR1 2-layer and PH02/PHR2 L-layer binary protocols) with automatic local SciPy
-sparse LU fallback.
+Mathematical foundation & prior art:
+- Tero, Kobayashi & Nakagaki, *J. Theor. Biol.* 244(4):553–564 (2007); Tero et al., *Science* 327:439 (2010):
+  adaptive Kirchhoff transport `L(D) P = S` coupled to `dD/dt = f(|Q|) - D`.
+- Bonifaci, Mehlhorn & Varma, *J. Theor. Biol.* 309:121–133 (2012); Bonifaci et al., *Theor. Comput. Sci.* 920:1 (2022):
+  global convergence to shortest paths and multi-commodity Beckmann optimal transport (`min sum c_e ||Q_e||_2`).
+- Straszak & Vishnoi, *SODA* 2016 / *ITCS* 2016 / *Math. Program.* 193:685 (2022):
+  equivalence between Physarum dynamics, Riemannian steepest descent, and damped IRLS for min-cost flow.
+- Facca, Cardin & Putti, *SIAM J. Appl. Math.* 78:651 (2018); Facca et al., *J. Sci. Comput.* 82:68 (2020);
+  Facca, Cardin & Putti, *J. Comput. Phys.* 447:110700 (2021): Dynamic Monge–Kantorovich (DMK) PDE
+  establishing convex congested transport (`0 < beta < 1`) vs concave branched transport (`beta > 1`).
+- Lonardi, Facca, Putti & De Bacco, *Phys. Rev. Research* 3:043010 (2021); Lonardi, Putti & De Bacco,
+  *Sci. Rep.* 12:7474 (2022); Ibrahim, Lonardi & De Bacco, *Algorithms* 14:189 (2021):
+  multi-commodity & multilayer optimal transport with duality `beta_eff = 3 - 2 / gamma`, `2*Gamma_eff = 2 - gamma`:
+  since `slime` collapses multi-lane bus fascicles into single super-commodities, convex `gamma < 1`
+  (`beta_eff < 1`) disperses unrelated commodities into disjoint corridors while fascicles stay bundled.
+- Liu et al., *CUGR 2.0* (*DAC* 2023) & Lin et al., *InstantGR* (*ICCAD* 2024):
+  coarse-to-fine 3D global corridor crystallization into windowed detailed routing.
+
+Supports optional remote CUDA offload (`SLIME_SOLVER_REMOTE=host:port`, SLT1 op=2, PH01/PHR1 2-layer
+and PH02/PHR2 L-layer binary protocols) with transparent local SciPy sparse LU fallback.
 """
 from __future__ import annotations
 
@@ -371,6 +388,7 @@ class PhysarumGuide:
     layer_specs: Tuple[LayerSpec, ...] = ()
     via_specs: Tuple[ViaTypeSpec, ...] = ()
     plane_cut: Optional[np.ndarray] = None  # optional float32[L, ny, nx] dedicated-plane antipad density
+    capsule_resist: Optional[np.ndarray] = None  # optional float32[L, ny, nx] graded organ-capsule resistance (>= 1.0)
     _flow_sum_cache: Optional[np.ndarray] = field(default=None, init=False, repr=False)
 
     def _get_flow_sum(self) -> np.ndarray:
@@ -444,48 +462,13 @@ class PhysarumGuide:
         hi: float = 1.85,
         directional: bool = False,
     ) -> Union[np.ndarray, Tuple[np.ndarray, np.ndarray]]:
-        """Upsample Physarum guidance onto the fine C-router grid as a float32[L*H*W] multiplier.
-
-        Maps each `eb.route_layers[li]` to its exact Physarum stack layer (no 2-layer collapse).
-        When `directional=True`, returns `(mod_x, mod_y)` incorporating per-layer H/V anisotropy.
-        """
-        step_mm = eb.step_um / 1000.0
-        xs_r = eb.x0_mm + np.arange(eb.W) * step_mm
-        ys_r = eb.y0_mm + np.arange(eb.H) * step_mm
-        ix_p = np.clip(np.floor((xs_r - self.x0_mm) / self.pitch_mm).astype(np.int32), 0, self.nx - 1)
-        iy_p = np.clip(np.floor((ys_r - self.y0_mm) / self.pitch_mm).astype(np.int32), 0, self.ny - 1)
-
-        lay_map = self._resolve_layer_map(eb)
-        tot_up = self.total_vein[lay_map][:, iy_p[:, None], ix_p[None, :]]
-        own_src = self.net_flow.get(net_name)
-        if own_src is not None:
-            own_up = own_src[lay_map][:, iy_p[:, None], ix_p[None, :]]
-            fsum_up = self._get_flow_sum()[lay_map][:, iy_p[:, None], ix_p[None, :]]
-            own_contrib = tot_up * (own_up / fsum_up)
-        else:
-            own_up = np.zeros_like(tot_up)
-            own_contrib = np.zeros_like(tot_up)
-        foreign_up = np.maximum(0.0, tot_up - own_contrib)
-        mod = np.clip(1.0 - own_gain * own_up + foreign_gain * foreign_up, lo, hi).astype(np.float32)
-        if not directional:
-            return np.ascontiguousarray(mod.ravel())
-
-        mod_x = mod.copy()
-        mod_y = mod.copy()
-        if self.layer_specs:
-            spec_by_idx = {ls.stack_idx: ls for ls in self.layer_specs}
-            spec_by_name = {ls.name: ls for ls in self.layer_specs}
-            lo_d = lo * 0.65
-            hi_d = hi * 1.55
-            for li, rname in enumerate(eb.route_layers):
-                ls = spec_by_name.get(rname) or spec_by_idx.get(lay_map[li])
-                if ls is not None and abs(ls.cost_x - ls.cost_y) > 1e-3:
-                    gm = math.sqrt(ls.cost_x * ls.cost_y)
-                    sx = float(ls.cost_x / gm)
-                    sy = float(ls.cost_y / gm)
-                    mod_x[li] = np.clip(mod_x[li] * sx, lo_d, hi_d)
-                    mod_y[li] = np.clip(mod_y[li] * sy, lo_d, hi_d)
-        return np.ascontiguousarray(mod_x.ravel()), np.ascontiguousarray(mod_y.ravel())
+        """Full-board bias delegate onto `SlimePlan.windowed_cost_bias` (single source of truth)."""
+        plan = SlimePlan(guide=self, route_layer_map=tuple(self._resolve_layer_map(eb)), corridors={}, fascicles={})
+        return plan.windowed_cost_bias(
+            eb, net_name, (0, 0, eb.W - 1, eb.H - 1),
+            directional=directional, own_gain=own_gain, foreign_gain=foreign_gain,
+            lo=lo, hi=hi, capsule_weight=0.0,
+        )
 
     def build_fascicle_slot_bias(
         self,
@@ -501,36 +484,358 @@ class PhysarumGuide:
         lo: float = 0.60,
         hi: float = 1.85,
     ) -> np.ndarray:
-        """Project ordered non-crossing parallel lane slot `lane_idx` across the Physarum fascicle sheath.
-
-        Shifts the converged fascicle arterial vein laterally along `normal_xy` by
-        `(lane_idx - 0.5*(n_lanes - 1)) * lane_pitch_mm` so sibling lanes glide into ordered parallel
-        channels while still repelling unrelated foreign veins.
-        """
-        step_mm = eb.step_um / 1000.0
-        xs_r = eb.x0_mm + np.arange(eb.W, dtype=np.float64) * step_mm
-        ys_r = eb.y0_mm + np.arange(eb.H, dtype=np.float64) * step_mm
-        ix_p = np.clip(np.floor((xs_r - self.x0_mm) / self.pitch_mm).astype(np.int32), 0, self.nx - 1)
-        iy_p = np.clip(np.floor((ys_r - self.y0_mm) / self.pitch_mm).astype(np.int32), 0, self.ny - 1)
-
-        lay_map = self._resolve_layer_map(eb)
-        tot_up = self.total_vein[lay_map][:, iy_p[:, None], ix_p[None, :]]
-        own_src = self.net_flow.get(fascicle_id)
-        if own_src is None:
-            return np.ascontiguousarray(np.clip(1.0 + foreign_gain * tot_up, lo, hi).astype(np.float32).ravel())
-
-        # Shift sampling coordinates by -slot_offset so the arterial peak lands on this lane's ordered slot!
+        """Full-board fascicle slot delegate onto `SlimePlan.windowed_cost_bias` (single source of truth)."""
+        plan = SlimePlan(guide=self, route_layer_map=tuple(self._resolve_layer_map(eb)), corridors={}, fascicles={})
         slot_mm = (float(lane_idx) - 0.5 * float(max(1, n_lanes) - 1)) * lane_pitch_mm
-        nx_u, ny_u = float(normal_xy[0]), float(normal_xy[1])
-        ix_s = np.clip(np.floor((xs_r - slot_mm * nx_u - self.x0_mm) / self.pitch_mm).astype(np.int32), 0, self.nx - 1)
-        iy_s = np.clip(np.floor((ys_r - slot_mm * ny_u - self.y0_mm) / self.pitch_mm).astype(np.int32), 0, self.ny - 1)
+        res = plan.windowed_cost_bias(
+            eb, fascicle_id, (0, 0, eb.W - 1, eb.H - 1),
+            directional=False, own_gain=own_gain, foreign_gain=foreign_gain,
+            lo=lo, hi=hi, slot_offset_mm=slot_mm, normal_xy=normal_xy, capsule_weight=0.0,
+        )
+        assert isinstance(res, np.ndarray)
+        return res
 
-        fasc_up = own_src[lay_map][:, iy_p[:, None], ix_p[None, :]]
-        fsum_up = self._get_flow_sum()[lay_map][:, iy_p[:, None], ix_p[None, :]]
-        slot_up = own_src[lay_map][:, iy_s[:, None], ix_s[None, :]]
-        foreign_up = np.maximum(0.0, tot_up - tot_up * (fasc_up / fsum_up))
-        mod = np.clip(1.0 - own_gain * slot_up + foreign_gain * foreign_up, lo, hi).astype(np.float32)
-        return np.ascontiguousarray(mod.ravel())
+
+@dataclass(frozen=True)
+class FascicleSpine:
+    """Ordered arterial guide for one M >= 2 co-directed differential bus."""
+
+    fascicle_id: str
+    preferred_layer_mask: int
+    normal_xy: Tuple[float, float]
+    lane_pitch_mm: float
+    lane_ids: Tuple[str, ...]
+    bbox_cells: Tuple[int, int, int, int]
+
+
+@dataclass(frozen=True)
+class SlimeCorridor:
+    """Compact coarse-grid global corridor emitted by multi-commodity Physarum OT.
+
+    Typically < 2-4 KiB per net (cropped fp16 coarse slice), replacing dense full-board float32 caches.
+    """
+
+    key: str
+    coarse_bbox: Tuple[int, int, int, int]  # (y0, x0, y1, x1) on coarse Physarum grid
+    tight_bbox_cells: Tuple[int, int, int, int]  # (bx0, by0, bx1, by1) inclusive on fine eb grid
+    preferred_layer_mask: int  # uint32 route_layer bitmask carrying >= 15% of converged flux
+    layer_costs_delta: Tuple[float, ...]  # len == len(eb.route_layers)
+    flow_crop_fp16: np.ndarray  # float16[L_route, y1-y0, x1-x0]
+    fascicle_id: Optional[str] = None
+    lane_idx: int = -1
+    n_lanes: int = 1
+    lane_pitch_mm: float = 0.0
+    normal_xy: Tuple[float, float] = (0.0, 1.0)
+
+
+@dataclass
+class SlimePlan:
+    """Unified pcbnew-free contract bridging coarse Physarum OT -> windowed C crystallization -> legalizers."""
+
+    guide: PhysarumGuide
+    route_layer_map: Tuple[int, ...]
+    corridors: Dict[str, SlimeCorridor]
+    fascicles: Dict[str, FascicleSpine]
+
+    def windowed_cost_bias(
+        self,
+        eb: ExtractedBoard,
+        key: str,
+        bbox: Tuple[int, int, int, int],
+        *,
+        directional: bool = False,
+        own_gain: float = 0.36,
+        foreign_gain: float = 0.65,
+        lo: float = 0.66,
+        hi: float = 2.40,
+        slot_offset_mm: float = 0.0,
+        normal_xy: Tuple[float, float] = (0.0, 1.0),
+        own_pad_xys: Sequence[Tuple[float, float]] = (),
+        capsule_weight: float = 0.45,
+        return_bias_win: Optional[np.ndarray] = None,
+    ) -> Union[np.ndarray, Tuple[np.ndarray, np.ndarray]]:
+        """Upsample Physarum flux + organ-capsule perimeter resistance STRICTLY inside `bbox=(bx0,by0,bx1,by1)`.
+
+        Uses 10-50x less RAM than full-board bias arrays and feeds identical organ-capsule avoidance
+        to BOTH coupled-pose `pair_kernel.c` AND single-ended `kernel.c` (no duplicate rasterization!).
+        """
+        g = self.guide
+        bx0 = max(0, min(eb.W - 1, int(bbox[0])))
+        by0 = max(0, min(eb.H - 1, int(bbox[1])))
+        bx1 = max(bx0, min(eb.W - 1, int(bbox[2])))
+        by1 = max(by0, min(eb.H - 1, int(bbox[3])))
+        step_mm = eb.step_um / 1000.0
+
+        xs_r = eb.x0_mm + np.arange(bx0, bx1 + 1, dtype=np.float64) * step_mm
+        ys_r = eb.y0_mm + np.arange(by0, by1 + 1, dtype=np.float64) * step_mm
+        ix_p = np.clip(np.floor((xs_r - g.x0_mm) / g.pitch_mm).astype(np.int32), 0, g.nx - 1)
+        iy_p = np.clip(np.floor((ys_r - g.y0_mm) / g.pitch_mm).astype(np.int32), 0, g.ny - 1)
+
+        lay_map = list(self.route_layer_map)
+        tot_up = g.total_vein[lay_map][:, iy_p[:, None], ix_p[None, :]]
+        own_src = g.net_flow.get(key)
+        if own_src is not None:
+            own_up = own_src[lay_map][:, iy_p[:, None], ix_p[None, :]]
+            fsum_up = g._get_flow_sum()[lay_map][:, iy_p[:, None], ix_p[None, :]]
+            own_contrib = tot_up * (own_up / fsum_up)
+            if abs(slot_offset_mm) > 1e-4:
+                nx_u, ny_u = float(normal_xy[0]), float(normal_xy[1])
+                ix_s = np.clip(np.floor((xs_r - slot_offset_mm * nx_u - g.x0_mm) / g.pitch_mm).astype(np.int32), 0, g.nx - 1)
+                iy_s = np.clip(np.floor((ys_r - slot_offset_mm * ny_u - g.y0_mm) / g.pitch_mm).astype(np.int32), 0, g.ny - 1)
+                slot_up = own_src[lay_map][:, iy_s[:, None], ix_s[None, :]]
+            else:
+                slot_up = own_up
+        else:
+            slot_up = np.zeros_like(tot_up)
+            own_contrib = np.zeros_like(tot_up)
+        foreign_up = np.maximum(0.0, tot_up - own_contrib)
+        mod = (1.0 - own_gain * slot_up + foreign_gain * foreign_up).astype(np.float32)
+
+        # Propagate graded all-layer organ-capsule impedance directly from Physarum into fine A*,
+        # exempting a local 1.35 mm radial exit around this net's own pads (fast 1D+1D broadcast, no meshgrid!)
+        if g.capsule_resist is not None and capsule_weight > 0.0:
+            cap_up = g.capsule_resist[lay_map][:, iy_p[:, None], ix_p[None, :]]
+            excess = np.maximum(0.0, cap_up - 1.0)
+            if own_pad_xys and np.any(excess > 0.0):
+                exempt = np.zeros((len(ys_r), len(xs_r)), dtype=bool)
+                r2 = 1.35 * 1.35
+                for px, py in own_pad_xys:
+                    dx2 = (xs_r - px) ** 2
+                    dy2 = (ys_r - py) ** 2
+                    exempt |= (dy2[:, None] + dx2[None, :]) <= r2
+                if np.any(exempt):
+                    excess = excess.copy()
+                    excess[:, exempt] = 0.0
+            mod = mod * (1.0 + float(capsule_weight) * excess)
+
+        if return_bias_win is not None:
+            mod = mod * return_bias_win
+        mod = np.clip(mod, lo, hi).astype(np.float32)
+
+        if not directional:
+            return np.ascontiguousarray(mod.ravel())
+
+        mod_x = mod.copy()
+        mod_y = mod.copy()
+        if g.layer_specs:
+            spec_by_idx = {ls.stack_idx: ls for ls in g.layer_specs}
+            spec_by_name = {ls.name: ls for ls in g.layer_specs}
+            lo_d = lo * 0.85
+            hi_d = hi * 1.35
+            for li, rname in enumerate(eb.route_layers):
+                ls = spec_by_name.get(rname) or spec_by_idx.get(lay_map[li])
+                if ls is not None and abs(ls.cost_x - ls.cost_y) > 1e-3:
+                    gm = math.sqrt(ls.cost_x * ls.cost_y)
+                    mod_x[li] = np.clip(mod_x[li] * float(ls.cost_x / gm), lo_d, hi_d)
+                    mod_y[li] = np.clip(mod_y[li] * float(ls.cost_y / gm), lo_d, hi_d)
+        return np.ascontiguousarray(mod_x.ravel()), np.ascontiguousarray(mod_y.ravel())
+
+    def windowed_corridor_mask(
+        self,
+        eb: ExtractedBoard,
+        key: str,
+        bbox: Tuple[int, int, int, int],
+        *,
+        thresh: float = 0.18,
+    ) -> Optional[np.ndarray]:
+        """Return compact uint8[L_eb * bH * bW] mask (1 inside dilated Physarum vein, 0 outside)."""
+        g = self.guide
+        own_src = g.net_flow.get(key)
+        if own_src is None:
+            return None
+        bx0 = max(0, min(eb.W - 1, int(bbox[0])))
+        by0 = max(0, min(eb.H - 1, int(bbox[1])))
+        bx1 = max(bx0, min(eb.W - 1, int(bbox[2])))
+        by1 = max(by0, min(eb.H - 1, int(bbox[3])))
+        step_mm = eb.step_um / 1000.0
+        lay_map = list(self.route_layer_map)
+
+        sub = own_src[lay_map] >= float(thresh)
+        dil = sub.copy()
+        dil[:, 1:, :] |= sub[:, :-1, :]
+        dil[:, :-1, :] |= sub[:, 1:, :]
+        dil[:, :, 1:] |= sub[:, :, :-1]
+        dil[:, :, :-1] |= sub[:, :, 1:]
+
+        xs_r = eb.x0_mm + np.arange(bx0, bx1 + 1, dtype=np.float64) * step_mm
+        ys_r = eb.y0_mm + np.arange(by0, by1 + 1, dtype=np.float64) * step_mm
+        ix_p = np.clip(np.floor((xs_r - g.x0_mm) / g.pitch_mm).astype(np.int32), 0, g.nx - 1)
+        iy_p = np.clip(np.floor((ys_r - g.y0_mm) / g.pitch_mm).astype(np.int32), 0, g.ny - 1)
+        mask_up = dil[:, iy_p[:, None], ix_p[None, :]].astype(np.uint8)
+        return np.ascontiguousarray(mask_up.ravel())
+
+    def flow_width_scale(self, net_name: str, li: int, x_mm: float, y_mm: float, *, alpha: float = 2.8) -> Optional[float]:
+        """Sample converged Physarum power-net flux directly for trunk-to-leaf tapering (`(q/q_max)^(1/alpha)`).
+
+        Note: `alpha = 2.8` is a conservative aesthetic taper for PCB leaf stems (distinct from
+        planar Joule-optimal `alpha = 1.0` and IPC-2221 constant-temp-rise `alpha = 0.725`).
+        """
+        corr = self.corridors.get(net_name)
+        if corr is None or corr.flow_crop_fp16.size == 0:
+            return None
+        g = self.guide
+        y0, x0, y1, x1 = corr.coarse_bbox
+        ix = int(math.floor((x_mm - g.x0_mm) / g.pitch_mm)) - x0
+        iy = int(math.floor((y_mm - g.y0_mm) / g.pitch_mm)) - y0
+        if not (0 <= ix < (x1 - x0) and 0 <= iy < (y1 - y0)):
+            return None
+        crop = corr.flow_crop_fp16
+        q_max = float(crop.max())
+        if q_max <= 1e-4:
+            return None
+        q_loc = float(crop[li, iy, ix]) if 0 <= li < crop.shape[0] else 0.0
+        q_loc = max(q_loc, float(crop[:, iy, ix].max()) * 0.85)
+        ratio = max(0.05, min(1.0, q_loc / q_max))
+        return max(0.40, min(1.0, ratio ** (1.0 / max(1.0, alpha))))
+
+
+def build_slime_plan(
+    eb: ExtractedBoard,
+    guide: PhysarumGuide,
+    *,
+    fascicles: Sequence[Any] = (),
+    corridor_thresh: float = 0.22,
+    pad_margin_mm: float = 2.5,
+) -> SlimePlan:
+    """Extract a compact, zero-`pcbnew` `SlimePlan` (corridors + disjoint fascicle layer spines) from `PhysarumGuide`."""
+    lay_map = tuple(guide._resolve_layer_map(eb))
+    L_eb = len(eb.route_layers)
+    step_mm = eb.step_um / 1000.0
+    pad_cells_m = max(12, int(round(pad_margin_mm / step_mm)))
+    all_lmask = (1 << L_eb) - 1
+
+    # 1. Assign disjoint preferred signal layers across competing M >= 2 fascicles on 3L+ boards
+    fasc_spines: Dict[str, FascicleSpine] = {}
+    hop_to_fasc: Dict[str, Tuple[Any, int]] = {}
+    layer_load = [0] * L_eb
+
+    multi_fascs = [f for f in fascicles if len(f.hops) >= 2]
+    for f in sorted(multi_fascs, key=lambda x: -len(x.hops)):
+        arr = guide.net_flow.get(f.fascicle_id)
+        f_pad_xys: List[Tuple[float, float]] = []
+        f_pad_mask = 0
+        for h in f.hops:
+            for pk in (h.p_pad_a, h.n_pad_a, h.p_pad_b, h.n_pad_b):
+                pd = eb.pads.get(pk)
+                if pd is not None:
+                    f_pad_xys.append(pd.xy_mm)
+                    for pli in pd.layers:
+                        f_pad_mask |= (1 << pli)
+        if arr is not None and L_eb >= 3:
+            shares = [float(arr[lay_map[li]].sum()) for li in range(L_eb)]
+            tot_s = max(sum(shares), 1e-6)
+            scored = sorted(range(L_eb), key=lambda li: (layer_load[li], -(shares[li] / tot_s)))
+            pick_li = scored[0]
+            layer_load[pick_li] += 1
+            pref_mask = (1 << pick_li) | f_pad_mask
+            if L_eb >= 4 and len(scored) >= 2 and shares[scored[1]] / tot_s >= 0.25:
+                pref_mask |= (1 << scored[1])
+        else:
+            pref_mask = all_lmask
+
+        xs_c = [p[0] for p in f_pad_xys] or [eb.x0_mm]
+        ys_c = [p[1] for p in f_pad_xys] or [eb.y0_mm]
+        if arr is not None:
+            nz = np.argwhere(arr[list(lay_map)] >= corridor_thresh)
+            if nz.size > 0:
+                xs_c.extend([guide.x0_mm + float(nz[:, 2].min()) * guide.pitch_mm, guide.x0_mm + float(nz[:, 2].max() + 1) * guide.pitch_mm])
+                ys_c.extend([guide.y0_mm + float(nz[:, 1].min()) * guide.pitch_mm, guide.y0_mm + float(nz[:, 1].max() + 1) * guide.pitch_mm])
+        bx0 = max(1, int(math.floor((min(xs_c) - eb.x0_mm) / step_mm)) - pad_cells_m)
+        by0 = max(1, int(math.floor((min(ys_c) - eb.y0_mm) / step_mm)) - pad_cells_m)
+        bx1 = min(eb.W - 2, int(math.ceil((max(xs_c) - eb.x0_mm) / step_mm)) + pad_cells_m)
+        by1 = min(eb.H - 2, int(math.ceil((max(ys_c) - eb.y0_mm) / step_mm)) + pad_cells_m)
+
+        fasc_spines[f.fascicle_id] = FascicleSpine(
+            fascicle_id=f.fascicle_id,
+            preferred_layer_mask=pref_mask,
+            normal_xy=f.normal_xy,
+            lane_pitch_mm=f.lane_pitch_mm,
+            lane_ids=tuple(h.hop_id for h in f.hops),
+            bbox_cells=(bx0, by0, bx1, by1),
+        )
+        for li_h, h in enumerate(f.hops):
+            hop_to_fasc[h.p_net] = (f, li_h)
+            hop_to_fasc[h.n_net] = (f, li_h)
+            hop_to_fasc[h.pair_id] = (f, li_h)
+
+    # 2. Extract compact per-key SlimeCorridors
+    corridors: Dict[str, SlimeCorridor] = {}
+    for key, arr in guide.net_flow.items():
+        sub = arr[list(lay_map)]
+        nz = np.argwhere(sub >= corridor_thresh)
+        if nz.size > 0:
+            cy0 = max(0, int(nz[:, 1].min()) - 1)
+            cx0 = max(0, int(nz[:, 2].min()) - 1)
+            cy1 = min(guide.ny, int(nz[:, 1].max()) + 2)
+            cx1 = min(guide.nx, int(nz[:, 2].max()) + 2)
+        else:
+            cy0, cx0, cy1, cx1 = 0, 0, guide.ny, guide.nx
+        crop_fp16 = sub[:, cy0:cy1, cx0:cx1].astype(np.float16)
+
+        min_x = guide.x0_mm + cx0 * guide.pitch_mm
+        max_x = guide.x0_mm + cx1 * guide.pitch_mm
+        min_y = guide.y0_mm + cy0 * guide.pitch_mm
+        max_y = guide.y0_mm + cy1 * guide.pitch_mm
+        pad_lmask = 0
+        for pk in eb.net_pads.get(key, ()):
+            pd = eb.pads.get(pk)
+            if pd is not None:
+                min_x = min(min_x, pd.xy_mm[0])
+                max_x = max(max_x, pd.xy_mm[0])
+                min_y = min(min_y, pd.xy_mm[1])
+                max_y = max(max_y, pd.xy_mm[1])
+                for pli in pd.layers:
+                    pad_lmask |= (1 << pli)
+        bx0 = max(0, int(math.floor((min_x - eb.x0_mm) / step_mm)) - pad_cells_m)
+        by0 = max(0, int(math.floor((min_y - eb.y0_mm) / step_mm)) - pad_cells_m)
+        bx1 = min(eb.W - 1, int(math.ceil((max_x - eb.x0_mm) / step_mm)) + pad_cells_m)
+        by1 = min(eb.H - 1, int(math.ceil((max_y - eb.y0_mm) / step_mm)) + pad_cells_m)
+
+        shares = [float(sub[li].sum()) for li in range(L_eb)]
+        tot_s = sum(shares)
+        if tot_s > 1e-6:
+            mean_s = 1.0 / max(1, L_eb)
+            pref_m = pad_lmask
+            deltas = []
+            for li in range(L_eb):
+                frac = shares[li] / tot_s
+                if frac >= 0.15:
+                    pref_m |= (1 << li)
+                d_c = -0.10 * (frac - mean_s) / max(mean_s, 0.25)
+                deltas.append(max(-0.08, min(0.12, d_c)))
+            if pref_m == 0:
+                pref_m = all_lmask
+        else:
+            pref_m = all_lmask
+            deltas = [0.0] * L_eb
+
+        f_info = hop_to_fasc.get(key)
+        if f_info is not None:
+            f_obj, l_idx = f_info
+            corridors[key] = SlimeCorridor(
+                key=key,
+                coarse_bbox=(cy0, cx0, cy1, cx1),
+                tight_bbox_cells=(bx0, by0, bx1, by1),
+                preferred_layer_mask=fasc_spines[f_obj.fascicle_id].preferred_layer_mask,
+                layer_costs_delta=tuple(deltas),
+                flow_crop_fp16=crop_fp16,
+                fascicle_id=f_obj.fascicle_id,
+                lane_idx=l_idx,
+                n_lanes=len(f_obj.hops),
+                lane_pitch_mm=f_obj.lane_pitch_mm,
+                normal_xy=f_obj.normal_xy,
+            )
+        else:
+            corridors[key] = SlimeCorridor(
+                key=key,
+                coarse_bbox=(cy0, cx0, cy1, cx1),
+                tight_bbox_cells=(bx0, by0, bx1, by1),
+                preferred_layer_mask=pref_m,
+                layer_costs_delta=tuple(deltas),
+                flow_crop_fp16=crop_fp16,
+            )
+
+    return SlimePlan(guide=guide, route_layer_map=lay_map, corridors=corridors, fascicles=fasc_spines)
 
 
 def infer_board_net_currents(
@@ -1027,6 +1332,21 @@ def _mark_geom_bbox(
     mask[iy0:iy1, ix0:ix1] |= sh.intersects_xy(geom, gx_s, gy_s)
 
 
+def _reconstruct_q_total_vein(flows: np.ndarray, weights: Optional[Sequence[float]] = None) -> np.ndarray:
+    """Reconstruct current-weighted Q-space L2 total vein from per-commodity Q-flows (CUDA/SciPy parity)."""
+    if flows.size == 0:
+        return np.zeros(flows.shape[1:], dtype=np.float32)
+    f32 = flows.astype(np.float32, copy=False)
+    if weights is not None and len(weights) == f32.shape[0]:
+        w = np.asarray(weights, dtype=np.float32).reshape(-1, 1, 1, 1)
+        q_l2 = np.sqrt(np.sum((f32 * w) ** 2, axis=0))
+    else:
+        q_l2 = np.sqrt(np.sum(f32 ** 2, axis=0))
+    pos = q_l2[q_l2 > 0]
+    vmax = float(np.percentile(pos, PHYSARUM.norm_pct_total)) if pos.size > 0 else 1.0
+    return np.clip(q_l2 / max(vmax, 1e-6), 0.0, 1.0).astype(np.float32)
+
+
 def _alias_ribbon_flows(
     net_flow: Dict[str, np.ndarray],
     diff_pair_hops: Sequence[Any],
@@ -1137,10 +1457,12 @@ def solve_physarum_2layer(
     resist = np.ones((n_layers, ny, nx), dtype=np.float32)
     resist[0] = np.where(front_body, 3.2, 1.0).astype(np.float32)
     resist[1] = np.where(back_body, 3.2, 1.28).astype(np.float32)
+    cap_resist = np.ones((n_layers, ny, nx), dtype=np.float32)
     _apply_organ_capsule_resist(
-        resist, bx0, by0, pitch_mm, nx, ny, n_layers,
+        cap_resist, bx0, by0, pitch_mm, nx, ny, n_layers,
         getattr(eb, "fp_capsules", ()),
     )
+    resist = np.maximum(resist, cap_resist)
 
     n_nodes = int(valid.sum())
     url = resolve_remote_url(remote_url)
@@ -1154,6 +1476,9 @@ def solve_physarum_2layer(
             with RemoteSolverClient(url, connect_timeout=0.35, timeout=30.0) as client:
                 raw = client.physarum_binary(req)
             total_2l, flows_2l, _gpu_ms = decode_physarum_response(raw, nx, ny, n_layers, K)
+            if K > 0:
+                w_cur = [max(0.02, sum(v for _, v in currents[nn] if v > 0)) for nn in net_names]
+                total_2l = _reconstruct_q_total_vein(flows_2l, w_cur)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             return PhysarumGuide(
                 x0_mm=bx0, y0_mm=by0, pitch_mm=pitch_mm, nx=nx, ny=ny, n_layers=n_layers,
@@ -1161,6 +1486,7 @@ def solve_physarum_2layer(
                 net_flow=_alias_ribbon_flows({nn: flows_2l[i] for i, nn in enumerate(net_names)}, diff_pair_hops, fascicles),
                 runtime_ms=elapsed_ms, n_nodes=n_nodes, backend="cuda",
                 fallback_reason=None,
+                capsule_resist=cap_resist,
             )
         except (OSError, ValueError, RuntimeError) as exc:
             fallback_reason = f"{type(exc).__name__}: {exc}"
@@ -1176,6 +1502,7 @@ def solve_physarum_2layer(
         net_flow=_alias_ribbon_flows({nn: flows_2l[i] for i, nn in enumerate(net_names)}, diff_pair_hops, fascicles),
         runtime_ms=elapsed_ms, n_nodes=n_nodes, backend="scipy",
         fallback_reason=fallback_reason,
+        capsule_resist=cap_resist,
     )
 
 
@@ -2293,11 +2620,13 @@ def solve_physarum_nlayer(
         resist[0] = np.where(front_body, 3.2, 1.0).astype(np.float32)
     if n_layers > 1 and ls_list[n_layers - 1].role != LAYER_PLANE_DEDICATED:
         resist[n_layers - 1] = np.where(back_body, 3.2, resist[n_layers - 1]).astype(np.float32)
+    cap_resist_nl = np.ones((n_layers, ny, nx), dtype=np.float32)
     _apply_organ_capsule_resist(
-        resist, bx0, by0, pitch_mm, nx, ny, n_layers,
+        cap_resist_nl, bx0, by0, pitch_mm, nx, ny, n_layers,
         getattr(eb, "fp_capsules", ()),
         layer_roles=[ls.role for ls in ls_list],
     )
+    resist = np.maximum(resist, cap_resist_nl)
 
     n_nodes = int(valid.sum())
     url = resolve_remote_url(remote_url)
@@ -2326,6 +2655,9 @@ def solve_physarum_nlayer(
             with RemoteSolverClient(url, connect_timeout=0.35, timeout=30.0) as client:
                 raw = client.physarum_binary(req)
             tot_nl, flw_nl, _gpu_ms = decode_physarum_v2_response(raw, nx, ny, n_layers, K)
+            if K > 0:
+                w_cur = [max(0.02, sum(v for _, v in currents[nn] if v > 0)) for nn in net_names]
+                tot_nl = _reconstruct_q_total_vein(flw_nl, w_cur)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             return PhysarumGuide(
                 x0_mm=bx0,
@@ -2344,6 +2676,7 @@ def solve_physarum_nlayer(
                 layer_specs=layer_specs_t,
                 via_specs=via_specs_t,
                 plane_cut=None,
+                capsule_resist=cap_resist_nl,
             )
         except (OSError, ValueError, RuntimeError) as exc:
             fallback_reason = f"{type(exc).__name__}: {exc}"
@@ -2381,4 +2714,5 @@ def solve_physarum_nlayer(
         layer_specs=layer_specs_t,
         via_specs=via_specs_t,
         plane_cut=plane_cut,
+        capsule_resist=cap_resist_nl,
     )

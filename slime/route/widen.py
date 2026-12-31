@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import Counter
 import math
-from typing import Dict, List, Optional, Sequence, Set, Tuple, TypeVar
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, TypeVar
 
 import shapely as sh
 
@@ -53,107 +53,6 @@ def simplify_collinear_tracks(
     return out
 
 
-def _compute_murray_branch_scales(
-    eb: ExtractedBoard,
-    tracks: Sequence[TrackSeg],
-    vias: Sequence[ViaPt],
-    net_names: Set[str],
-    *,
-    alpha: float = 2.8,
-) -> Dict[int, float]:
-    """Biomimetic Murray's-Law branch-current tapering (`r_parent^alpha = sum r_child^alpha`).
-
-    Builds each power net's routed spanning tree from its primary source pad (connector / regulator /
-    largest pad) and computes downstream load count `m_e` per track segment, returning scale factor
-    `(m_e / m_max)^(1 / alpha)` in `(0.35, 1.0]` so trunks carry full width while leaf stems taper
-    cleanly into fine-pitch QFN/sense taps.
-    """
-    from collections import defaultdict, deque
-
-    scales: Dict[int, float] = {}
-    if not net_names:
-        return scales
-
-    by_net: Dict[str, List[int]] = defaultdict(list)
-    for idx, (nn, _li, _w, _u, _v) in enumerate(tracks):
-        if nn in net_names:
-            by_net[nn].append(idx)
-
-    def _qpt(pt: Tuple[float, float]) -> Tuple[int, int]:
-        return (int(round(pt[0] * 20.0)), int(round(pt[1] * 20.0)))  # 0.05 mm snap bucket
-
-    for nn, seg_idxs in by_net.items():
-        if len(seg_idxs) < 3:
-            continue
-        adj: Dict[Tuple[int, int], List[Tuple[Tuple[int, int], int]]] = defaultdict(list)
-        for si in seg_idxs:
-            _, _li, _w, u, v = tracks[si]
-            qu, qv = _qpt(u), _qpt(v)
-            if qu != qv:
-                adj[qu].append((qv, si))
-                adj[qv].append((qu, si))
-        if not adj:
-            continue
-
-        # Identify pad nodes for this net & pick source root (prefer connector J* / regulator U* / L* / FB* / largest pad)
-        pad_nodes: List[Tuple[Tuple[int, float], Tuple[int, int]]] = []
-        for pk in eb.net_pads.get(nn, ()):
-            pd = eb.pads.get(pk)
-            if pd is None:
-                continue
-            qp = _qpt(pd.xy_mm)
-            # Snap to nearest graph node within 0.35 mm if exact bucket differs
-            if qp not in adj:
-                best_k = min(adj.keys(), key=lambda k: (k[0] - qp[0]) ** 2 + (k[1] - qp[1]) ** 2)
-                if (best_k[0] - qp[0]) ** 2 + (best_k[1] - qp[1]) ** 2 <= 49:
-                    qp = best_k
-                else:
-                    continue
-            pfx = "".join(ch for ch in pd.ref if ch.isalpha()).upper()
-            src_prio = 3 if pfx in ("J", "P", "CN") else (2 if pfx in ("L", "FB", "F", "Q", "U") else 1)
-            area = max((g.area for g in pd.cu_polys.values()), default=0.0)
-            pad_nodes.append(((src_prio, area), qp))
-        if len(pad_nodes) < 2:
-            continue
-        pad_nodes.sort(reverse=True)
-        root = pad_nodes[0][1]
-        load_weight: Dict[Tuple[int, int], int] = defaultdict(int)
-        for _, qp in pad_nodes[1:]:
-            load_weight[qp] += 1
-
-        # BFS spanning tree from root + reverse post-order accumulation of downstream loads
-        parent_edge: Dict[Tuple[int, int], Tuple[Tuple[int, int], int]] = {}
-        order = [root]
-        vis = {root}
-        q = deque([root])
-        while q:
-            u = q.popleft()
-            for v, si in adj[u]:
-                if v not in vis:
-                    vis.add(v)
-                    parent_edge[v] = (u, si)
-                    order.append(v)
-                    q.append(v)
-
-        sub_loads: Dict[Tuple[int, int], int] = {node: load_weight.get(node, 0) for node in order}
-        seg_loads: Dict[int, int] = {}
-        for node in reversed(order):
-            if node in parent_edge:
-                par, si = parent_edge[node]
-                m_e = max(1, sub_loads[node])
-                seg_loads[si] = m_e
-                sub_loads[par] += sub_loads[node]
-        if not seg_loads:
-            continue
-        m_max = max(seg_loads.values())
-        if m_max <= 1:
-            continue
-        inv_a = 1.0 / max(1.5, alpha)
-        for si, m_e in seg_loads.items():
-            scales[si] = max(0.35, min(1.0, (m_e / float(m_max)) ** inv_a))
-    return scales
-
-
 def widen_tracks_continuous(
     eb: ExtractedBoard,
     tracks: List[TrackSeg],
@@ -165,8 +64,13 @@ def widen_tracks_continuous(
     extra_vias: Sequence[ViaPt] = (),
     extra_cu_geoms: Sequence[Tuple[str, int, sh.Geometry]] = (),
     extra_via_specs: Sequence[Tuple[str, float, float, float, float, Optional[Set[int]]]] = (),
+    slime_plan: Optional[Any] = None,
 ) -> Tuple[List[TrackSeg], int]:
-    """Continuously widen tracks on target nets up to exact Shapely clearance against pads, drills, keepouts, edge, and neighbors."""
+    """Continuously widen tracks on target nets tapered by Physarum flux (or BFS fallback).
+
+    Uses conservative aesthetic taper exponent `alpha = 2.8` (distinct from planar Joule-optimal
+    `alpha = 1.0` and IPC-2221 constant-temperature-rise `alpha = 0.725`).
+    """
     if not target_widths_mm:
         return tracks, 0
     tr: List[TrackSeg] = list(tracks)
@@ -179,12 +83,6 @@ def widen_tracks_continuous(
     changes = 0
     protected = set(protect_nets)
     protected_leaves = {pn.rsplit("/", 1)[-1] for pn in protected}
-    target_nets_set = {
-        nn for nn, _, _, _, _ in tr
-        if nn and nn not in protected and nn.rsplit("/", 1)[-1] not in protected_leaves
-        and lookup_target_width(nn, target_widths_mm) is not None
-    }
-    murray_scales = _compute_murray_branch_scales(eb, tr, vias, target_nets_set)
 
     for li in range(len(eb.route_layers)):
         items: List[Tuple[str, sh.Geometry, float, float, Optional[int]]] = []
@@ -232,8 +130,13 @@ def widen_tracks_continuous(
             target = lookup_target_width(net, target_widths_mm)
             if target is None or target < min_w_floor - 1e-6 or rad * 2.0 >= target - 1e-4:
                 continue
-            # Apply Murray's-Law branch-current tapering (thick trunks, lean leaf stems)
-            m_scale = murray_scales.get(tr_idx, 1.0)
+            # Read branch-current taper directly from converged Physarum flux when SlimePlan is active
+            m_scale = 1.0
+            if slime_plan is not None and hasattr(slime_plan, "flow_width_scale"):
+                seg_u, seg_v = tr[tr_idx][3], tr[tr_idx][4]
+                sc_f = slime_plan.flow_width_scale(net, li, 0.5 * (seg_u[0] + seg_v[0]), 0.5 * (seg_u[1] + seg_v[1]))
+                if sc_f is not None:
+                    m_scale = sc_f
             target_eff = max(min_w_floor, round(target * m_scale, 3))
             if rad * 2.0 >= target_eff - 1e-4:
                 continue

@@ -34,7 +34,11 @@ DEFAULT_MAX_ITERS = 75
 DEFAULT_SEED = 31
 DEFAULT_PHYSARUM_PITCH_MM = 0.85
 DEFAULT_PHYSARUM_ITERS = 14
-DEFAULT_PHYSARUM_GAMMA = 1.24
+# Default multi-commodity Physarum exponent (Lonardi, Facca, Putti & De Bacco, PRR 2021):
+# beta_eff = 3 - 2/gamma. gamma < 1 (beta_eff < 1) puts unrelated commodities in the strictly
+# convex congested-transport regime (unique minimum, dispersing non-fascicle nets), while
+# multi-lane buses stay bundled via fascicle super-commodity encoding.
+DEFAULT_PHYSARUM_GAMMA = 0.92
 
 # Network & remote offload defaults
 DEFAULT_REMOTE = ""
