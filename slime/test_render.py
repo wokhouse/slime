@@ -119,6 +119,54 @@ class RenderUnitTests(unittest.TestCase):
             self.assertTrue(art.report["render"]["quarter"])
             m_rend.assert_called_once()
 
+    def test_render_refuses_placeholder_standins_by_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pcb = root / "demo.kicad_pcb"
+            pcb.write_text("(kicad_pcb)\n")
+            launcher = root / "pcb-catalog"
+            assets = root / "assets"
+            transport = root / "sexyrendr-pair"
+            bundle = root / "bundle"
+            kicad_cli = root / "kicad-cli"
+            assets.mkdir()
+            bundle.mkdir()
+            for p in (launcher, transport, kicad_cli):
+                p.write_text("#!/bin/sh\nexit 0\n")
+            (assets / "catalog.py").write_text("# ok\n")
+
+            def fake_run(cmd, **kwargs):
+                if "prepare" in cmd:
+                    # Write a dummy scene.json inside the bwrap workdir
+                    work_idx = cmd.index("--bind") + 1
+                    work_dir = Path(cmd[work_idx])
+                    sj = work_dir / "scene.json"
+                    sj.write_text("{}\n")
+                    return mock.Mock(
+                        returncode=0,
+                        stdout=f'{{"scene_json": "{sj}", "standins": ["U1", "J1"], "board_size_mm": [54, 54]}}',
+                        stderr="",
+                    )
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            env = {
+                "SLIME_CATALOG_LAUNCHER": str(launcher),
+                "SLIME_CATALOG_ASSETS": str(assets),
+                "SLIME_RENDER_TRANSPORT": str(transport),
+                "SLIME_SEXYRENDR_BUNDLE": str(bundle),
+                "SLIME_KICAD_CLI": str(kicad_cli),
+            }
+            with (
+                mock.patch.dict("os.environ", env),
+                mock.patch("shutil.which", return_value="/usr/bin/bwrap"),
+                mock.patch("subprocess.run", side_effect=fake_run) as m_run,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "placeholder stand-in 3D model"):
+                    render_kicad_catalog(pcb, root / "out")
+            # Must fail before invoking catalog_launcher (only glb init + prepare ran)
+            self.assertEqual(m_run.call_count, 2)
+
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -370,6 +370,7 @@ def _cmd_render(args: argparse.Namespace) -> int:
             samples=args.samples,
             shadows=args.shadows,
             fab_options=finish,
+            allow_standins=args.allow_standins,
         )
     except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -545,6 +546,7 @@ def main(argv: list[str] | None = None) -> int:
     p_rend.add_argument("-o", "--out-dir", type=Path, required=True, help="Output directory for preview.png, catalog.png, catalog.blend.")
     p_rend.add_argument("--source-dir", type=Path, default=None, help="Optional sibling dir to pull .kicad_pro/.fab.json/Shapes/ from.")
     _add_render_args(p_rend)
+    p_rend.add_argument("--allow-standins", action="store_true", help="Allow placeholder stand-in boxes when real STEP 3D models are missing (default: refuse).")
     p_rend.add_argument("--json", action="store_true", help="Emit pure JSON render summary to stdout.")
 
     p_plug = sub.add_parser("plugins", help="List built-in Slime plugins or configure default enabled plugins.")

@@ -197,6 +197,7 @@ def render_kicad_catalog(
     samples: int = 112,
     shadows: bool = False,
     fab_options: dict[str, str] | None = None,
+    allow_standins: bool = False,
     timeout_s: float = 300.0,
 ) -> RenderArtifacts:
     """Prepare a KiCad board with SexyRendr and render a 3D catalog via the configured GPU launcher."""
@@ -338,6 +339,23 @@ def render_kicad_catalog(
         if not scene_json.is_file():
             raise FileNotFoundError(f"SexyRendr scene.json missing: {scene_json}")
 
+        standins_raw = scene_info.get("standins")
+        if isinstance(standins_raw, dict):
+            standins = [str(x) for x in standins_raw.get("generated_refs", [])]
+        elif isinstance(standins_raw, list):
+            standins = [str(x) for x in standins_raw]
+        else:
+            standins = []
+
+        if standins and not allow_standins:
+            sample = ", ".join(standins[:12])
+            suffix = f" (+{len(standins) - 12} more)" if len(standins) > 12 else ""
+            raise RuntimeError(
+                f"Refusing to render {len(standins)} placeholder stand-in 3D model(s): {sample}{suffix}. "
+                "Embed real STEP models on fitted footprints (or mark bare/DNP parts dnp), "
+                "or pass allow_standins=True / --allow-standins to override."
+            )
+
         # Stage final catalog output on dest's filesystem so final rename is atomic.
         stage_dir = Path(tempfile.mkdtemp(prefix=".render-stage-", dir=dest.parent))
         staged_out = stage_dir / "rendered"
@@ -351,6 +369,7 @@ def render_kicad_catalog(
                 "--samples", str(samples),
                 "--quarter" if quarter else "--no-quarter",
                 "--shadows" if shadows else "--no-shadows",
+                *(["--allow-standins"] if allow_standins else []),
             ]
             cat_proc = subprocess.run(
                 cmd,
@@ -378,14 +397,6 @@ def render_kicad_catalog(
             missing = [fname for fname in _REQUIRED_OUTPUTS if not (staged_out / fname).is_file()]
             if missing:
                 raise RuntimeError(f"catalog renderer did not produce required outputs: {missing}")
-
-            standins_raw = scene_info.get("standins")
-            if isinstance(standins_raw, dict):
-                standins = list(standins_raw.get("generated_refs", []))
-            elif isinstance(standins_raw, list):
-                standins = [str(x) for x in standins_raw]
-            else:
-                standins = []
 
             board_size = [float(v) for v in scene_info.get("board_size_mm", [])]
             runtime_s = round(time.monotonic() - t0, 3)
